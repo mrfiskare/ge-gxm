@@ -1,0 +1,17 @@
+[package]
+name = "gefront"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[lib]
+path = "src/ge.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+nativeres-core = { path = ".deps/nativeres/core" }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Embed the pinned NativeRes GXP assets without a runtime compiler."""
+import pathlib
+import sys
+
+root, output = map(pathlib.Path, sys.argv[1:])
+lines = ["/* NativeRes shader assets, GPL-3.0-or-later. See THIRD_PARTY.md. */"]
+for name in ("nativeres_color_v", "nativeres_color_f", "nativeres_texture_v", "nativeres_texture_tint_f",
+             "nativeres_color_read_f"):
+    data = (root / f"{name}.gxp").read_bytes()
+    if data[:4] != b"GXP\0":
+        raise ValueError(f"Invalid GXP: {name}")
+    lines.append(f"static const _Alignas(16) unsigned char {name}[] = {{")
+    for start in range(0, len(data), 16):
+        lines.append("    " + ", ".join(f"0x{byte:02x}" for byte in data[start:start+16]) + ",")
+    lines.append("};")
+output.write_text("\n".join(lines) + "\n", encoding="ascii")
