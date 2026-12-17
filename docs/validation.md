@@ -15,14 +15,14 @@ Package SHA-256: `fb0e47825e1b61b07b08a50daf8ed7bac4ddc2a5fe2040f34a43ab86aef8f5
 
 The cold built-in suite reported median case time per iteration of 20.7 ms at 480×272 and 173.4 ms at 960×544 on this emulator. These are elapsed guest times including transfer and synchronization; they are not physical GPU throughput.
 
-Reproduce the external checks on Windows after building:
+Reproduce the external checks on Windows after building. `<reference-root>` is a directory holding clones of [pspautotests](https://github.com/hrydgard/pspautotests) and [PPSSPP](https://github.com/hrydgard/ppsspp):
 
 ```powershell
-python tools/geprobe.py C:/Git/_reference/pspautotests/tests/gpu/exact --export build/jobs
+python tools/geprobe.py <reference-root>/pspautotests/tests/gpu/exact --export build/jobs
 python tools/replay_vita3k.py --cold --probes build/jobs --exe <Vita3K.exe> --config <profile-config.yml> --profile <VitaFS>
 python -m pip install cramjam==2.15.0
-python tools/coverage.py C:/Git/_reference/PPSSPP build/coverage.csv
-python tools/ppdmp.py C:/Git/_reference/PPSSPP/frametests/dumps
+python tools/coverage.py <reference-root>/PPSSPP build/coverage.csv
+python tools/ppdmp.py <reference-root>/PPSSPP/frametests/dumps
 ```
 
 The PPSSPP reference was built in WSL using `HEADLESS=ON`, `HEADLESS_CROSS=ON`, `NO_OPENGL=ON`, `CMAKE_CXX_FLAGS=-DNO_OPENGL=1`, vendored libpng/FFmpeg/zstd, and the pinned upstream submodules. For the Linux headless build, the `PPSSPP_API_ANY_GL` definition in `ppsspp_config.h` was gated on `!defined(NO_OPENGL)`; the local source edit was restored after the build. `PPSSPP_HEADLESS=<binary> python3 frametests.py <corpus>/frametests.json --jobs 4` used the CI corpus at `1e75daa95397a0fded0f9df568688f4202aaa7a0`.
