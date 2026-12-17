@@ -539,16 +539,6 @@ impl CommandVisitor for Visitor<'_> {
 }
 
 impl Visitor<'_> {
-    fn passes(ge:&GeState, rgba:u32)->bool {
-        let compare = |a:u32,b:u32,op:u32| match op&7 {
-            0=>false,1=>true,2=>a==b,3=>a!=b,4=>a<b,5=>a<=b,6=>a>b,_=>a>=b,
-        };
-        let alpha = ge.register(0xdb);
-        let mask = alpha>>16;
-        let rgb = ge.register(0xda);
-        (ge.register(0x22)==0 || compare(rgba>>24 & mask,alpha>>8 & mask,alpha)) &&
-            (ge.register(0x27)==0 || compare(rgba & rgb,ge.register(0xd9)&rgb,ge.register(0xd8)))
-    }
     fn curve(&mut self, command: Command, ge: &GeState, mem: &mut impl PspMemory) -> Result<(),i32> {
         let surface = patch::Surface::of(command.opcode()==op::SPLINE,command.data(),ge.register(0x36)).ok_or(-2)?;
         let count = patch::Surface::point_count(command.data()) as usize;
@@ -808,8 +798,12 @@ impl Visitor<'_> {
         // A draw buffer narrower than 8888 keeps only part of each channel,
         // which the native-color shader reproduces; nothing else can.
         let frame_format = ge.register(0xd2) & 3;
+        // An alpha or colour test goes through the native-color shader,
+        // which applies it to each fragment's own colour: dropping whole
+        // primitives instead only matches the GE when every corner has the
+        // same colour.
         let generic = ge.register(0x20)!=0 || ge.register(0x28)!=0 || shader_stencil.is_some() || partial_clear ||
-            general_blend || bit_mask || textured || frame_format != 3 || fog && (read || tests);
+            general_blend || bit_mask || textured || frame_format != 3 || tests || fog && read;
         let mut alpha=[-0.5,255.5,1.0,255.0];
         if alpha_test {
             let reg=ge.register(0xdb);
@@ -820,7 +814,7 @@ impl Visitor<'_> {
         }
         let channel = |shift: u32| if (mask >> shift) & 255 == 0 { 1.0 } else { 0.0 };
         let transform = if through { None } else {
-            if clear { return Err(-2); }
+            if clear { return Err(-32); }
             Some(nativeres_core::transform::Transform::new(ge, f))
         };
         let lighting = if transform.is_some() { gelight::Lights::new(ge, f.has_color()) } else { None };
@@ -1047,7 +1041,7 @@ impl Visitor<'_> {
                             for (acc,chan) in color.iter_mut().zip(c.to_le_bytes()) { *acc+=chan as f32*weight; }
                         }
                     }
-                    if !pos.iter().chain(norm.iter()).chain(color.iter()).all(|v| v.is_finite()) { return Err(-2); }
+                    if !pos.iter().chain(norm.iter()).chain(color.iter()).all(|v| v.is_finite()) { return Err(-35); }
                     raw.position=pos;
                     raw.color=raw.color.map(|_| u32::from_le_bytes(color.map(|c| c as u8)));
                     normal=normal.map(|_|norm);
@@ -1082,9 +1076,9 @@ impl Visitor<'_> {
                 return Ok((Vertex{rgba:color,..Vertex::default()},clip));
             }
             if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() || v.z < 0.0 || v.z > 65535.0 {
-                return Err(-2);
+                return Err(-33);
             }
-            if textured && (!v.u.is_finite() || !v.v.is_finite()) { return Err(-2); }
+            if textured && (!v.u.is_finite() || !v.v.is_finite()) { return Err(-34); }
             // Through mode: the GE keeps 1/16 of a pixel, truncated toward
             // zero (PPSSPP TransformUnit::ReadVertex without a transform).
             let subpixel = |value: f32| ((value*16.0) as i32) as f32/16.0;
@@ -1110,7 +1104,7 @@ impl Visitor<'_> {
             let sc=(left as i32,top as i32,right as i32,bottom as i32);
             let mut result=Ok(());
             let mut quad=|x:i32,y:i32,r:i32,b:i32,v:Vertex| {
-                if result.is_err() || !z_range(v.z) || tests && !Self::passes(ge,v.rgba) { return; }
+                if result.is_err() || !z_range(v.z) { return; }
                 let at=|x:i32,y:i32| Vertex{x:x as f32,y:y as f32,..v};
                 batch[n..n+6].copy_from_slice(&[at(x,y),at(r,y),at(x,b),at(r,y),at(r,b),at(x,b)]);
                 n+=6;
@@ -1166,7 +1160,7 @@ impl Visitor<'_> {
             let (a,ca) = get(mem, if prim==5 {0} else {i*step+odd as u32})?;
             let (b,cb) = get(mem, i*step+(!odd) as u32)?;
             if prim == 6 {
-                if !z_range(b.z) || tests && !Self::passes(ge,b.rgba) { continue; }
+                if !z_range(b.z) { continue; }
                 let x0 = a.x.min(b.x).max(f32::from(left));
                 let x1 = a.x.max(b.x).min(f32::from(right) + 1.0);
                 let y0 = a.y.min(b.y).max(f32::from(top));
@@ -1227,10 +1221,6 @@ impl Visitor<'_> {
                 if !clear && ge.register(0x1d)!=0 {
                     let area = (b.x-a.x)*(last.y-a.y)-(b.y-a.y)*(last.x-a.x);
                     if area==0.0 || (area>0.0)!=(ge.register(0x9b)!=0) { continue; }
-                }
-                if tests {
-                    if !flat && (a.rgba!=b.rgba || a.rgba!=c.rgba) { return Err(-2); }
-                    if !Self::passes(ge,c.rgba) { continue; }
                 }
                 batch[n..n+3].copy_from_slice(&[Vertex { rgba: if flat { c.rgba } else { a.rgba }, ..a },
                     Vertex { rgba: if flat { c.rgba } else { b.rgba }, ..b }, Vertex {rgba:if flat {c.rgba} else {last.rgba},..last}]);
