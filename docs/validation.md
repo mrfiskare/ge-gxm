@@ -5,15 +5,15 @@
 | Check | Result |
 |---|---|
 | Built-in GXM suite, Vulkan, cold and matching warm cache | 134/134 each: 67 fixtures at both resolutions, guest exit and teardown passed |
-| External PSP exact-color probes, Vulkan, 480×272 | 87/107 CRC matches, 18 rendered mismatches, 2 rejected mip filter commands |
+| External PSP exact-color probes, Vulkan, 480×272 | 87/107 CRC matches; 20 rendered mismatches; no rejected mip commands |
 | Host GE tests | 5/5, including 23 hardware-derived transfer stride/size observations |
 | PPSSPP software reference, CI corpus | 52/52, zero failures, errors or new references; separate software run |
 | PPSSPP packet inventory | 55 recordings, 793,309 register words parsed; no translated dump rendering claimed |
 | Physical Vita | NOT TESTED |
 
-Package SHA-256: `f7509e106bb01beadcea14a558b5dec4b8e305520dd77934ab9309a303875f41`. Cold: `build/vita3k-1797488102660737800/`; warm: `build/vita3k-1797488173615562200/`; PSP probes: `build/vita3k-1797488234064077900/`. `guest.log`, `jobs.txt` and `guest.pixels` identify cases, expected and actual CRC, rejection stages and mismatched raw pixels. Of the 136 exact jobs in that checkout, 29 require initialization or readback features not yet supported by the importer and were not run. The selected probes' exit is deliberately nonzero when CRC or command validation fails.
+Package SHA-256: `fb0e47825e1b61b07b08a50daf8ed7bac4ddc2a5fe2040f34a43ab86aef8f5b2`. Cold: `build/vita3k-1797498211451651300/`; warm: `build/vita3k-1797498276536395200/`; PSP probes: `build/vita3k-1797498341173903600/`. `guest.log`, `jobs.txt` and `guest.pixels` identify cases, expected and actual CRC, rejection stages and mismatched raw pixels. Of the 136 exact jobs in that checkout, 29 require initialization or readback features not yet supported by the importer and were not run. The selected probes' exit is deliberately nonzero when CRC or command validation fails.
 
-The cold built-in suite reported median case time per iteration of 21.3 ms at 480×272 and 180.9 ms at 960×544 on this emulator. These are elapsed guest times including transfer and synchronization; they are not physical GPU throughput.
+The cold built-in suite reported median case time per iteration of 20.7 ms at 480×272 and 173.4 ms at 960×544 on this emulator. These are elapsed guest times including transfer and synchronization; they are not physical GPU throughput.
 
 Reproduce the external checks on Windows after building:
 
