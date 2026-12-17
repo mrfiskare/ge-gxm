@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Vertex program for the GE integer fragment path (pixel_f.cg). Adapted from
+// NativeRes' nativeres_textured_v.cg (GPL-3.0-or-later): same attributes and
+// varyings, plus the PSP pixel position as a varying.
+//
+// pixel_f evaluates the GE's texture coordinate planes per pixel, so it needs
+// that position. WPOS cannot serve: a texture coordinate derived from it comes
+// out constant over the primitive, because the compiler's texture address path
+// does not iterate it. A varying does iterate, so the position travels as one,
+// times w like the colour and fog, and pixel_f divides it back out.
+
+// The GE's scissor where GXM's region clip (per 32-pixel tile) isn't exact:
+// four user clip distances, uScissorClip = (-left, -top, right+1, bottom+1).
+uniform float4 uScissorClip : BUFFER[1];
+
+void main(
+	float4 aPosition,
+	float2 aTexcoord,
+	float4 aColor,
+	float aFog,
+	uniform float4x4 wvp,
+	out float4 vPosition : POSITION,
+	out float2 vTexcoord : TEXCOORD0,
+	out float4 vColor : TEXCOORD1,
+	out float2 vFog : TEXCOORD2,
+	out float2 vPixel : TEXCOORD3,
+	out float vClip0 : CLP0,
+	out float vClip1 : CLP1,
+	out float vClip2 : CLP2,
+	out float vClip3 : CLP3
+	)
+{
+	vPosition = mul(float4(aPosition.xyz, 1.0f), wvp) * aPosition.w;
+	float4 scissorDistance = float4(aPosition.x * aPosition.w, aPosition.y * aPosition.w, -(aPosition.x * aPosition.w), -(aPosition.y * aPosition.w)) + aPosition.w * uScissorClip;
+	vClip0 = scissorDistance.x;
+	vClip1 = scissorDistance.y;
+	vClip2 = scissorDistance.z;
+	vClip3 = scissorDistance.w;
+	vTexcoord = aTexcoord;
+	// Times w, so the fragment program gets them linear on the screen.
+	vColor = aColor * aPosition.w;
+	vFog = float2(aFog, 1.0f) * aPosition.w;
+	vPixel = aPosition.xy * aPosition.w;
+}

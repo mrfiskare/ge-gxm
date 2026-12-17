@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The GE's own lighting arithmetic, as measured on a PSP.
+//!
+//! Translated from PPSSPP's `GPU/Software/Lighting.cpp`,
+//! `GPU/Software/GEMath.{h,cpp}` and `GPU/Common/TransformCommon.h`
+//! (Copyright 2013- PPSSPP Project, GPL-2.0-or-later), distributed here
+//! under GPL-3.0-or-later. Light colours are 9-bit factors (`2c + 1`)
+//! multiplied and shifted like the GE's colour unit; vectors go through
+//! float24 products summed like a matrix row, the GE's reciprocal and its
+//! reciprocal square root, and its `pow` is Mitchell's approximation on
+//! the float's bits.
+
+use nativeres_core::ge_math::{add, pow2, product_to_f24, recip, truncate24};
+use nativeres_core::ge_state::{float24, GeState};
+
+/// One term of a row sum: `mantissa x 2^lsb` (`GERowTerm`).
+#[derive(Clone, Copy)]
+struct Term {
+    mantissa: i32,
+    lsb: i32,
+}
+const NO_TERM: Term = Term { mantissa: 0, lsb: i32::MIN };
+
+/// `f x 2^e`, exactly (`ScaleByPow2Exact`).
+fn scale_pow2(f: f32, e: i32) -> f32 {
+    let bits = f.to_bits();
+    let field = ((bits >> 23) & 0xFF) as i32;
+    if field == 0 || field == 255 || field + e < 1 || field + e > 254 {
+        // Denormal, infinite or out of range: go through a double.
+        return (f as f64 * pow2(e.clamp(-1022, 1023))) as f32;
+    }
+    f32::from_bits(bits.wrapping_add((e as u32) << 23))
+}
+
+/// The exact product of two float24s, truncated 15 bits below their
+/// exponents combined (`GEProduct`). Zero and denormals give no term.
+fn product(a: f32, b: f32) -> Term {
+    let (ba, bb) = (a.to_bits(), b.to_bits());
+    let (ea, eb) = (((ba >> 23) & 0xFF) as i32, ((bb >> 23) & 0xFF) as i32);
+    if ea == 0 || eb == 0 {
+        return NO_TERM;
+    }
+    let ma = u64::from((ba & 0x007F_FFFF) | 0x0080_0000);
+    let mb = u64::from((bb & 0x007F_FFFF) | 0x0080_0000);
+    let m = ((ma * mb) >> 31) as i32;
+    Term { mantissa: if (ba ^ bb) & 0x8000_0000 != 0 { -m } else { m }, lsb: (ea - 127) + (eb - 127) - 15 }
+}
+
+/// A row as the GE sums it (`GERowSum`): every term truncated to the bit
+/// weight of the largest, added exactly, the sum a float24.
+fn row_sum(terms: &[Term]) -> f32 {
+    let mut lsb = i32::MIN;
+    for term in terms {
+        lsb = lsb.max(term.lsb);
+    }
+    let mut sum: i32 = 0;
+    for term in terms {
+        if term.mantissa == 0 {
+            continue;
+        }
+        let shift = lsb - term.lsb;
+        if shift < 32 {
+            sum += if term.mantissa < 0 { -((-term.mantissa) >> shift) } else { term.mantissa >> shift };
+        }
+    }
+    if sum == 0 {
+        return 0.0;
+    }
+    truncate24(scale_pow2(sum as f32, lsb))
+}
+
+/// The GE's dot product of three float24s (`GEDot3`).
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    row_sum(&[
+        product(truncate24(a[0]), truncate24(b[0])),
+        product(truncate24(a[1]), truncate24(b[1])),
+        product(truncate24(a[2]), truncate24(b[2])),
+    ])
+}
+
+/// The GE's reciprocal square root (`GERsqrt`): a table for the exponent's
+/// parity, interpolated by the low eight mantissa bits. `d` must be a
+/// positive normal float24.
+fn rsqrt(d: f32) -> f32 {
+    let bits = d.to_bits();
+    let i = ((bits >> 8) & 0x7FFF) as i32;
+    let e = (((bits >> 23) & 0xFF) as i32) - 127;
+    let (b, m) = RSQRT[(e & 1) as usize][(i >> 8) as usize];
+    let q = (64 * b + 63 + m * (i & 255)) >> 7;
+    // ScaleByPow2 with no sign change.
+    scale_pow2(q as f32, -16 - (e >> 1))
+}
+
+/// `GENormalize4` of a three-vector: each component times the GE's
+/// reciprocal square root of the squared length, truncated. Returns the
+/// length (zero leaves the vector alone).
+fn normalize(v: &mut [f32; 3], d2: f32) -> f32 {
+    if !(d2 > 0.0) || !d2.is_finite() {
+        return 0.0;
+    }
+    let r = rsqrt(d2);
+    for value in v.iter_mut() {
+        *value = row_sum(&[product(truncate24(r), truncate24(*value))]);
+    }
+    product_to_f24(f64::from(d2) * f64::from(r))
+}
+
+/// `v . n` for an unnormalized `n`, scaled by its reciprocal length
+/// (`GENormalDot`).
+fn normal_dot(v: [f32; 3], n: [f32; 3], n_rsqrt: f32) -> f32 {
+    product_to_f24(f64::from(dot3(v, n)) * f64::from(n_rsqrt))
+}
+
+/// The GE's lighting `pow` (`GELightPow`): Mitchell's approximation on the
+/// float's bits, the product exact and truncated toward zero to units of
+/// 16 in the bits.
+fn light_pow(v: f32, e: f32) -> f32 {
+    if e <= 0.0 {
+        return 1.0;
+    }
+    if v > 0.0 {
+        let ix = v.to_bits() as i32;
+        let scaled = f64::from(e) * f64::from(ix - 0x3F80_0000) * (1.0 / 16.0);
+        let t = (scaled as i64) as f64 * 16.0 + 1_065_353_216.0;
+        let t = if t >= 0.0 {
+            if t < 2_139_095_039.0 { t } else { 2_139_095_039.0 }
+        } else {
+            0.0
+        };
+        return f32::from_bits(t as i64 as u32);
+    }
+    // A non-positive value is returned as it is.
+    v
+}
+
+/// The exponent of the GE's lighting `pow` (`PSPLightExponent`): the top
+/// four mantissa bits, truncated, saturated below 512.
+fn light_exponent(e: f32) -> f32 {
+    if e.is_nan() {
+        return if e.is_sign_negative() { 0.0 } else { 496.0 };
+    }
+    if e >= 512.0 {
+        return 496.0;
+    }
+    f32::from_bits(e.to_bits() & 0xFFF8_0000)
+}
+
+/// A colour as the GE's lighting unit expands it: `2c + 1` per channel
+/// (`LightColorFactor`).
+fn factor(color: u32) -> [i32; 4] {
+    core::array::from_fn(|i| 2 * ((color >> (8 * i)) & 255) as i32 + 1)
+}
+
+/// Whether any of the first three channels of a colour factor is above
+/// one, i.e. the colour is not black (`IsLargerThanHalf`).
+fn lit(f: [i32; 4]) -> bool {
+    f[0] > 1 || f[1] > 1 || f[2] > 1
+}
+
+/// `((2x + 1) x (2s + 1)) >> 10` for an 8-bit factor `f`
+/// (`GELightColorScale`).
+fn scale(x: [i32; 4], f: f32) -> [i32; 4] {
+    let s = if f > 0.0 { ((256.0 * f) as i32).min(256) } else { 0 };
+    core::array::from_fn(|i| ((2 * x[i] + 1) * (2 * s + 1)) >> 10)
+}
+
+/// `(l x m) >> 10` of two colour factors (`GELightColorProduct`).
+fn colour_product(l: [i32; 4], m: [i32; 4]) -> [i32; 4] {
+    core::array::from_fn(|i| (l[i] * m[i]) >> 10)
+}
+
+const DIRECTIONAL: u32 = 0;
+
+const POWERED_DIFFUSE: u32 = 1;
+const BOTH: u32 = 2;
+
+#[derive(Clone, Copy, Default)]
+struct Light {
+    enabled: bool,
+    directional: bool,
+    spot: bool,
+    powered_diffuse: bool,
+    specular: bool,
+    ambient: bool,
+    diffuse: bool,
+    position: [f32; 3],
+    translated: [f32; 3],
+    attenuation: [f32; 3],
+    spot_direction: [f32; 3],
+    spot_rsqrt: f32,
+    spot_cutoff: f32,
+    spot_exponent: f32,
+    ambient_factor: [i32; 4],
+    diffuse_factor: [i32; 4],
+    specular_factor: [i32; 4],
+}
+
+/// One draw's lighting state (`Lighting::ComputeState`).
+pub struct Lights {
+    lights: [Light; 4],
+    colour_for_ambient: bool,
+    colour_for_diffuse: bool,
+    colour_for_specular: bool,
+    material_ambient: [i32; 4],
+    material_diffuse: [i32; 4],
+    material_specular: [i32; 4],
+    base_ambient: [i32; 4],
+    emissive: [i32; 4],
+    specular_exponent: f32,
+    view_direction: [f32; 3],
+    world: [f32; 12],
+    reverse_normal: bool,
+    /// Whether any enabled light is a point or spot light, so the vertex's
+    /// model position matters.
+    pub uses_position: bool,
+    /// Whether any enabled light needs the vertex normal.
+    pub uses_normal: bool,
+    /// LIGHTMODE 1 with specular: a second colour this front end cannot
+    /// carry through a draw.
+    pub separate_specular: bool,
+}
+
+impl Lights {
+    /// This draw's lighting state, or `None` with lighting disabled.
+    /// `has_color0` says whether the vertex format carries a colour.
+    pub fn new(ge: &GeState, has_color0: bool) -> Option<Lights> {
+        if ge.register(0x17) == 0 {
+            return None;
+        }
+        let f24 = |op: u8| float24(ge.register(op));
+        let mut state = Lights {
+            lights: [Light::default(); 4],
+            colour_for_ambient: false,
+            colour_for_diffuse: false,
+            colour_for_specular: false,
+            material_ambient: [0; 4],
+            material_diffuse: [0; 4],
+            material_specular: [0; 4],
+            base_ambient: factor((ge.register(0x5c) & 0xFF_FFFF) | ((ge.register(0x5d) & 255) << 24)),
+            emissive: core::array::from_fn(|i| ((ge.register(0x54) >> (8 * i)) & 255) as i32 & if i < 3 { 255 } else { 0 }),
+            specular_exponent: 0.0,
+            view_direction: [0.0, 0.0, 1.0],
+            world: ge.matrices.world,
+            reverse_normal: ge.register(0x51) & 1 != 0,
+            uses_position: false,
+            uses_normal: false,
+            separate_specular: false,
+        };
+        // The viewer is at infinity along view space +z: the view matrix's
+        // third column, normalized like the GE does (`PSPViewDirection`).
+        let mut view = [ge.matrices.view[2], ge.matrices.view[5], ge.matrices.view[8]];
+        let view_length2 = dot3(view, view);
+        if normalize(&mut view, view_length2) == 0.0 {
+            view = [0.0, 0.0, 1.0];
+        }
+        state.view_direction = view;
+
+        let world_translation: [f32; 3] = core::array::from_fn(|i| truncate24(ge.matrices.world[9 + i]));
+        let (mut any_ambient, mut any_diffuse, mut any_specular) = (false, false, false);
+        for index in 0..4usize {
+            let light = &mut state.lights[index];
+            light.enabled = ge.register(0x18 + index as u8) & 1 != 0;
+            if !light.enabled {
+                continue;
+            }
+            let kind = ge.register(0x5f + index as u8);
+            let computation = kind & 3;
+            light.powered_diffuse = computation == POWERED_DIFFUSE;
+            light.specular = computation == BOTH;
+            let base = 0x8f + 3 * index as u8;
+            light.ambient_factor = factor(ge.register(base) & 0xFF_FFFF);
+            light.ambient = lit(light.ambient_factor);
+            any_ambient |= light.ambient;
+            light.diffuse_factor = factor(ge.register(base + 1) & 0xFF_FFFF);
+            light.diffuse = lit(light.diffuse_factor);
+            any_diffuse |= light.diffuse;
+            if light.specular {
+                light.specular_factor = factor(ge.register(base + 2) & 0xFF_FFFF);
+                light.specular = lit(light.specular_factor);
+                any_specular |= light.specular;
+            }
+            if !light.specular && !light.ambient && !light.diffuse {
+                light.enabled = false;
+                continue;
+            }
+            light.position = core::array::from_fn(|axis| f24(0x63 + 3 * index as u8 + axis as u8));
+            light.directional = (kind >> 8) & 3 == DIRECTIONAL;
+            if light.directional {
+                // A zero direction stays zero: no diffuse, and the half
+                // vector is the eye's alone.
+                let d2 = dot3(light.position, light.position);
+                normalize(&mut light.position, d2);
+            } else {
+                light.attenuation = core::array::from_fn(|axis| f24(0x7b + 3 * index as u8 + axis as u8));
+                light.translated = core::array::from_fn(|axis| {
+                    truncate24(add(light.position[axis], f32::from_bits(world_translation[axis].to_bits() ^ 0x8000_0000)))
+                });
+                state.uses_position = true;
+            }
+            light.spot = (kind >> 8) & 3 >= 2;
+            if light.spot {
+                // The direction is not normalized: the dot with L is scaled
+                // by its reciprocal length instead.
+                let mut direction: [f32; 3] = core::array::from_fn(|axis| f24(0x6f + 3 * index as u8 + axis as u8));
+                if direction.iter().any(|value| !value.is_finite()) {
+                    // A component with exponent 255 acts as the largest
+                    // value of its sign; the finite ones vanish next to it.
+                    for value in direction.iter_mut() {
+                        *value = if value.is_finite() {
+                            0.0
+                        } else if value.is_sign_negative() {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                    }
+                }
+                light.spot_direction = direction;
+                let length2 = dot3(direction, direction);
+                light.spot_rsqrt = if length2 > 0.0 && length2.is_finite() { rsqrt(length2) } else { 0.0 };
+                light.spot_cutoff = f24(0x8b + index as u8);
+                if light.spot_cutoff.is_nan() && light.spot_cutoff.is_sign_negative() {
+                    light.spot_cutoff = 0.0;
+                }
+                light.spot_exponent = light_exponent(f24(0x87 + index as u8));
+                if light.spot_exponent <= 0.0 {
+                    light.spot_exponent = 0.0;
+                }
+            }
+        }
+
+        let update = ge.register(0x53) & if has_color0 { 7 } else { 0 };
+        state.colour_for_ambient = update & 1 != 0;
+        state.colour_for_diffuse = update & 2 != 0;
+        state.colour_for_specular = update & 4 != 0;
+
+        if !state.colour_for_ambient {
+            state.material_ambient = factor((ge.register(0x55) & 0xFF_FFFF) | ((ge.register(0x58) & 255) << 24));
+            if !lit(state.material_ambient) && any_ambient {
+                for light in state.lights.iter_mut() {
+                    light.ambient = false;
+                }
+            }
+        }
+        if any_diffuse && !state.colour_for_diffuse {
+            state.material_diffuse = factor(ge.register(0x56) & 0xFF_FFFF);
+            if !lit(state.material_diffuse) {
+                any_diffuse = false;
+                for light in state.lights.iter_mut() {
+                    light.diffuse = false;
+                }
+            }
+        }
+        if any_specular && !state.colour_for_specular {
+            state.material_specular = factor(ge.register(0x57) & 0xFF_FFFF);
+            if !lit(state.material_specular) {
+                any_specular = false;
+                for light in state.lights.iter_mut() {
+                    light.specular = false;
+                }
+            }
+        }
+        if any_diffuse || any_specular {
+            state.specular_exponent = light_exponent(f24(0x5b));
+            if state.specular_exponent <= 0.0 {
+                state.specular_exponent = 0.0;
+            }
+        }
+        state.separate_specular = ge.register(0x5e) & 1 != 0 && any_specular;
+        state.uses_normal = any_diffuse || any_specular;
+        Some(state)
+    }
+
+    /// The vector from a vertex to a point or spot light as the GE forms it
+    /// (`GELightVector`): the translated light position minus the model
+    /// position through the world matrix, summed like a matrix row. No
+    /// world-space position is formed.
+    fn light_vector(&self, light: &Light, model: [f32; 3]) -> [f32; 3] {
+        let negate = |value: f32| f32::from_bits(value.to_bits() ^ 0x8000_0000);
+        core::array::from_fn(|i| {
+            row_sum(&[
+                product(truncate24(model[0]), negate(self.world[i])),
+                product(truncate24(model[1]), negate(self.world[3 + i])),
+                product(truncate24(model[2]), negate(self.world[6 + i])),
+                product(1.0, light.translated[i]),
+            ])
+        })
+    }
+
+    /// The vertex normal through the world matrix, left unnormalized, and
+    /// the GE's reciprocal of its length (`TransformUnit::ReadVertex`).
+    fn world_normal(&self, normal: [f32; 3]) -> ([f32; 3], f32) {
+        let normal = if self.reverse_normal {
+            normal.map(|value| f32::from_bits(value.to_bits() ^ 0x8000_0000))
+        } else {
+            normal
+        };
+        let mut world: [f32; 3] = core::array::from_fn(|i| {
+            row_sum(&[
+                product(truncate24(normal[0]), self.world[i]),
+                product(truncate24(normal[1]), self.world[3 + i]),
+                product(truncate24(normal[2]), self.world[6 + i]),
+            ])
+        });
+        let length2 = dot3(world, world);
+        if length2 > 0.0 && length2.is_finite() {
+            (world, rsqrt(length2))
+        } else {
+            if length2 != 0.0 {
+                world = [0.0, 0.0, 1.0];
+            }
+            (world, 1.0)
+        }
+    }
+
+    /// The lit colour of a vertex: its own `colour` (`None`: the format
+    /// carries none), its skinned model position and its skinned normal
+    /// (`Lighting::Process`).
+    pub fn color(&self, colour: Option<u32>, model: [f32; 3], normal: [f32; 3]) -> u32 {
+        let vertex = factor(colour.unwrap_or(0));
+        let (world_normal, normal_rsqrt) = if self.uses_normal { self.world_normal(normal) } else { ([0.0; 3], 1.0) };
+        let material_ambient = if self.colour_for_ambient { vertex } else { self.material_ambient };
+        let ambient = colour_product(material_ambient, self.base_ambient);
+        let mut final_colour: [i32; 4] = core::array::from_fn(|i| self.emissive[i] + ambient[i]);
+        let mut specular_colour = [0i32; 4];
+
+        for light in &self.lights {
+            if !light.enabled {
+                continue;
+            }
+            let mut l = light.position;
+            let mut attenuation = 1.0f32;
+            let mut spot = 1.0f32;
+            if !light.directional {
+                l = self.light_vector(light, model);
+                // The quadratic term takes the squared length from the
+                // normalization, not d x d.
+                let d2 = dot3(l, l);
+                let d = normalize(&mut l, d2);
+
+                if d == 0.0 {
+                    l = [0.0, 0.0, 1.0];
+                }
+                let den = dot3(light.attenuation, [1.0, d, d2]);
+                attenuation = if den > 0.0 { recip(den) } else { 0.0 };
+                if !(attenuation > 0.0) {
+                    attenuation = 0.0;
+                } else if attenuation > 1.0 {
+                    attenuation = 1.0;
+                }
+            }
+            if light.spot {
+                let mut raw = product_to_f24(f64::from(dot3(light.spot_direction, l)) * f64::from(light.spot_rsqrt));
+                if raw.is_nan() {
+                    raw = if raw.is_sign_negative() { 0.0 } else { 1.0 };
+                }
+                if raw >= light.spot_cutoff {
+                    spot = light_pow(raw, light.spot_exponent);
+                    if spot.is_nan() {
+                        spot = 0.0;
+                    }
+                } else {
+                    spot = 0.0;
+                }
+            }
+            let scale_att_spot = |mut c: [i32; 4]| {
+                if attenuation < 1.0 {
+                    c = scale(c, attenuation);
+                }
+                if spot < 1.0 {
+                    c = scale(c, spot);
+                }
+                c
+            };
+            if light.ambient {
+                let value = scale_att_spot(colour_product(light.ambient_factor, material_ambient));
+                for i in 0..4 {
+                    final_colour[i] += value[i];
+                }
+            }
+            let mut diffuse_factor = 0.0f32;
+            if light.diffuse || light.specular {
+                diffuse_factor = normal_dot(l, world_normal, normal_rsqrt);
+                if light.powered_diffuse {
+                    diffuse_factor = light_pow(diffuse_factor, self.specular_exponent);
+                }
+            }
+            if light.diffuse {
+                let material = if self.colour_for_diffuse { vertex } else { self.material_diffuse };
+                let value = scale_att_spot(scale(colour_product(light.diffuse_factor, material), diffuse_factor));
+                for i in 0..4 {
+                    final_colour[i] += value[i];
+                }
+            }
+            if light.specular && diffuse_factor >= 0.0 {
+                let mut half: [f32; 3] = core::array::from_fn(|i| truncate24(add(l[i], self.view_direction[i])));
+                let half_length2 = dot3(half, half);
+                if normalize(&mut half, half_length2) == 0.0 {
+                    half = [0.0, 0.0, 1.0];
+                }
+                let specular = light_pow(normal_dot(half, world_normal, normal_rsqrt), self.specular_exponent);
+                if specular > 0.0 {
+                    let material = if self.colour_for_specular { vertex } else { self.material_specular };
+                    let value = scale_att_spot(scale(colour_product(light.specular_factor, material), specular));
+                    for i in 0..4 {
+                        specular_colour[i] += value[i];
+                    }
+                }
+            }
+        }
+        if !self.separate_specular {
+            for i in 0..3 {
+                final_colour[i] += specular_colour[i];
+            }
+        }
+        let mut packed = 0u32;
+        for i in 0..4 {
+            packed |= (final_colour[i].clamp(0, 255) as u32) << (8 * i);
+        }
+        packed
+    }
+}
+
+/// The bone matrices summed by their weights, as the vertex decoder builds
+/// the matrix it skins with (PPSSPP `ComputeSkinMatrix`): a zero weight
+/// contributes nothing at all.
+pub fn skin_matrix(ge: &GeState, weights: &[f32], count: usize) -> [f32; 12] {
+    let mut out = [0.0f32; 12];
+    for (index, &weight) in weights.iter().take(count).enumerate() {
+        if weight == 0.0 {
+            continue;
+        }
+        let bone = ge.matrices.bone(index);
+        for (value, &entry) in out.iter_mut().zip(bone.iter()) {
+            *value += weight * entry;
+        }
+    }
+    out
+}
+
+/// `position` (or a normal, with `translate` false) through a 4x3 matrix in
+/// the GE's column-major layout.
+pub fn apply43(matrix: &[f32; 12], position: [f32; 3], translate: bool) -> [f32; 3] {
+    core::array::from_fn(|row| {
+        matrix[row] * position[0]
+            + matrix[3 + row] * position[1]
+            + matrix[6 + row] * position[2]
+            + if translate { matrix[9 + row] } else { 0.0 }
+    })
+}
+
+/// `GERsqrt`'s segments: start in units of 2^-16 and slope per step of the
+/// low eight mantissa bits, indexed by the exponent's parity (even stores
+/// 1 / sqrt(1.i), odd 1 / sqrt(2 x 1.i)).
+const RSQRT: [[(i32, i32); 128]; 2] = [
+    [
+        (131072, -127), (130562, -125), (130059, -124), (129562, -122), (129070, -121), (128584, -120), (128103, -118), (127628, -117),
+        (127158, -116), (126693, -114), (126233, -113), (125778, -112), (125328, -111), (124883, -110), (124443, -108), (124007, -107),
+        (123575, -106), (123149, -105), (122726, -104), (122308, -103), (121894, -102), (121484, -101), (121079, -100), (120677, -99),
+        (120279, -98), (119886, -97), (119496, -96), (119110, -95), (118727, -94), (118349, -93), (117974, -92), (117602, -92),
+        (117234, -91), (116869, -90), (116508, -89), (116150, -88), (115795, -87), (115444, -87), (115096, -86), (114751, -85),
+        (114409, -84), (114070, -83), (113734, -83), (113400, -82), (113070, -81), (112743, -81), (112419, -80), (112097, -79),
+        (111778, -79), (111462, -78), (111148, -77), (110837, -77), (110529, -76), (110223, -75), (109920, -75), (109619, -74),
+        (109321, -73), (109025, -73), (108732, -72), (108441, -72), (108152, -71), (107865, -71), (107581, -70), (107299, -69),
+        (107019, -69), (106742, -68), (106466, -68), (106193, -67), (105922, -67), (105652, -66), (105385, -66), (105120, -65),
+        (104857, -65), (104596, -64), (104337, -64), (104079, -63), (103824, -63), (103570, -62), (103319, -62), (103069, -62),
+        (102821, -61), (102575, -61), (102330, -60), (102087, -60), (101846, -59), (101607, -59), (101369, -59), (101133, -58),
+        (100899, -58), (100666, -57), (100435, -57), (100205, -56), (99977, -56), (99751, -56), (99526, -55), (99303, -55),
+        (99081, -55), (98860, -54), (98641, -54), (98424, -54), (98208, -53), (97993, -53), (97780, -52), (97568, -52),
+        (97357, -52), (97148, -51), (96940, -51), (96734, -51), (96529, -50), (96325, -50), (96122, -50), (95921, -50),
+        (95721, -49), (95522, -49), (95325, -49), (95128, -48), (94933, -48), (94739, -48), (94546, -47), (94355, -47),
+        (94164, -47), (93975, -47), (93787, -46), (93600, -46), (93414, -46), (93229, -45), (93046, -45), (92863, -45),
+    ],
+    [
+        (92681, -89), (92321, -88), (91966, -87), (91614, -86), (91266, -85), (90923, -84), (90583, -84), (90247, -83),
+        (89914, -82), (89585, -81), (89260, -80), (88939, -79), (88620, -78), (88306, -77), (87994, -77), (87686, -76),
+        (87381, -75), (87079, -74), (86780, -73), (86485, -73), (86192, -72), (85902, -71), (85615, -70), (85331, -70),
+        (85050, -69), (84772, -68), (84496, -68), (84223, -67), (83953, -66), (83685, -66), (83420, -65), (83157, -65),
+        (82897, -64), (82639, -63), (82383, -63), (82130, -62), (81880, -62), (81631, -61), (81385, -61), (81141, -60),
+        (80899, -59), (80659, -59), (80422, -58), (80186, -58), (79953, -57), (79721, -57), (79492, -56), (79264, -56),
+        (79039, -55), (78815, -55), (78594, -54), (78374, -54), (78156, -54), (77940, -53), (77725, -53), (77512, -52),
+        (77302, -52), (77092, -51), (76885, -51), (76679, -51), (76475, -50), (76272, -50), (76071, -49), (75872, -49),
+        (75674, -49), (75478, -48), (75283, -48), (75090, -47), (74898, -47), (74707, -47), (74519, -46), (74331, -46),
+        (74145, -46), (73960, -45), (73777, -45), (73595, -45), (73415, -44), (73235, -44), (73057, -44), (72881, -43),
+        (72705, -43), (72531, -43), (72358, -42), (72186, -42), (72016, -42), (71847, -42), (71679, -41), (71512, -41),
+        (71346, -41), (71181, -40), (71018, -40), (70856, -40), (70694, -40), (70534, -39), (70375, -39), (70217, -39),
+        (70060, -38), (69905, -38), (69750, -38), (69596, -38), (69443, -37), (69291, -37), (69141, -37), (68991, -37),
+        (68842, -36), (68694, -36), (68547, -36), (68401, -36), (68256, -36), (68112, -35), (67969, -35), (67826, -35),
+        (67685, -35), (67544, -34), (67405, -34), (67266, -34), (67128, -34), (66991, -34), (66854, -33), (66719, -33),
+        (66584, -33), (66450, -33), (66317, -33), (66185, -32), (66054, -32), (65923, -32), (65793, -32), (65664, -32),
+    ],
+];

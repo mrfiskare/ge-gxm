@@ -67,10 +67,15 @@ int gpu_init(void) {
     CALL(sceGxmInitialize(&g)); initialized = 1;
     SceGxmContextParams c = {
         .hostMemSize = SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE,
-        .vdmRingBufferMemSize = SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE,
-        .vertexRingBufferMemSize = SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE,
-        .fragmentRingBufferMemSize = SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE,
-        .fragmentUsseRingBufferMemSize = SCE_GXM_DEFAULT_FRAGMENT_USSE_RING_BUFFER_SIZE,
+        /* A scene holds every draw until it is flushed, so each draw's reserved
+         * default uniform buffer has to survive until then.  The generic pixel
+         * program uploads 25 vec4 per draw and a conformance scene issues
+         * thousands of draws, which wraps the 64 KiB default ring and makes a
+         * draw read another one's uniforms; give the rings room for the scene. */
+        .vdmRingBufferMemSize = 32*SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE,
+        .vertexRingBufferMemSize = 32*SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE,
+        .fragmentRingBufferMemSize = 64*SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE,
+        .fragmentUsseRingBufferMemSize = 16*SCE_GXM_DEFAULT_FRAGMENT_USSE_RING_BUFFER_SIZE,
     };
     c.hostMem = alloc("ge-host", c.hostMemSize, -1, NULL);
     c.vdmRingBufferMem = alloc("ge-vdm", c.vdmRingBufferMemSize, 0, NULL);
@@ -104,7 +109,10 @@ int gpu_init(void) {
     pp.bufferMem = alloc("ge-patch", pp.bufferMemSize, 0, NULL);
     pp.vertexUsseMem = alloc("ge-vusse", pp.vertexUsseMemSize, 1, &pp.vertexUsseOffset);
     pp.fragmentUsseMem = alloc("ge-fusse", pp.fragmentUsseMemSize, 2, &pp.fragmentUsseOffset);
-    unsigned arena_size = 2*1024*1024;
+    /* Per-frame scratch for vertices and decoded textures: a recorded game
+     * frame (tools/ppplay.py) holds thousands of batches, so this is sized
+     * for one of those rather than for the built-in fixtures. */
+    unsigned arena_size = 16*1024*1024;
     void *arena = alloc("ge-upload", arena_size, 0, NULL);
     completion = alloc("ge-completion", 4096, 0, NULL);
     readback = alloc("ge-readback", 960*544*4, 0, NULL);

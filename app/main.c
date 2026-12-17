@@ -11,7 +11,7 @@
 
 enum { RAM = 0x08000000, VERTICES = 2048, TRANSFER = 4096, TEXELS = 6144, CLUT = 8192, REPEAT = 4 };
 static uint32_t ram[4096];
-static uint8_t probe_memory[2*1024*1024];
+static uint8_t probe_memory[6*1024*1024];
 static unsigned probe_size;
 static uint32_t commands, cursor;
 static unsigned mismatches;
@@ -24,11 +24,16 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "signed dither", "logic xor", "logic and", "logic copy inverted",
     "stencil invert", "stencil increment", "stencil decrement", "stencil partial replace", "texture upload reuse",
     "rgb bit mask", "blend absdiff", "blend fixed rgb", "texture decal", "texture env blend", "texture add",
-    "vertex morph"};
+    "vertex morph", "texture cache flush",
+    "stencil depth fail replace", "stencil depth fail increment", "stencil depth fail decrement", "stencil depth fail invert",
+    "depth never", "depth equal", "depth different", "depth lequal", "depth greater", "depth gequal",
+    "texture repeat", "texture clamp edge",
+    "frame 565", "frame 5551", "frame 4444"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
 static unsigned duration;
+static uint8_t export_bmp[960*544*3];
 #define BLUE 0x00a04418u
 #define GREEN 0x0010c030u
 #define RED 0x002040f0u
@@ -86,6 +91,11 @@ static void rect(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned z,
     vertex(x1, y1, z, color);
     cmd(0x04, 6 << 16 | 2);
 }
+static void texture_rect(unsigned x0,unsigned y0,unsigned x1,unsigned y1) {
+    ram[cursor++]=0; vertex(x0,y0,10000,0xffffffff);
+    ram[cursor++]=8|(8<<16); vertex(x1,y1,10000,0xffffffff);
+    cmd(0x04,6<<16|2);
+}
 static void vertex_float(float x, float y, float z, uint32_t color) {
     float position[] = {x, y, z};
     ram[cursor++] = color;
@@ -97,7 +107,7 @@ static void fixture(unsigned mode) {
     memset(ram, 0, sizeof(ram));
     commands = 0; cursor = VERTICES/4;
     cmd(0x10, 0x080000); cmd(0x01, VERTICES); cmd(0x12, 0x800000 | 0x100 | 0x1c);
-    cmd(0x16, 271<<10 | 479); cmd(0x9c, 0); cmd(0x9d, 512); cmd(0xd2, 3); cmd(0xd4, 0); cmd(0xd5, 271<<10 | 479);
+    cmd(0x16, 271<<10 | 479); cmd(0x9c, 0); cmd(0x9d, 512); cmd(0xd2, mode>=80 && mode<=82 ? mode-80 : 3); cmd(0xd4, 0); cmd(0xd5, 271<<10 | 479);
     cmd(0xd6,0); cmd(0xd7,65535);
     cmd(0xe9, 255); cmd(0xd3, 0x501);
     rect(0, 0, 480, 272, 50000, BLUE);
@@ -160,6 +170,18 @@ static void fixture(unsigned mode) {
             ram[cursor++] = 0x80008; vertex(464, 192, 10000, 0xffffffff);
             cmd(0x04, 6 << 16 | 2);
         }
+    }
+    if (mode==67) {
+        memset((uint8_t *)ram+TEXELS,0,256);
+        for(unsigned i=0;i<64;i++){ ram[TEXELS/4+i]=0xffff0000; ram[TRANSFER/4+i]=0xff0000ff; }
+        cmd(0x12,0x800000|0x100|0x1c|2); cmd(0x01,cursor*4);
+        cmd(0xa0,TEXELS);cmd(0xa8,0x080008);cmd(0xb8,0x0303);cmd(0xc3,3);cmd(0xc7,0x101);cmd(0xc9,0x103);cmd(0x1e,1);
+        texture_rect(64,64,192,128);
+        cmd(0xb2,TRANSFER);cmd(0xb3,0x080008);cmd(0xb4,TEXELS);cmd(0xb5,0x080008);
+        cmd(0xeb,0);cmd(0xec,0);cmd(0xee,7|(7<<10));cmd(0xea,1);
+        texture_rect(224,64,352,128);
+        cmd(0xcb,0);
+        texture_rect(64,144,192,208);
     }
     if (mode==31 || mode==32) {
         vertex(75,43,0,GREEN); vertex(320,43,0,GREEN);
@@ -242,6 +264,38 @@ static void fixture(unsigned mode) {
         cmd(0xe9,mode==58?0xf0:0); cmd(0xe8,0xffffff);
         rect(75,43,320,220,10000,RED);
     }
+    if (mode>=80 && mode<=82) rect(75,43,320,220,10000,GREEN);
+    if (mode>=68 && mode<=71) {
+        /* The depth test rejects every fragment, so only the depth-fail
+         * stencil operation runs: color must stay as the clear left it. */
+        static const unsigned op[]={2,4,5,3};
+        cmd(0xe9,0); cmd(0xd3,0x201); rect(0,0,480,272,0,0x12000000); cmd(0xd3,0);
+        cmd(0x24,1); cmd(0xdc,0xff3701); cmd(0xdd,op[mode-68]<<8);
+        cmd(0x23,1); cmd(0xde,4); cmd(0xe7,1);
+        rect(75,43,320,220,60000,RED);
+    }
+    if (mode>=72 && mode<=77) {
+        /* Three rectangles below, at and above the cleared depth, with depth
+         * writes off so each is compared against the clear. */
+        static const unsigned func[]={0,2,3,5,6,7};
+        cmd(0x23,1); cmd(0xde,func[mode-72]); cmd(0xe7,1);
+        rect(20,43,160,220,40000,GREEN);
+        rect(170,43,310,220,50000,GREEN);
+        rect(320,43,460,220,60000,GREEN);
+    }
+    if (mode==78 || mode==79) {
+        /* Texture coordinates that leave the texture twice over, repeated or
+         * clamped at its edge. */
+        for (unsigned y=0; y<8; ++y) for (unsigned x=0; x<8; ++x)
+            ram[TEXELS/4 + y*8 + x] = 0xff000000 | tex_colors[(x>=4) + 2*(y>=4)];
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, TEXELS); cmd(0xa8, 0x080008); cmd(0xb8, 0x0303);
+        cmd(0xc3, 3); cmd(0xc7, mode==78 ? 0 : 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        ram[cursor++] = 0; vertex(64, 64, 10000, 0xffffffff);
+        ram[cursor++] = 0x100010; vertex(320, 192, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
     if (mode>=60 && mode<=62) {
         if (mode==60) cmd(0xe8,0x55aa0f);
         else {
@@ -287,10 +341,21 @@ static int external_probes(Ge *ge) {
     for (;;) {
         int n=sceIoRead(f,header,sizeof(header));
         if (!n) break;
-        if (n!=sizeof(header) || header[0]!=0x31504547 || header[1]>sizeof(probe_memory) ||
+        unsigned recorded = header[0]==0x44504547;
+        if (n!=sizeof(header) || (header[0]!=0x31504547 && !recorded) || header[1]>sizeof(probe_memory) ||
             !header[1] || !header[2] || header[2]>272 || count==512 ||
             sceIoRead(f,probe_memory,header[1])!=(int)header[1]) { failed++; break; }
         probe_size=header[1];
+        /* A recorded GE list (tools/ppplay.py) holds whatever the game set,
+         * commands outside the documented paths included. Drop those, and say
+         * how many: the fourth header word counts the list's words, and there
+         * is no recorded image to compare against. */
+        unsigned dropped=0;
+        if (recorded) {
+            uint32_t *list=(uint32_t *)probe_memory;
+            for (unsigned i=0;i<header[3] && 4*i<probe_size;i++)
+                if (!ge_accepts(list[i])) { list[i]=0; dropped++; }
+        }
         ge_reset(ge);
         int rc=ge_start(ge,RAM);
         const uint32_t *pixels=NULL;
@@ -301,7 +366,11 @@ static int external_probes(Ge *ge) {
             for (unsigned i=0;i<480*4;i++) crc=table[(crc^src[i])&255]^(crc>>8);
         }
         crc=~crc;
-        record("PROBE %u rc=%d fault=%08x crc=%08x expected=%08x stage=%u\n",count,rc,(unsigned)ge_fault(ge),(unsigned)crc,(unsigned)header[3],(unsigned)ge_stage(ge));
+        if (recorded)
+            record("DUMP %u rc=%d fault=%08x crc=%08x words=%u dropped=%u stage=%u\n",
+                count,rc,(unsigned)ge_fault(ge),(unsigned)crc,(unsigned)header[3],dropped,(unsigned)ge_stage(ge));
+        else
+            record("PROBE %u rc=%d fault=%08x crc=%08x expected=%08x stage=%u\n",count,rc,(unsigned)ge_fault(ge),(unsigned)crc,(unsigned)header[3],(unsigned)ge_stage(ge));
         if (!rc && crc!=header[3] && pixels) {
             SceUID out=sceIoOpen("ux0:data/gegpu0001.pixels",SCE_O_WRONLY|SCE_O_CREAT|SCE_O_APPEND,0666);
             if (out>=0) {
@@ -333,6 +402,20 @@ static uint32_t blend_oracle(uint32_t src, uint32_t dst, unsigned alpha) {
     return out;
 }
 
+/* What a draw buffer of this format holds of a color, read back the way the
+ * PSP expands it: each channel's top bits, repeated into the low ones. */
+static uint32_t to_format(uint32_t color, unsigned format) {
+    static const unsigned bits[][3] = {{5,6,5},{5,5,5},{4,4,4}};
+    if (format > 2) return color;
+    uint32_t out = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned b = bits[format][i], shift = 8-b;
+        unsigned held = ((color>>(8*i)) & 255) >> shift;
+        out |= ((held<<shift) | (held>>(2*b-8))) << (8*i);
+    }
+    return out;
+}
+
 static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale) {
     unsigned x = px/scale, y = py/scale;
     if (mode == 6 || mode==50) {
@@ -348,6 +431,11 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         return tex_colors[(x>=400) + 2*(y>=128)];
     if ((mode == 8 || mode == 22 || mode==59) && x >= 64 && x < 320 && y >= 64 && y < 192)
         return tex_colors[(x>=192) + 2*(y>=128)];
+    if (mode==67) {
+        if (x>=64&&x<192&&y>=64&&y<128) return 0x00ff0000;
+        if (x>=224&&x<352&&y>=64&&y<128) return 0x00ff0000;
+        if (x>=64&&x<192&&y>=144&&y<208) return 0x000000ff;
+    }
     if (mode==33 || mode==34) return x>=96 && x<288 && y>=81 && y<177 ? GREEN : BLUE;
     if (mode == 9 || mode==35 || mode==36 || mode==66) {
         unsigned xs = px*16+8, ys = py*16+8;
@@ -383,12 +471,28 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         static const unsigned a[]={0xed,0x13,0x11,0x17};
         return BLUE | ((green ? a[mode-55] : 0x12u)<<24);
     }
+    if (mode>=68 && mode<=71) {
+        static const unsigned a[]={0x37,0x13,0x11,0xed};
+        return BLUE | ((green ? a[mode-68] : 0x12u)<<24);
+    }
+    if (mode>=72 && mode<=77) {
+        /* Which of the three depths each comparison keeps. */
+        static const unsigned pass[]={0,2,5,3,4,6};
+        unsigned area = x>=20 && x<160 ? 1 : x>=170 && x<310 ? 2 : x>=320 && x<460 ? 4 : 0;
+        return y>=43 && y<220 && (pass[mode-72] & area) ? GREEN : BLUE;
+    }
+    if ((mode==78 || mode==79) && x>=64 && x<320 && y>=64 && y<192) {
+        unsigned tx=(x-64)*16/256, ty=(y-64)*16/128;
+        if (mode==78) { tx&=7; ty&=7; } else { tx=tx>7?7:tx; ty=ty>7?7:ty; }
+        return tex_colors[(tx>=4) + 2*(ty>=4)];
+    }
     if (mode>=37 && mode<=48) {
         /* Result bits for the two fixed incoming values. */
         static const uint8_t pass[]={0,3,1,2,2,3,0,1,0,3,1,2};
         unsigned flags=pass[mode-37];
         return red && (flags&2) ? RED : green && (flags&1) ? GREEN : BLUE;
     }
+    if (mode>=80 && mode<=82) return to_format(green ? GREEN : BLUE, mode-80);
     if (mode==31 || mode==32) return green ? GREEN : BLUE;
     if (mode>=23 && mode<=25) {
         unsigned a = green ? (mode==25 ? 0 : 0x37) : 0x12;
@@ -421,6 +525,9 @@ static int render(Ge *ge, unsigned mode, unsigned scale, unsigned repeats, const
     int rc = 0;
     for (unsigned i = 0; i < repeats && !rc; ++i) {
         if (mode == 7) memset((uint8_t *)ram + TRANSFER, 0, 24);
+        /* The list is built once and replayed: case 67's block transfer
+         * overwrites the texels it starts from, so put them back. */
+        if (mode == 67) for (unsigned j=0;j<64;j++) ram[TEXELS/4+j]=0xffff0000;
         ge_reset(ge);
         rc = ge_start(ge, RAM);
         if (!rc) rc = gpu_render(ge, scale, guest, guest_write, NULL, actual, stride);
@@ -429,7 +536,7 @@ static int render(Ge *ge, unsigned mode, unsigned scale, unsigned repeats, const
     unsigned elapsed = (unsigned)(sceKernelGetProcessTimeWide() - start);
     unsigned errors = 0, first = 0, first_ref = 0, first_x = 0, first_y = 0;
     if (!rc) for (unsigned y = 0; y < 272*scale; ++y) for (unsigned x = 0; x < 480*scale; ++x) {
-        uint32_t pixel = (*actual)[y*(*stride)+x] & ((mode>=23 && mode<=25) || (mode>=55 && mode<=58) ? 0xffffffffu : 0xffffffu);
+        uint32_t pixel = (*actual)[y*(*stride)+x] & ((mode>=23 && mode<=25) || (mode>=55 && mode<=58) || (mode>=68 && mode<=71) ? 0xffffffffu : 0xffffffu);
         uint32_t ref = expected(mode, x, y, scale);
         if (pixel != ref && !errors++) { first = pixel; first_ref = ref; first_x = x; first_y = y; }
     }
@@ -456,6 +563,37 @@ static int show(unsigned mode, unsigned s, unsigned view, const uint32_t *actual
     return gpu_present();
 }
 
+static void put32(uint8_t *p,uint32_t v) { p[0]=v;p[1]=v>>8;p[2]=v>>16;p[3]=v>>24; }
+static int save_view(const char *kind,unsigned mode,unsigned scale,const uint32_t *pixels,uint32_t stride) {
+    uint8_t header[54]={0};
+    memcpy(header,"BM",2); put32(header+2,sizeof(header)+sizeof(export_bmp));
+    put32(header+10,sizeof(header)); put32(header+14,40); put32(header+18,960);put32(header+22,544);
+    header[26]=1;header[28]=24;put32(header+34,sizeof(export_bmp));
+    for(unsigned y=0;y<544;y++) for(unsigned x=0;x<960;x++) {
+        uint32_t ref=expected(mode,x*scale/2,y*scale/2,scale);
+        uint32_t gpu=pixels[(y*scale/2)*stride+x*scale/2];
+        uint32_t v=!strcmp(kind,"gpu")?gpu:!strcmp(kind,"ref")?ref:(gpu^ref);
+        size_t at=((size_t)(543-y)*960+x)*3;
+        export_bmp[at]=v;export_bmp[at+1]=v>>8;export_bmp[at+2]=v>>16;
+    }
+    char path[128];snprintf(path,sizeof(path),"ux0:data/gegpu0001-%02u-%ux-%s.bmp",mode+1,scale,kind);
+    SceUID f=sceIoOpen(path,SCE_O_WRONLY|SCE_O_CREAT|SCE_O_TRUNC,0666);
+    if(f<0)return f;
+    int a=sceIoWrite(f,header,sizeof(header)),b=sceIoWrite(f,export_bmp,sizeof(export_bmp));
+    sceIoClose(f);
+    record("EXPORT path=%s bytes=%u rc=%d\n",path,(unsigned)(a+b),a==(int)sizeof(header)&&b==(int)sizeof(export_bmp)?0:-1);
+    return a==(int)sizeof(header)&&b==(int)sizeof(export_bmp)?0:-1;
+}
+static int save_views(unsigned mode,unsigned scale,const uint32_t *pixels,uint32_t stride) {
+    int rc=0;
+    for(unsigned i=0;i<3;i++) {
+        const char *names[] = {"gpu","ref","diff"};
+        int r=save_view(names[i],mode,scale,pixels,stride);
+        if(r && !rc)rc=r;
+    }
+    return rc;
+}
+
 static int run_all(Ge *ge, const uint32_t **pixels, uint32_t *stride) {
     unsigned failed = 0;
     for (unsigned s=1; s<=2; ++s) for (unsigned c=0; c<CASES; ++c) {
@@ -477,7 +615,10 @@ int main(void) {
     uint32_t stride;
     unsigned mode=0, scale=2, view=0, last=0;
     int probes = external_probes(ge);
-    int suite = run_all(ge, &pixels, &stride);
+    /* gegpu0001.quick: run the external probes only, for a fast loop. */
+    SceIoStat quick;
+    int suite = sceIoGetstat("ux0:data/gegpu0001.quick", &quick) == 0 ?
+        (record("SUITE skipped\n"), 0) : run_all(ge, &pixels, &stride);
     rc = render(ge, mode, scale, 1, &pixels, &stride);
     if (!rc) rc = show(mode, scale, view, pixels, stride);
     if (!rc) record("PRESENTED\n");
@@ -501,7 +642,8 @@ int main(void) {
         if (pressed & SCE_CTRL_TRIANGLE) scale = 3-scale;
         if (pressed & SCE_CTRL_SQUARE) view = (view+1)%4;
         if (pressed & SCE_CTRL_CIRCLE) suite = run_all(ge, &pixels, &stride);
-        if (mode!=previous || (pressed & (SCE_CTRL_TRIANGLE|SCE_CTRL_CROSS|SCE_CTRL_CIRCLE)))
+        if ((pressed&SCE_CTRL_CROSS) && (input.buttons&SCE_CTRL_LTRIGGER)) rc=save_views(mode,scale,pixels,stride);
+        else if (mode!=previous || (pressed & (SCE_CTRL_TRIANGLE|SCE_CTRL_CROSS|SCE_CTRL_CIRCLE)))
             rc = render(ge, mode, scale, 1, &pixels, &stride);
         if (!rc && pressed) rc = show(mode, scale, view, pixels, stride);
         if (!pressed) sceDisplayWaitVblankStart();

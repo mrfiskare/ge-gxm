@@ -2,6 +2,12 @@
 // GE integer fragment path. Based on PPSSPP GPU/Software/DrawPixel.cpp and
 // Sampler.cpp (Copyright 2013- PPSSPP Project, GPL-2.0-or-later), and the
 // NativeRes nodepth shader's four-point bilinear filter (GPL-3.0-or-later).
+// shacc: precise
+// shacc: exact-math
+// (With the compiler's fast precision the varyings arrive as fp16: a texture
+// coordinate then picks the wrong texel or bilinear weight, and a vertex
+// colour comes in up to 0.25 levels low. NativeRes' GE shaders ask for the
+// same two options for the same reason.)
 float3 blendTerm(float3 c, float3 f) {
     return sign(f)*floor((c*2+1)*(abs(f)*2+1)*(1.0/1024));
 }
@@ -12,12 +18,17 @@ float3 factor(float id, float3 other, float src, float dst, float3 fixedColor) {
     if (id>=6) f*=2;
     return frac(id*0.5)>0 ? 255-f : f;
 }
-float4 sampleGE(sampler2D tex, float2 uv, float4 size) {
-    float2 st=uv*size.xy*16;
-    float2 grid=(sign(st)*floor(abs(st))-size.z)*(1.0/16);
-    float2 lo=(floor(grid)+0.5)/size.xy;
-    float2 hi=lo+1.0/size.xy;
-    float2 w=frac(grid)*size.w;
+// A texture with no mip levels, the GE's way: point filtering is a single
+// fetch, and the GE's 1/16 truncation cannot move which texel that is, so the
+// sampler picks it (and wraps); linear filtering is the four taps the GE
+// mixes with 1/16 weights.
+float4 sampleLevel(sampler2D tex, float2 uv, float2 size, float filt) {
+    if (filt==0) return floor(tex2D<float4>(tex,uv)*255+0.03125);
+    float2 st=uv*size*16;
+    float2 grid=(sign(st)*floor(abs(st))-8)*(1.0/16);
+    float2 lo=(floor(grid)+0.5)/size;
+    float2 hi=lo+1.0/size;
+    float2 w=frac(grid);
     float4 a=tex2D<float4>(tex,lo);
     float4 b=tex2D<float4>(tex,float2(hi.x,lo.y));
     float4 c=tex2D<float4>(tex,float2(lo.x,hi.y));
@@ -26,19 +37,122 @@ float4 sampleGE(sampler2D tex, float2 uv, float4 size) {
     float4 bottom=floor(lerp(c,d,w.x)*255+0.03125);
     return floor(lerp(top,bottom,w.y));
 }
+
+// One texel of the mip atlas, with the GE's wrap: the sampler only knows the
+// whole atlas, so repeat and clamp happen here, on texel coordinates.
+float4 atlasTexel(sampler2D tex, float2 texel, float2 size, float top, float2 atlas, float2 held) {
+    float2 t=lerp(texel-floor(texel/size)*size,clamp(texel,0,size-1),held);
+    return floor(tex2D<float4>(tex,(t+float2(0.5,top+0.5))/atlas)*255+0.03125);
+}
+
+// One mip level out of the atlas, the GE's way: the texel coordinate
+// truncated to 1/16, then point filtering or the four taps the GE mixes with
+// 1/16 weights (ppsspp-ref Sampler.cpp).
+float4 atlasLevel(sampler2D tex, float2 uv, float2 size, float top, float2 atlas, float2 held, float filt) {
+    float2 st=uv*size*16;
+    float2 grid=(sign(st)*floor(abs(st))-(filt!=0 ? 8 : 0))*(1.0/16);
+    float2 base=floor(grid);
+    if (filt==0) return atlasTexel(tex,base,size,top,atlas,held);
+    float2 w=grid-base;
+    float4 a=atlasTexel(tex,base,size,top,atlas,held);
+    float4 b=atlasTexel(tex,base+float2(1,0),size,top,atlas,held);
+    float4 c=atlasTexel(tex,base+float2(0,1),size,top,atlas,held);
+    float4 d=atlasTexel(tex,base+float2(1,1),size,top,atlas,held);
+    return floor(lerp(floor(lerp(a,b,w.x)),floor(lerp(c,d,w.x)),w.y));
+}
+
+// The texel the GE samples. Its mip level is the draw's gradient (automatic
+// mode) or slope, less this pixel's log2 of 1/w; no detail at all magnifies
+// at level 0; the level is capped at the last one, and two levels mix with
+// 1/16 weights (ppsspp-ref Rasterizer.cpp CalculateSamplingParams,
+// Sampler.cpp). sizeInfo.z packs the magnifying filter with the wrap modes,
+// sizeInfo.w is the minifying filter, and lod.y is level 0's height: the
+// atlas stacks the levels, so sizeInfo.xy is taller than the texture.
+float4 sampleGE(sampler2D tex, float2 uv, float4 size, float4 lod, float detail) {
+    if (lod.z<=0) return sampleLevel(tex,uv,size.xy,size.w);
+    float code=size.z;
+    float2 held;
+    held.y=floor(code*0.25); code-=held.y*4;
+    held.x=floor(code*0.5);
+    float mag=code-held.x*2;
+    float2 base=float2(size.x,lod.y);
+    if (detail<=0) return atlasLevel(tex,uv,base,0,size.xy,held,mag);
+    float level=min(detail,lod.z);
+    if (lod.w==0) level+=8;
+    float whole=floor(level*(1.0/16));
+    // Level n starts where all the levels above it end: h*(2 - 2^(1-n)).
+    float4 first=atlasLevel(tex,uv,max(floor(base*exp2(-whole)),1),lod.y*(2-exp2(1-whole)),size.xy,held,size.w);
+    float part=lod.w!=0 ? level-whole*16 : 0;
+    if (part==0) return first;
+    float4 next=atlasLevel(tex,uv,max(floor(base*exp2(-whole-1)),1),lod.y*(2-exp2(-whole)),size.xy,held,size.w);
+    return floor(lerp(first,next,part*(1.0/16)));
+}
+
+// A component of the GE's texture coordinate plane is whole pixel steps plus
+// the remainder's floor, which keeps the fixed point exact in float32.  The
+// three components are written out rather than factored into a function: the
+// shader compiler shares the gradient between calls to one, so s's step ends
+// up in q.
+#define PLANE_AT(p0, p1, px) (((p0).x + (p0).y*(px).x + (p0).z*(px).y \
+    + floor(((p1).x + (p1).y*(px).x + (p1).z*(px).y)*(1.0/16384))) * (p0).w)
 __nativecolor __regformat unsigned char4 main(
     __regformat unsigned char4 target:FRAGCOLOR, float4 pos:WPOS,
     float2 uv:TEXCOORD0, float4 color:TEXCOORD1, float2 fog:TEXCOORD2,
+    float2 pixelPos:TEXCOORD3,
     uniform sampler2D tex, uniform float4 sizeInfo, uniform float4 texMode,
     uniform float4 env, uniform float4 fogColor, uniform float4 blendMode,
     uniform float4 fixA, uniform float4 fixB, uniform float4 writeMask,
     uniform float4 d0, uniform float4 d1, uniform float4 d2, uniform float4 d3,
     uniform float4 state, uniform float4 test, uniform float4 stencil,
-    uniform float4 alphaOp, uniform float4 colorRef, uniform float4 colorMask) : COLOR {
+    uniform float4 alphaOp, uniform float4 colorRef, uniform float4 colorMask,
+    uniform float4 failOp, uniform float4 uvS0, uniform float4 uvS1,
+    uniform float4 uvT0, uniform float4 uvT1, uniform float4 uvLod,
+    uniform float4 frame) : COLOR {
+    // The pixel the fragment covers, from pixel_v.cg's varying (times w, like
+    // the colour and the fog): WPOS does reach the shader, but a texture
+    // coordinate derived from it comes out constant over the primitive.
+    float2 px=floor(pixelPos/fog.y);
     float4 src=floor(color*(255/fog.y)+0.01);
     float4 dst=(float4)target;
+    unsigned char3 masked=(unsigned char3)src.rgb & (unsigned char3)colorMask.rgb;
     if (texMode.x>=0) {
-        float4 t=sampleGE(tex,uv,sizeInfo);
+        float2 st=uv;
+        if (texMode.w!=0) {
+            float sp=PLANE_AT(uvS0,uvS1,px);
+            float tp=PLANE_AT(uvT0,uvT1,px);
+            if (texMode.w>1.5) {
+                // Through mode never divides: its q is the constant 1.
+                st=float2(sp,tp);
+            } else {
+                // The GE divides s and t by q, the screen-linear 1/w; fog.y
+                // carries w, so this multiplies instead. Where q is not
+                // positive the GE samples the last texel, whatever s and t
+                // are (PPSSPP GE_NONPOSITIVE_Q_UV).
+                st=fog.y>0 ? float2(sp,tp)*fog.y : float2(0.999984741,0.999984741);
+            }
+        }
+        // How much the GE's mip level grows from this pixel's 1/w, in 1/16
+        // levels: the exponent and top four mantissa bits of q = 1/w
+        // (ppsspp-ref GEMath.h GELog16), taken from w's own log2, since a
+        // reciprocal of a varying comes out as one value per primitive. The
+        // mantissa goes through a polynomial rather than exp2: anything in a
+        // fragment's texture address path that the compiler cannot iterate,
+        // exp2 and reciprocals among them, it hoists, and the level then
+        // stops following the pixel. The polynomial is within 7e-9 of 2^f
+        // over [0,1), which no 1/16 level boundary can tell apart.
+        // How much the GE's mip level grows from this pixel's 1/w, in 1/16
+        // levels: 16*log2(w), where w is this fragment's own. The GE takes
+        // q = 1/w apart instead, into its exponent and the top four bits of
+        // its mantissa (ppsspp-ref GEMath.h GELog16), which reads the
+        // mantissa linearly where log2 reads it logarithmically, so this
+        // runs up to 1.4 sixteenths of a level high. Correcting it needs a
+        // second value from the same log2, and this compiler answers any
+        // second value in a fragment's texture address path by evaluating
+        // the whole chain once per primitive instead of per pixel, which
+        // costs whole levels rather than a fraction of one: measured, and
+        // recorded in docs/validation.md with the probes it leaves failing.
+        float detail=uvLod.x+16*log2(max(fog.y,1e-30));
+        float4 t=sampleGE(tex,st,sizeInfo,uvLod,detail);
         float3 rgb;
         if (texMode.x<0.5) rgb=(src.rgb+1)*t.rgb;
         else if (texMode.x<1.5) rgb=texMode.y>0 ? (src.rgb+1)*(255-t.a)+(t.rgb+1)*t.a : t.rgb*256;
@@ -52,9 +166,27 @@ __nativecolor __regformat unsigned char4 main(
     if (fogColor.a>0) src.rgb=floor((f*(src.rgb-fogColor.rgb)+fogColor.rgb*255+255)*(1.0/256));
     float a=(float)((unsigned char)src.a & (unsigned char)test.w);
     float s=(float)(target.a & (unsigned char)stencil.w);
-    if ((a-test.x)*(test.y-a)*test.z<0 || (s-stencil.x)*(stencil.y-s)*stencil.z<0) discard;
-    unsigned char3 masked=(unsigned char3)src.rgb & (unsigned char3)colorMask.rgb;
-    if (colorRef.a==0 || (colorRef.a>=2 && (all(masked==(unsigned char3)colorRef.rgb) != (colorRef.a==2)))) discard;
+    // The alpha test applies whenever it is enabled; with it off the bounds
+    // in test always pass, so no separate gate is needed (state.w is the
+    // logic operation).
+    if ((a-test.x)*(test.y-a)*test.z<0) discard;
+    if (colorRef.a==1 || (colorRef.a==3 && !all(masked==(unsigned char3)colorRef.rgb)) ||
+        (colorRef.a==4 && all(masked==(unsigned char3)colorRef.rgb))) discard;
+    float stencilPasses=(s-stencil.x)*(stencil.y-s)*stencil.z;
+    if (stencilPasses<0) {
+        float result=target.a;
+        if (failOp.x==1) result=0;
+        else if (failOp.x==2) result=failOp.y;
+        else if (failOp.x==3) result=255-target.a;
+        else if (failOp.x==4) result=min(255.0,(float)target.a+1.0);
+        else if (failOp.x==5) result=max(0.0,(float)target.a-1.0);
+        else if (failOp.x==6) result=target.a>=255 ? 0 : target.a+1;
+        else if (failOp.x==7) result=target.a<=0 ? 255 : target.a-1;
+        unsigned char mask=(unsigned char)failOp.z;
+        unsigned char outputAlpha=(unsigned char)result;
+        outputAlpha=(outputAlpha & ~mask)|(target.a & mask);
+        return unsigned char4(target.rgb,outputAlpha);
+    }
     if (blendMode.w>0) {
         float3 sa=blendTerm(src.rgb,factor(blendMode.x,dst.rgb,src.a,dst.a,fixA.rgb));
         float3 db=blendTerm(dst.rgb,factor(blendMode.y,src.rgb,src.a,dst.a,fixB.rgb));
@@ -66,7 +198,7 @@ __nativecolor __regformat unsigned char4 main(
         else src.rgb=abs(src.rgb-dst.rgb);
     }
     if (state.x>0) {
-        float2 cell=frac(floor(pos.xy*state.y)*0.25)*4;
+        float2 cell=frac(px*0.25)*4;
         float4 col=float4(0,1,2,3);
         float4 weights=saturate(1-abs(cell.y-col));
         src.rgb+=dot(weights.x*d0+weights.y*d1+weights.z*d2+weights.w*d3,saturate(1-abs(cell.x-col)));
@@ -76,8 +208,10 @@ __nativecolor __regformat unsigned char4 main(
     else if (alphaOp.x==1) src.a=0;
     else if (alphaOp.x==2) src.a=alphaOp.y;
     else if (alphaOp.x==3) src.a=255-dst.a;
-    else if (alphaOp.x==4) src.a=min(255,dst.a+1);
-    else if (alphaOp.x==5) src.a=max(0,dst.a-1);
+    else if (alphaOp.x==4) src.a=min(255.0,dst.a+1.0);
+    else if (alphaOp.x==5) src.a=max(0.0,dst.a-1.0);
+    else if (alphaOp.x==6) src.a=dst.a>=255 ? 0 : dst.a+1;
+    else if (alphaOp.x==7) src.a=dst.a<=0 ? 255 : dst.a-1;
     unsigned char4 pixel=(unsigned char4)src;
     if (state.z>=0) {
         unsigned char3 u=pixel.rgb,v=target.rgb;
@@ -89,5 +223,21 @@ __nativecolor __regformat unsigned char4 main(
         pixel.rgb=(b0 & ~u & ~v)|(b1 & ~u & v)|(b2 & u & ~v)|(b3 & u & v);
     }
     unsigned char4 keep=(unsigned char4)writeMask;
-    return (target & keep) | (pixel & ~keep);
+    unsigned char4 stored=(target & keep) | (pixel & ~keep);
+    // The PSP keeps only what its draw buffer's format holds, and reads back
+    // what it stored: 565, 5551 and 4444 keep each channel's top bits and
+    // give them back with those bits repeated into the low ones, which is
+    // what the next blend, logic operation or stencil test then sees
+    // (ppsspp-ref Common/ColorConv.h RGB565ToRGBA8888, RGBA5551ToRGBA8888,
+    // RGBA4444ToRGBA8888). 565 holds no alpha at all and reads as opaque.
+    if (frame.y>0) {
+        float3 bits=frame.yzw;
+        float3 step=exp2(8-bits);
+        float3 held=floor(float3(stored.rgb)/step);
+        stored.rgb=(unsigned char3)(held*step+floor(held/exp2(2*bits-8)));
+        float a=(float)stored.a;
+        stored.a=(unsigned char)(frame.x==0 ? 255.0 : frame.x==1 ? (a>=128 ? 255.0 : 0.0)
+            : frame.x==2 ? floor(a*(1.0/16))*17 : a);
+    }
+    return stored;
 }

@@ -16,6 +16,7 @@ p.add_argument('--vpk', type=Path, default=Path('build/vita/gecheck.vpk'))
 p.add_argument('--async-pipelines', action='store_true')
 p.add_argument('--cold', action='store_true')
 p.add_argument('--probes', type=Path, help='directory of external geprobe snapshots')
+p.add_argument('--probes-only', action='store_true', help='skip the built-in suite (debugging loop)')
 p.add_argument('--warm-from', type=Path, help='shader-cache-generated directory from a matching cold run')
 args = p.parse_args()
 exe, config, profile = (x.resolve(strict=True) for x in (args.exe, args.config, args.profile))
@@ -39,8 +40,10 @@ candidate = app / ('ge-' + digest[:16] + '.bin')
 oracle = profile / 'ux0/data/gegpu0001.log'
 stop = oracle.with_suffix('.stop')
 probe_path=oracle.with_suffix('.probes')
+quick_path=oracle.with_suffix('.quick')
 probe_owned=False
-if candidate.exists() or stop.exists() or probe_path.exists():
+quick_owned=False
+if candidate.exists() or stop.exists() or probe_path.exists() or quick_path.exists():
     raise SystemExit('Candidate or stop path already exists')
 shader_cache = exe.parent / 'cache/shaders/GEGPU0001'
 cache_backup = None
@@ -84,6 +87,10 @@ try:
             for job in jobs:
                 f.write(job.read_bytes())
         (evidence/'jobs.txt').write_text('\n'.join(j.name for j in jobs))
+    if args.probes_only:
+        with quick_path.open('xb') as f:
+            quick_owned=True
+            f.write(b'1\n')
     (evidence / 'vpk.sha256').write_text(digest + '\n')
     default_cfg.write_bytes(effective)
     with subprocess.Popen([str(exe), '--config-location', str(default_cfg), '--frontend', 'sdl',
@@ -123,6 +130,8 @@ try:
     checks = re.findall(r'^CASE (\d+) .* scale=([12]) pixels=(\d+) mismatches=0 rc=0 ',result.split('SUITE')[0],re.M)
     expected = [(str(i),str(s),str(480*272*s*s)) for s in (1,2) for i in range(cols)] if suite and (cols:=int(suite[1])//2)>=11 else []
     success = clean and expected and checks == expected and len(checks)==int(suite[1]) and 'PRESENTED' in result
+    if args.probes_only:
+        success = clean and 'SUITE skipped' in result and 'PRESENTED' in result
     if args.probes:
         from collections import Counter
         probes=re.findall(r'^PROBE (\d+) rc=(-?\d+) fault=(\w+) crc=(\w+) expected=(\w+)',result,re.M)
@@ -132,6 +141,8 @@ finally:
     candidate.unlink()
     if probe_owned:
         probe_path.unlink()
+    if quick_owned:
+        quick_path.unlink()
     if stop_owned:
         stop.unlink()
     if cache_isolated and shader_cache.exists():

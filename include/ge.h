@@ -9,7 +9,7 @@ typedef struct Ge Ge;
 typedef struct { float x, y, z; uint32_t rgba; float u, v, w, fog; } GeVertex;
 typedef struct {
     uint32_t clear, depth_test, depth_func, depth_write, color_write, blend;
-    uint32_t texture_width, texture_height, texture_wrap;
+    uint32_t texture_width, texture_height, texture_wrap, texture_levels;
     const uint8_t *texture;
     float stencil[2][4], write[4];
     uint32_t frame_read, equation;
@@ -17,7 +17,19 @@ typedef struct {
     float alpha[4];
     uint32_t fixed_a, fixed_b;
     float planes[4][4];
-    float pixel[18][4];
+    /* The stencil operation for a fragment the depth test rejects, or zero:
+     * the backend draws such a pass before this one, with the depth test
+     * inverted and only stencil written. */
+    uint32_t depth_fail;
+    /* Counts decodes of the texture this draw samples, so a backend can tell
+     * the same decoded texels from new ones at the same address. Every field
+     * above `pixel` describes state a backend sets once per change; `pixel`
+     * holds the per-primitive uniforms. */
+    uint32_t texture_serial;
+    /* The GE's scissor, inclusive, in PSP pixels: the backend clips every
+     * draw to it. */
+    uint32_t scissor[4];
+    float pixel[25][4];
 } GeRaster;
 /* A draw is a triangle list. Vertex positions are in PSP pixels; Z is [0,1].
  * Callback storage expires on return. Return zero on success or a negative error. */
@@ -39,6 +51,9 @@ int ge_run(Ge *, uint32_t stall, uint32_t budget, GeRead, GeDraw, void *);
 int ge_run_memory(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, GeDraw, void *);
 uint32_t ge_fault(const Ge *); /* failing command word or bad address */
 uint32_t ge_stage(const Ge *); /* diagnostic stage, not an implementation status */
+/* Whether submission accepts this command word: for replaying a recorded
+ * list that may hold commands outside the documented paths. */
+int ge_accepts(uint32_t command);
 #ifdef __cplusplus
 }
 #endif
