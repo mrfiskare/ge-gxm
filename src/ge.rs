@@ -172,13 +172,14 @@ fn check(c: Command) -> bool {
     match c.opcode() {
         op::NOP | 0xff | op::BASE | op::OFFSET_ADDRESS | op::ORIGIN | op::VERTEX_ADDRESS |
         op::INDEX_ADDRESS | op::JUMP | op::CALL | op::RET | op::END | op::FINISH | op::PRIM => true,
-        op::VERTEX_TYPE => d & !0x81_dfff == 0 && d & 0x180 != 0 &&
+        op::VERTEX_TYPE => d & !0x9d_dfff == 0 && d & 0x180 != 0 &&
             !matches!((d >> 2) & 7, 1..=3),
         op::BEZIER | op::SPLINE => true,
         0x36 => d & !0x7f7f == 0,
         0x37 => d<=2,
         0x38 | 0x51 | 0x17..=0x1b => d <= 1,
         0x2a => d < 96,
+        0x2c..=0x33 => nativeres_core::ge_state::float24(d).is_finite(),
         0x2b | 0x5b | 0x63..=0x8e => nativeres_core::ge_state::float24(d).is_finite(),
         0x53 => d <= 7,
         0x54 | 0x56 | 0x57 | 0x5c | 0x8f..=0x9a => true,
@@ -273,7 +274,7 @@ impl Visitor<'_> {
         let surface = patch::Surface::of(command.opcode()==op::SPLINE,command.data(),ge.register(0x36)).ok_or(-2)?;
         let count = patch::Surface::point_count(command.data()) as usize;
         let f = ge.vertex_format();
-        if count>patch::MAX_POINTS || f.is_through() || f.has_weights() || f.index_format()!=IndexFormat::None || ge.is_texture_enabled() { return Err(-2); }
+        if count>patch::MAX_POINTS || f.is_through() || f.has_weights() || f.morph_count()!=1 || f.index_format()!=IndexFormat::None || ge.is_texture_enabled() { return Err(-2); }
         let sampled = patch::Sampled { normals:ge.register(0x17)!=0,colors:f.has_color(),texcoords:false,facing:ge.register(0x38)!=0 };
         let mut points = [patch::ControlPoint::ZERO;patch::MAX_POINTS];
         for (i,p) in points[..count].iter_mut().enumerate() {
@@ -378,6 +379,9 @@ impl Visitor<'_> {
         if (3..=5).contains(&prim) && (left, top, right, bottom) != (0, 0, 479, 271) { return Err(-2); }
         let clear = ge.is_clear_mode();
         let textured = !clear && ge.is_texture_enabled();
+        let morph_count=f.morph_count();
+        if morph_count>1 && (f.is_through() || f.has_weights() || textured || !matches!((f.0>>2)&7,0|7)) { return Err(-2); }
+        let morph_weights: [f32;8]=core::array::from_fn(|i| nativeres_core::ge_state::float24(ge.register(0x2c+i as u8)));
         let blend = !clear && ge.is_blend_enabled();
         let alpha_test = !clear && ge.register(0x22)!=0;
         let tests = !clear && ((!textured && alpha_test) || ge.register(0x27)!=0);
@@ -542,12 +546,44 @@ impl Visitor<'_> {
             let raw = words.get_mut(..n).ok_or(-2)?;
             PspMemory::read_words(mem,address&!3,raw).ok_or(-3)?;
             let bytes = VertexBytes::new(raw,skew);
-            let v = f.decode(&bytes,layout).ok_or(-3)?;
+             let mut v = f.decode(&bytes,layout).ok_or(-3)?;
             let mut clip = ClipVertex::default();
             if let (Some(t),Some((matrix,view_z))) = (&transform,&matrix) {
-                let raw=f.decode_3d(&bytes,layout).ok_or(-3)?;
+                let mut raw=f.decode_3d(&bytes,layout).ok_or(-3)?;
+                let mut normal=f.decode_normal(&bytes,layout);
+                if morph_count>1 {
+                    // PPSSPP VertexDecoderCommon position/color morph kernels:
+                    // accumulate target attributes, then truncate/saturate color.
+                    let mut pos=[0.0;3];
+                    let mut norm=[0.0;3];
+                    let mut color=[0.0;4];
+                    for target in 0..morph_count {
+                        let at=address.checked_add(target*(layout.size/morph_count)).ok_or(-3)?;
+                        let skew=at&3;
+                        let n=((f.bytes_used(layout)+skew+3)/4) as usize;
+                        let mut words=[0;20];
+                        let words=words.get_mut(..n).ok_or(-2)?;
+                        PspMemory::read_words(mem,at&!3,words).ok_or(-3)?;
+                        let bytes=VertexBytes::new(words,skew);
+                        let vertex=f.decode_3d(&bytes,layout).ok_or(-3)?;
+                        let weight=morph_weights[target as usize];
+                        for i in 0..3 { pos[i]+=vertex.position[i]*weight; }
+                        if let Some(n)=f.decode_normal(&bytes,layout) {
+                            for i in 0..3 { norm[i]+=n[i]*weight; }
+                        }
+                        if let Some(c)=vertex.color {
+                            for (acc,chan) in color.iter_mut().zip(c.to_le_bytes()) { *acc+=chan as f32*weight; }
+                        }
+                    }
+                    if !pos.iter().chain(norm.iter()).chain(color.iter()).all(|v| v.is_finite()) { return Err(-2); }
+                    raw.position=pos;
+                    raw.color=raw.color.map(|_| u32::from_le_bytes(color.map(|c| c as u8)));
+                    normal=normal.map(|_|norm);
+                    [v.x,v.y,v.z]=pos;
+                    v.color=raw.color;
+                }
                 let color = if let Some(light) = &lighting {
-                    light.color(&raw,f.decode_normal(&bytes,layout))
+                    light.color(&raw,normal)
                 } else { v.color.unwrap_or(ge.material_color()) };
                 clip = t.to_clip(&v,color);
                 let model=t.model_position(&raw);

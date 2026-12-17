@@ -23,7 +23,8 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "color never", "color always", "color equal", "color different", "cull cw", "cull ccw",
     "signed dither", "logic xor", "logic and", "logic copy inverted",
     "stencil invert", "stencil increment", "stencil decrement", "stencil partial replace", "texture upload reuse",
-    "rgb bit mask", "blend absdiff", "blend fixed rgb", "texture decal", "texture env blend", "texture add"};
+    "rgb bit mask", "blend absdiff", "blend fixed rgb", "texture decal", "texture env blend", "texture add",
+    "vertex morph"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -165,7 +166,7 @@ static void fixture(unsigned mode) {
         vertex(mode==31?75:320,220,0,GREEN); vertex(mode==31?320:75,220,0,GREEN);
         cmd(4, ((mode==31?4:5)<<16)|4);
     }
-    if (mode == 9 || (mode>=33 && mode<=36)) {
+    if (mode == 9 || (mode>=33 && mode<=36) || mode==66) {
         static const float world[] = {1,0,0, 0,1,0, 0,0,1, .125f,-.0625f,0};
         static const float view[] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
         static const float proj[] = {.5f,0,0,0, 0,.5f,0,0, 0,0,1,0, 0,0,0,1};
@@ -189,12 +190,19 @@ static void fixture(unsigned mode) {
                 cmd(0x12,0x79c); cmd(0x2a,0);
                 for (unsigned i=0;i<12;i++) cmd_float(0x2b,i==9?.5f:view[i]);
             }
+            if (mode==66) {
+                cmd(0x12,0x4019c);
+                cmd_float(0x2c,.5f); cmd_float(0x2d,.5f);
+            }
             for (unsigned i=0;i<3;i++) {
                 if (mode==36) ram[cursor++]=0x3f800000;
                 if (mode==35) {
                     ram[cursor++]=RED; ram[cursor++]=0; ram[cursor++]=0; ram[cursor++]=0x3f800000;
                     ram[cursor++]=i==1?0x3f800000:0; ram[cursor++]=i==2?0x3f800000:0; ram[cursor++]=0;
-                } else vertex_float(i==1,i==2,0,i==2?GREEN:RED);
+                } else {
+                    vertex_float(i==1,i==2,0,i==2?GREEN:RED);
+                    if (mode==66) vertex_float((i==1)+1,i==2,0,i==2?RED:GREEN);
+                }
             }
             cmd(0x04, 3 << 16 | 3);
         }
@@ -341,10 +349,10 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if ((mode == 8 || mode == 22 || mode==59) && x >= 64 && x < 320 && y >= 64 && y < 192)
         return tex_colors[(x>=192) + 2*(y>=128)];
     if (mode==33 || mode==34) return x>=96 && x<288 && y>=81 && y<177 ? GREEN : BLUE;
-    if (mode == 9 || mode==35 || mode==36) {
+    if (mode == 9 || mode==35 || mode==36 || mode==66) {
         unsigned xs = px*16+8, ys = py*16+8;
-        if (mode==36) { if (x<64) return BLUE; xs-=1024*scale; }
-        return xs >= 1538*scale && ys >= 1298*scale && xs+ys < 4884*scale ? GREEN : BLUE;
+        if (mode==36 || mode==66) { if (x<64) return BLUE; xs-=1024*scale; }
+        return xs >= 1538*scale && ys >= 1298*scale && xs+ys < 4884*scale ? (mode==66?0x188090:GREEN) : BLUE;
     }
     unsigned green = x >= 75 && x < 320 && y >= 43 && y < 220;
     unsigned red = x >= 200 && x < 460 && y >= 95 && y < 243;

@@ -23,6 +23,7 @@ groups = [
     ('restricted', 'Points, lines/strips, triangle lists/strips/fans and rectangles; 8/16-bit indices or unindexed', (4,18,80,85,88)),
     ('restricted', 'NativeRes patch tessellation, unindexed control points, no texture or weights', (5,6,54,55,56)),
     ('restricted', 'GE matrix/viewport arithmetic, skinning, near clipping and supported culling', (28,29,42,43,58,59,60,61,62,63,66,67,68,69,70,71,76,77,155)),
+    ('restricted', 'Morph targets for unskinned, untextured transform-mode draws with RGBA8888 or no color', tuple(range(44,52))),
     ('restricted', 'Untextured lighting, combined specular only', tuple(range(23,28))+(81,83,84,86,87)+tuple(range(91,155))),
     ('register-only', 'Texture matrix register storage; no implemented texture projection path', (64,65)),
     ('restricted', 'Zero origin, fixed framebuffer and region; limited scissor and transformed Z range', (21,22,156,157,158,159,210,212,213,214,215)),
