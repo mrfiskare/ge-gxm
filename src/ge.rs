@@ -33,7 +33,7 @@ pub struct Raster {
     stencil: [[f32;4];2], write: [f32;4], frame_read: u32, equation: u32,
     filter: u32, texture_func: u32, fog_color: u32, shader: u32,
     alpha: [f32;4], fixed_a: u32, fixed_b: u32,
-    planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4], pixel: [[f32;4];25],
+    planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4], feedback: u32, pixel: [[f32;4];25],
 }
 
 type Read = extern "C" fn(*mut c_void, u32, u32) -> *const u8;
@@ -285,6 +285,30 @@ impl PspMemory for Memory<'_> {
 
 /// One end of a block transfer: where its rows start, how far apart they are,
 /// and the memory they address, which for VRAM wraps at its 2 MiB mirrors.
+/// Whether a draw samples the buffer it draws into, and if so which of its
+/// rows the texture starts at, with the texture's size: a game draws a frame
+/// and reads it back as a texture, which guest memory never held because the
+/// GE wrote those pixels (ppsspp-ref TextureCacheCommon.cpp, framebuffer
+/// textures). Everything the backend cannot serve from the surface it drew
+/// is refused instead: a texture that reads the buffer at another stride or
+/// in another format than it was drawn in, or past its end.
+fn frame_texture(ge: &GeState) -> Result<Option<(u32,u32,u32)>,i32> {
+    let address = (ge.register(0xa0)&0xff_fff0) | (ge.register(0xa8)&0xf_0000)<<8;
+    let format = ge.framebuffer_pixel_format();
+    let bytes = if format == 3 { 4 } else { 2 };
+    let (frame, stride) = (ge.framebuffer_address(), ge.framebuffer_stride());
+    let pitch = stride*bytes;
+    if !(frame..frame+pitch*272).contains(&address) { return Ok(None) }
+    let size = ge.register(0xb8);
+    let (w,h) = (1u32<<(size&15), 1u32<<((size>>8)&15));
+    let offset = address - frame;
+    let row = offset/pitch;
+    if ge.register(0xa8)&0x7ff != stride || ge.register(0xc2)>>8&1 != 0 ||
+        ge.register(0xa1)&0xf != format || offset%pitch != 0 ||
+        w > stride || row+h > 272 { return Err(-25) }
+    Ok(Some((row,w,h)))
+}
+
 /// How many bytes a texture's rows span when the GE reads `width` texels from
 /// each row of a buffer `buffer_width` texels wide: narrower buffers make the
 /// rows overlap, and the last one runs past the buffer's own end
@@ -310,7 +334,11 @@ impl Side {
     }
 }
 
-struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, stopped: &'a core::cell::Cell<bool>, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures }
+struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, stopped: &'a core::cell::Cell<bool>, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
+    /// The draw and depth buffers this list has drawn into, or zero before
+    /// its first draw: one surface each, so a second address is refused
+    /// rather than quietly composited onto the first.
+    buffers: (u32, u32) }
 
 // Unsupported opcodes are faults even if their payload is zero. The only
 // exception is known enable bits, for which disabling the feature is valid.
@@ -356,7 +384,9 @@ fn check(c: Command) -> bool {
         0x4c | 0x4d => d <= 0xffff,
         0x55 => true,
         0x58 => d <= 255,
-        0x9c | 0x9e => d == 0,
+        // The draw and depth buffers are the caller's surfaces wherever a
+        // list puts them; a list that moves them is refused at the draw.
+        0x9c | 0x9e => true,
         0x9d | 0x9f => d == 512,
         0xd2 => d <= 3,
         0xd3 => d == 0 || d & !0x700 == 1,
@@ -618,6 +648,8 @@ impl Visitor<'_> {
             ge.framebuffer_stride() != 512 || ge.register(0x16) != (271 << 10 | 479) {
             return Err(-21);
         }
+        let buffers = (ge.framebuffer_address(), ge.depth_buffer().0);
+        if self.buffers == (0,0) { self.buffers = buffers } else if self.buffers != buffers { return Err(-21) }
         let (left, top, right, bottom) = ge.scissor();
         if left > right || top > bottom { return Ok(0); }
         let clear = ge.is_clear_mode();
@@ -726,7 +758,7 @@ impl Visitor<'_> {
             frame_read: read as u32, equation: ge.register(0xdf),filter:ge.register(0xc6),
             texture_func:if textured {ge.register(0xc9)} else {0},fog_color:ge.register(0xcf),shader:if generic {3} else {shader as u32},
             alpha, fixed_a:ge.register(0xe0), fixed_b:ge.register(0xe1), planes:[[0.0;4];4], depth_fail:0, texture_serial:0,
-            scissor:[left as u32,top as u32,right as u32,bottom as u32], pixel:[[0.0;4];25] };
+            scissor:[left as u32,top as u32,right as u32,bottom as u32], feedback:0, pixel:[[0.0;4];25] };
         if generic {
             let packed = |v:u32| [(v&255) as f32,((v>>8)&255) as f32,((v>>16)&255) as f32,0.0];
             raster.pixel[0] = [tw as f32,th as f32,
@@ -776,11 +808,23 @@ impl Visitor<'_> {
         let mut submit = |v: &[Vertex], sprite: Option<([[f32;4];6],f32)>| -> Result<(), i32> {
             if textured {
                 stage.set(4);
-                let levels;
-                (raster.texture_width,raster.texture_height,levels,raster.texture) =
-                    self.textures.decode(ge,self.read,self.user)?;
-                raster.texture_levels=levels;
-                raster.texture_serial=self.textures.serial;
+                match frame_texture(ge)? {
+                    Some((row,w,h)) => {
+                        // The pixels this samples are the ones the backend
+                        // has drawn, not anything guest memory holds.
+                        raster.feedback=row+1;
+                        (raster.texture_width,raster.texture_height,raster.texture_levels,raster.texture)=
+                            (w,h,1,core::ptr::null());
+                        raster.texture_serial=0;
+                    }
+                    None => {
+                        let levels;
+                        (raster.texture_width,raster.texture_height,levels,raster.texture) =
+                            self.textures.decode(ge,self.read,self.user)?;
+                        raster.texture_levels=levels;
+                        raster.texture_serial=self.textures.serial;
+                    }
+                }
             }
             if textured {
                 // The GE reads texture coordinates off a fixed-point plane
@@ -1227,7 +1271,7 @@ pub unsafe extern "C" fn ge_run_memory(ge: *mut Ge, stall: u32, budget: u32, rea
     if !ge.active || budget == 0 || stall & 3 != 0 { return -1; }
     let stopped = core::cell::Cell::new(false);
     let mut memory = Memory { read, user, stopped: &stopped };
-    let mut visitor = Visitor { draw, read, write, user, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures };
+    let mut visitor = Visitor { draw, read, write, user, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, buffers: (0,0) };
     ge.list.set_stall(stall);
     let result = walk(&mut ge.list, &mut ge.state, &mut memory, &mut visitor, budget, &mut 0);
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }

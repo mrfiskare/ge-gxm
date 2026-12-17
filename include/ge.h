@@ -29,6 +29,10 @@ typedef struct {
     /* The GE's scissor, inclusive, in PSP pixels: the backend clips every
      * draw to it. */
     uint32_t scissor[4];
+    /* Non-zero when the draw samples the buffer it draws into: the value is
+     * one more than the row of that buffer the texture starts at, and
+     * `texture` is null. The backend samples the pixels it has drawn. */
+    uint32_t feedback;
     float pixel[25][4];
 } GeRaster;
 /* A draw is a triangle list. Vertex positions are in PSP pixels; Z is [0,1].
@@ -54,6 +58,12 @@ uint32_t ge_stage(const Ge *); /* diagnostic stage, not an implementation status
 /* Whether submission accepts this command word: for replaying a recorded
  * list that may hold commands outside the documented paths. */
 int ge_accepts(uint32_t command);
+
+/* Makes the pixels drawn so far readable, for a draw that samples the buffer
+ * it draws into, and hands back where they are and how many pixels apart
+ * their rows lie; NULL if they cannot be had. They are the target's own
+ * resolution. The backend takes one in ge_gxm_snapshot_source (ge_gxm.h). */
+typedef const uint32_t *(*GeFrameSnapshot)(void *, uint32_t *pitch);
 #ifdef __cplusplus
 }
 #endif

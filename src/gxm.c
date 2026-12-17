@@ -28,7 +28,18 @@ struct GeGxm {
     /* Which decoded texture the arena copy above holds. */
     const uint8_t *last_texture;
     uint32_t last_serial;
+    /* How the host hands back the pixels already drawn, for a draw that
+     * samples the buffer it draws into: 480x272 in PSP resolution,
+     * whatever the target's own. */
+    GeFrameSnapshot snapshot;
+    void *snapshot_user;
 };
+
+int ge_gxm_snapshot_source(GeGxm *g, GeFrameSnapshot snapshot, void *user) {
+    if (!g) return -1;
+    g->snapshot = snapshot; g->snapshot_user = user;
+    return 0;
+}
 
 void ge_gxm_destroy(GeGxm *g) {
     if (!g) return;
@@ -212,6 +223,12 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (count > INDEX_COUNT || bytes > g->bytes - g->used) return -6;
     void *start = g->arena + g->used;
     unsigned advanced=r->shader==1 || r->shader==3;
+    /* A draw that samples the buffer it draws into reads the pixels the
+     * backend has drawn, which are the target's own resolution rather than
+     * the PSP's: the texture is that much bigger, and so is every size the
+     * fragment program measures its texels with. Texture coordinates reach
+     * it already divided by the texture's size, so they do not change. */
+    unsigned feedback = r->feedback ? g->scale : 0;
     if (advanced) {
         typedef struct { float x,y,z,w,u,v; uint32_t color; float fog; } Shaded;
         _Static_assert(sizeof(Shaded)==sizeof(GeVertex),"vertex stride");
@@ -222,7 +239,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         }
     } else memcpy(start, vertices, bytes);
     g->used += bytes;
-    unsigned textured = r->texture && (r->color_write || advanced);
+    unsigned textured = (r->texture || r->feedback) && (r->color_write || advanced);
     unsigned vs = r->shader==3 ? 3 : advanced ? 2 : textured;
     unsigned fragment = advanced ? 4+r->frame_read : r->frame_read ? 3 : !r->color_write ? 0 : textured ? 2 : 1;
     if (r->shader==2 && r->color_write) fragment=6;
@@ -277,9 +294,9 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
          * its decodes: the same address and count mean the arena already
          * holds exactly these texels, so a run compares them once instead of
          * once per primitive. */
-        unsigned known = textured && r->texture == g->last_texture
+        unsigned known = !r->feedback && textured && r->texture == g->last_texture
             && r->texture_serial == g->last_serial && size == g->texture_bytes;
-        if (!known && (!textured || size != g->texture_bytes || memcmp(g->arena + offset,r->texture,size)!=0)) {
+        if (!feedback && !known && (!textured || size != g->texture_bytes || memcmp(g->arena + offset,r->texture,size)!=0)) {
             offset = (g->used + 15u) & ~15u;
             if (offset > g->bytes || size > g->bytes - offset) return -6;
             if (textured) {
@@ -289,13 +306,28 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             } else memset(g->arena + offset,255,size);
             g->used = offset + size;
         }
-        if (textured) { g->last_texture = r->texture; g->last_serial = r->texture_serial; }
+        if (textured && !feedback) { g->last_texture = r->texture; g->last_serial = r->texture_serial; }
         void *texels = g->arena + offset;
         SceGxmTexture t;
-        int rc = sceGxmTextureInitLinear(&t, texels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+        int rc;
+        if (feedback) {
+            /* The pixels drawn are in the target the backend is drawing
+             * into: the host ends the scene so they are there to read, and
+             * this reads them where they lie, at the row of the buffer the
+             * texture starts at. */
+            uint32_t pitch = 0;
+            const uint32_t *drawn = g->snapshot ? g->snapshot(g->snapshot_user, &pitch) : NULL;
+            if (!drawn || !pitch) return -25;
+            g->last_texture = NULL;
+            rc = sceGxmTextureInitLinearStrided(&t,
+                (uint32_t *)drawn + (uint64_t)(r->feedback-1)*feedback*pitch,
+                SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width*feedback, height*feedback, pitch*4);
+        } else rc = sceGxmTextureInitLinear(&t, texels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
             width, height, 1);
         /* The fragment program fetches its own texels, mip levels included. */
-        if (!rc) rc = sceGxmTextureSetMinFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
+        /* A strided texture takes its minifying filter from the magnifying
+         * one: the bits that would hold it are part of its stride. */
+        if (!rc && !feedback) rc = sceGxmTextureSetMinFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
         if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
         if (!rc) rc = sceGxmTextureSetUAddrMode(&t, r->texture_wrap & 1 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
         if (!rc) rc = sceGxmTextureSetVAddrMode(&t, r->texture_wrap & 0x100 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
@@ -305,7 +337,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         if (advanced) {
             float fog[]={r->fog_color&255,(r->fog_color>>8)&255,(r->fog_color>>16)&255,r->texture_func&65536?2:1};
             float bilinear=(r->filter&1);
-            float size_info[]={width,height,bilinear?8.0f:0.0f,bilinear};
+            float scaled=feedback?(float)feedback:1.0f;
+            float size_info[]={width*scaled,height*scaled,bilinear?8.0f:0.0f,bilinear};
             if (!rc) rc=sceGxmSetVertexUniformBuffer(ctx,1,g->arena+INDEX_BYTES);
             unsigned j=r->frame_read;
             if (fragment!=7) {
@@ -327,8 +360,9 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         memcpy(state,r->pixel[12],sizeof(state));
         state[1]=1.0f/g->scale;
         memcpy(size,r->pixel[0],sizeof(size));
-        size[0]=textured?r->texture_width:8;
-        size[1]=textured?r->texture_height:1;
+        unsigned factor=feedback?feedback:1;
+        size[0]=(textured?r->texture_width:8)*factor;
+        size[1]=(textured?r->texture_height:1)*factor;
         int rc=f?0:sceGxmReserveFragmentDefaultUniformBuffer(ctx,&f);
         for (unsigned i=0;i<25 && !rc;i++)
             rc=sceGxmSetUniformDataF(f,g->pixel_params[i],0,4,i==12?state:i==0?size:r->pixel[i]);

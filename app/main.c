@@ -28,7 +28,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "stencil depth fail replace", "stencil depth fail increment", "stencil depth fail decrement", "stencil depth fail invert",
     "depth never", "depth equal", "depth different", "depth lequal", "depth greater", "depth gequal",
     "texture repeat", "texture clamp edge",
-    "frame 565", "frame 5551", "frame 4444"};
+    "frame 565", "frame 5551", "frame 4444", "frame buffer texture"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -283,6 +283,18 @@ static void fixture(unsigned mode) {
         rect(170,43,310,220,50000,GREEN);
         rect(320,43,460,220,60000,GREEN);
     }
+    if (mode==83) {
+        /* A texture that is the draw buffer: the sprite copies the rectangle
+         * drawn above it, which only the pixels already drawn hold. */
+        rect(32,16,96,48,10000,GREEN);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, 0); cmd(0xa8, 0x040000 | 512); cmd(0xa1, 3); cmd(0xb8, 0x0607);
+        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        ram[cursor++] = 0; vertex(200, 100, 10000, 0xffffffff);
+        ram[cursor++] = 64<<16 | 128; vertex(328, 164, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
     if (mode==78 || mode==79) {
         /* Texture coordinates that leave the texture twice over, repeated or
          * clamped at its edge. */
@@ -480,6 +492,12 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         static const unsigned pass[]={0,2,5,3,4,6};
         unsigned area = x>=20 && x<160 ? 1 : x>=170 && x<310 ? 2 : x>=320 && x<460 ? 4 : 0;
         return y>=43 && y<220 && (pass[mode-72] & area) ? GREEN : BLUE;
+    }
+    if (mode==83) {
+        unsigned i = x-200, j = y-100;
+        if (x>=200 && x<328 && y>=100 && y<164)
+            return i>=32 && i<96 && j>=16 && j<48 ? GREEN : BLUE;
+        return x>=32 && x<96 && y>=16 && y<48 ? GREEN : BLUE;
     }
     if ((mode==78 || mode==79) && x>=64 && x<320 && y>=64 && y<192) {
         unsigned tx=(x-64)*16/256, ty=(y-64)*16/128;

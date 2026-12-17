@@ -23,6 +23,7 @@ static SceGxmSyncObject *display_sync[2];
 static int display_result;
 static int displayed;
 static uint32_t *readback;
+static const uint32_t *snapshot(void *, uint32_t *);
 static unsigned back;
 static volatile uint32_t *completion;
 static uint32_t sequence;
@@ -103,6 +104,10 @@ int gpu_init(void) {
             SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, stride, depth, stencil));
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&targets[i].depth, 1.0f);
         sceGxmDepthStencilSurfaceSetBackgroundStencil(&targets[i].depth, 0);
+        /* A draw that samples what has been drawn splits the frame into two
+         * scenes, and depth has to survive the split. */
+        sceGxmDepthStencilSurfaceSetForceLoadMode(&targets[i].depth, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
+        sceGxmDepthStencilSurfaceSetForceStoreMode(&targets[i].depth, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
     }
     SceGxmShaderPatcherParams pp = {.hostAllocCallback=patch_alloc, .hostFreeCallback=patch_free,
         .bufferMemSize=64*1024, .vertexUsseMemSize=64*1024, .fragmentUsseMemSize=64*1024};
@@ -118,18 +123,46 @@ int gpu_init(void) {
     readback = alloc("ge-readback", 960*544*4, 0, NULL);
     if (memory_error) return memory_error;
     CALL(sceGxmShaderPatcherCreate(&pp, &patch));
-    return ge_gxm_create(&backend, ctx, patch, arena, arena_size);
+    int rc = ge_gxm_create(&backend, ctx, patch, arena, arena_size);
+    return rc ? rc : ge_gxm_snapshot_source(backend, snapshot, NULL);
+}
+
+/* The pixels drawn so far, for a draw that samples the buffer it draws into.
+ * The scene has to end for the render to reach memory, so this ends it, takes
+ * the pixels down to PSP resolution, and opens another scene on the same
+ * target, which keeps what is there (the depth surface is forced to load and
+ * store for exactly this). */
+static unsigned scene_scale;
+static const uint32_t *snapshot(void *user, uint32_t *pitch) {
+    (void)user;
+    unsigned i = scene_scale - 1;
+    if (!scene_scale) return NULL;
+    SceGxmNotification notify = {.address = completion, .value = ++sequence};
+    int rc = sceGxmEndScene(ctx, NULL, &notify);
+    if (!rc) rc = sceGxmNotificationWait(&notify);
+    if (rc) return NULL;
+    sceGxmFinish(ctx);
+    /* The scene this opens is not displayed and nothing waits on it, so it
+     * takes no sync object; the frame's own one belongs to the scene the
+     * caller opened. */
+    rc = sceGxmBeginScene(ctx, 0, targets[i].target, NULL, NULL, NULL,
+        &targets[i].color, &targets[i].depth);
+    if (!rc) rc = ge_gxm_begin(backend, scene_scale);
+    *pitch = targets[i].stride;
+    return rc ? NULL : sceGxmColorSurfaceGetData(&targets[i].color);
 }
 
 int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, const uint32_t **pixels, uint32_t *stride) {
     if (scale != 1 && scale != 2) return -1;
     unsigned i = scale - 1;
+    scene_scale = scale;
     ge_gxm_recycle(backend);
     CALL(sceGxmBeginScene(ctx, 0, targets[i].target, NULL, NULL, targets[i].sync, &targets[i].color, &targets[i].depth));
     int rc = ge_gxm_begin(backend, scale);
     if (!rc) rc = ge_gxm_run_memory(backend, ge, 0, 1u<<20, read, write, user);
     SceGxmNotification notify = {.address = completion, .value = ++sequence};
     int end = sceGxmEndScene(ctx, NULL, &notify);
+    scene_scale = 0;
     if (!end) end = sceGxmNotificationWait(&notify);
     sceGxmFinish(ctx);
     *stride = targets[i].stride;
