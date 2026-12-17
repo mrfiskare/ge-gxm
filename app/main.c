@@ -28,7 +28,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "stencil depth fail replace", "stencil depth fail increment", "stencil depth fail decrement", "stencil depth fail invert",
     "depth never", "depth equal", "depth different", "depth lequal", "depth greater", "depth gequal",
     "texture repeat", "texture clamp edge",
-    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices"};
+    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -307,6 +307,22 @@ static void fixture(unsigned mode) {
         vertex(336,60,65280,GREEN); vertex(336,220,65280,GREEN); vertex(80,220,0,GREEN);
         cmd(0x04, 3 << 16 | 6);
     }
+    if (mode==87) {
+        /* A texture whose texels differ in alpha, with the alpha test the
+         * GE applies to each fragment after texturing (ppsspp-ref
+         * DrawPixel.cpp): the texels it rejects leave the buffer alone. */
+        for (unsigned y=0; y<4; ++y) for (unsigned x=0; x<4; ++x)
+            ram[TEXELS/4 + y*4 + x] = (((x>=2) + 2*(y>=2)) & 1 ? 0x20000000u : 0xff000000u)
+                | tex_colors[(x>=2) + 2*(y>=2)];
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, TEXELS); cmd(0xa8, 0x080004); cmd(0xb8, 0x0202);
+        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        cmd(0x22, 1); cmd(0xdb, 0xff << 16 | 128 << 8 | 7);
+        ram[cursor++] = 0; vertex(64, 64, 10000, 0xffffffff);
+        ram[cursor++] = 4<<16 | 4; vertex(320, 192, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
     if (mode==84) {
         /* The narrowest textures the GE draws: four texels across, whose
          * rows are not the eight a linear texture holds. */
@@ -529,6 +545,13 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         static const unsigned pass[]={0,2,5,3,4,6};
         unsigned area = x>=20 && x<160 ? 1 : x>=170 && x<310 ? 2 : x>=320 && x<460 ? 4 : 0;
         return y>=43 && y<220 && (pass[mode-72] & area) ? GREEN : BLUE;
+    }
+    if (mode==87) {
+        /* The same four blocks as the narrow texture case, but the two odd
+         * ones are rejected by the alpha test and keep the clear colour. */
+        if (x < 64 || x >= 320 || y < 64 || y >= 192) return BLUE;
+        unsigned tx = (x - 64)*4/256, ty = (y - 64)*4/128, i = (tx>=2) + 2*(ty>=2);
+        return i & 1 ? BLUE : tex_colors[i];
     }
     if (mode==86) {
         /* Twice each pixel centre, in target pixels: inside the triangle

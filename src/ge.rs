@@ -540,17 +540,21 @@ impl CommandVisitor for Visitor<'_> {
 
 impl Visitor<'_> {
     fn curve(&mut self, command: Command, ge: &GeState, mem: &mut impl PspMemory) -> Result<(),i32> {
-        let surface = patch::Surface::of(command.opcode()==op::SPLINE,command.data(),ge.register(0x36)).ok_or(-2)?;
+        let surface = patch::Surface::of(command.opcode()==op::SPLINE,command.data(),ge.register(0x36)).ok_or(-37)?;
         let count = patch::Surface::point_count(command.data()) as usize;
         let f = ge.vertex_format();
-        if count>patch::MAX_POINTS || f.is_through() || f.has_weights() || f.morph_count()!=1 || f.index_format()!=IndexFormat::None || ge.is_texture_enabled() { return Err(-2); }
-        let sampled = patch::Sampled { normals:ge.register(0x17)!=0,colors:f.has_color(),texcoords:false,facing:ge.register(0x38)!=0 };
+        if count>patch::MAX_POINTS || f.is_through() || f.has_weights() || f.morph_count()!=1 || f.index_format()!=IndexFormat::None { return Err(-38); }
+        // A textured patch takes its texture coordinates from the control
+        // points, which the tessellator interpolates like everything else.
+        let textured = ge.is_texture_enabled() && f.has_texcoords();
+        let sampled = patch::Sampled { normals:ge.register(0x17)!=0,colors:f.has_color(),texcoords:textured,facing:ge.register(0x38)!=0 };
         let mut points = [patch::ControlPoint::ZERO;patch::MAX_POINTS];
         for (i,p) in points[..count].iter_mut().enumerate() {
             let addr = ge.vertex_address.checked_add(i as u32*ge.vertex_layout().size).ok_or(-3)?;
             let v = f.read(mem,addr,ge.vertex_layout()).ok_or(-3)?;
             p.position = [v.x,v.y,v.z].map(|a| a*f.position_scale());
-            if !p.position.iter().all(|a| a.is_finite()) { return Err(-2); }
+            p.texcoord = [v.u,v.v].map(|a| a*f.texcoord_scale());
+            if !p.position.iter().chain(p.texcoord.iter()).all(|a| a.is_finite()) { return Err(-39); }
             p.color = v.color.unwrap_or(ge.material_color()).to_le_bytes();
         }
         let mut vertices = [0;patch::TILE_VERTICES*patch::MAX_VERTEX_WORDS];
@@ -561,7 +565,7 @@ impl Visitor<'_> {
         state.index_address = patch::INDEX_BASE;
         for tile in patch::tiles(&surface) {
             let (n,m) = patch::evaluate(&surface,&points[..count],sampled,&tile,&mut vertices,patch::halves(&mut indices));
-            if n!=tile.vertex_count() || m!=tile.index_count() { return Err(-2); }
+            if n!=tile.vertex_count() || m!=tile.index_count() { return Err(-40); }
             let mut elements=m;
             if ge.register(0x37)==1 {
                 // GE exp175/257: walk left edge down, diagonal up, then
@@ -1665,6 +1669,10 @@ mod tests {
             core::ptr::null()
         }, |s| s.as_ptr())
     }
+    /// The same memory, for a transfer that writes into it.
+    extern "C" fn probe_write(p: *mut c_void, addr: u32, n: u32) -> *mut u8 {
+        probe_read(p, addr, n) as *mut u8
+    }
     extern "C" fn probe_draw(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
         let probe = unsafe { &mut *p.cast::<Probe>() };
         let raster = unsafe { &*r };
@@ -1737,7 +1745,7 @@ mod tests {
         }
         let mut ge = Ge::new();
         assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
-        let rc = unsafe { ge_run(&mut ge, 0, 2_000_000, Some(probe_read), Some(probe_draw), (&mut probe as *mut Probe).cast()) };
+        let rc = unsafe { ge_run_memory(&mut ge, 0, 2_000_000, Some(probe_read), Some(probe_write), Some(probe_draw), (&mut probe as *mut Probe).cast()) };
         println!("probe {path} rows={rows} crc={crc:08x} rc={rc} fault={:08x} stage={} draws={}",
             unsafe { ge_fault(&ge) }, unsafe { ge_stage(&ge) }, probe.draws.len());
         // With ORACLE set to a PPSSPP software-renderer readback of the
