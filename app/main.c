@@ -28,7 +28,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "stencil depth fail replace", "stencil depth fail increment", "stencil depth fail decrement", "stencil depth fail invert",
     "depth never", "depth equal", "depth different", "depth lequal", "depth greater", "depth gequal",
     "texture repeat", "texture clamp edge",
-    "frame 565", "frame 5551", "frame 4444", "frame buffer texture"};
+    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -283,6 +283,30 @@ static void fixture(unsigned mode) {
         rect(170,43,310,220,50000,GREEN);
         rect(320,43,460,220,60000,GREEN);
     }
+    if (mode==85) {
+        /* A rectangle whose depth runs across it, with a depth range that
+         * keeps its middle: the GE draws only the fragments inside the
+         * range. Depth reaches 16320 at x=144 and 48960 at x=272, each a
+         * whole pixel away from any pixel's centre. */
+        cmd(0xd6, 16320); cmd(0xd7, 48960);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4);
+        vertex(80,60,0,GREEN); vertex(336,60,65280,GREEN); vertex(80,220,0,GREEN);
+        vertex(336,60,65280,GREEN); vertex(336,220,65280,GREEN); vertex(80,220,0,GREEN);
+        cmd(0x04, 3 << 16 | 6);
+    }
+    if (mode==84) {
+        /* The narrowest textures the GE draws: four texels across, whose
+         * rows are not the eight a linear texture holds. */
+        for (unsigned y=0; y<4; ++y) for (unsigned x=0; x<4; ++x)
+            ram[TEXELS/4 + y*4 + x] = 0xff000000 | tex_colors[(x>=2) + 2*(y>=2)];
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, TEXELS); cmd(0xa8, 0x080004); cmd(0xb8, 0x0202);
+        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        ram[cursor++] = 0; vertex(64, 64, 10000, 0xffffffff);
+        ram[cursor++] = 4<<16 | 4; vertex(320, 192, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
     if (mode==83) {
         /* A texture that is the draw buffer: the sprite copies the rectangle
          * drawn above it, which only the pixels already drawn hold. */
@@ -492,6 +516,11 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         static const unsigned pass[]={0,2,5,3,4,6};
         unsigned area = x>=20 && x<160 ? 1 : x>=170 && x<310 ? 2 : x>=320 && x<460 ? 4 : 0;
         return y>=43 && y<220 && (pass[mode-72] & area) ? GREEN : BLUE;
+    }
+    if (mode==85) return x>=144 && x<272 && y>=60 && y<220 ? GREEN : BLUE;
+    if (mode==84 && x>=64 && x<320 && y>=64 && y<192) {
+        unsigned tx=(x-64)*4/256, ty=(y-64)*4/128;
+        return tex_colors[(tx>=2) + 2*(ty>=2)];
     }
     if (mode==83) {
         unsigned i = x-200, j = y-100;

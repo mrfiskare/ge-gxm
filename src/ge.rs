@@ -123,13 +123,12 @@ impl Textures {
             desc.height=1<<(size>>8);
         }
         let (w,h) = (desc.width as u32,desc.height as u32);
-        if w < 8 { return Err(-12); }
-        let len = source_extent(&desc, texture::data_size(&desc).ok_or(-2)?);
+        let len = source_extent(&desc, texture::data_size(&desc).ok_or(-28)?);
         let address = desc.address;
         let end = match address {
             0x08000000..=0x0bffffff => 0x0c000000,
             0x04000000..=0x041fffff => 0x04200000,
-            _ => return Err(-2),
+            _ => return Err(-29),
         };
         if len > end-address { return Err(-3); }
         let src = read(user,address,len);
@@ -188,7 +187,6 @@ impl Textures {
     fn decode_levels(&mut self, ge:&GeState, base:&frame::TextureDescriptor, mip:&texture::MipLevels,
         read:Read, user:*mut c_void) -> Result<(u32,u32,u32,*const u8),i32> {
         let (w,h)=(base.width as u32,base.height as u32);
-        if w < 8 { return Err(-12); }
         let rows:u32=(0..mip.count).map(|l| (h>>l).max(1)).sum();
         let total=(w*rows) as usize;
         if total > self.capacity {
@@ -309,6 +307,37 @@ fn frame_texture(ge: &GeState) -> Result<Option<(u32,u32,u32)>,i32> {
     Ok(Some((row,w,h)))
 }
 
+/// A vertex on the segment from `a` to `b`, `t` of the way along. The GE
+/// interpolates in screen space, so every one of these is linear in it.
+fn between(a: &Vertex, b: &Vertex, t: f32) -> Vertex {
+    let mix = |x: f32, y: f32| x + (y - x)*t;
+    let mut rgba = 0;
+    for shift in [0, 8, 16, 24] {
+        let channel = mix(((a.rgba >> shift) & 255) as f32, ((b.rgba >> shift) & 255) as f32);
+        rgba |= ((channel.clamp(0.0, 255.0) + 0.5) as u32) << shift;
+    }
+    Vertex { x: mix(a.x,b.x), y: mix(a.y,b.y), z: mix(a.z,b.z), rgba,
+        u: mix(a.u,b.u), v: mix(a.v,b.v), w: mix(a.w,b.w), fog: mix(a.fog,b.fog) }
+}
+
+/// The triangle's corners after cutting it at one depth plane: the part on
+/// the side the GE keeps, as a fan starting at the first corner.
+fn cut_depth(poly: &[Vertex], depth: f32, keep_above: bool, out: &mut [Vertex; 8]) -> usize {
+    let inside = |v: &Vertex| if keep_above { v.z >= depth } else { v.z <= depth };
+    let mut n = 0;
+    for i in 0..poly.len() {
+        if n + 2 > out.len() { break }
+        let (a, b) = (&poly[i], &poly[(i+1) % poly.len()]);
+        let (ina, inb) = (inside(a), inside(b));
+        if ina { out[n] = *a; n += 1; }
+        if ina != inb && b.z != a.z {
+            out[n] = between(a, b, (depth - a.z)/(b.z - a.z));
+            n += 1;
+        }
+    }
+    n
+}
+
 /// How many bytes a texture's rows span when the GE reads `width` texels from
 /// each row of a buffer `buffer_width` texels wide: narrower buffers make the
 /// rows overlap, and the last one runs past the buffer's own end
@@ -338,7 +367,9 @@ struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_
     /// The draw and depth buffers this list has drawn into, or zero before
     /// its first draw: one surface each, so a second address is refused
     /// rather than quietly composited onto the first.
-    buffers: (u32, u32) }
+    buffers: (u32, u32),
+    /// The kind of primitive the list drew last, for a draw that keeps it.
+    previous_prim: u32 }
 
 // Unsupported opcodes are faults even if their payload is zero. The only
 // exception is known enable bits, for which disabling the feature is valid.
@@ -637,9 +668,11 @@ impl Visitor<'_> {
         let count = data & 65535;
         if count == 0 { return Ok(0); }
         // The GE reads three bits of the primitive field and ignores the
-        // rest (ppsspp-ref GPUCommon.cpp Execute_Prim).
-        let prim = (data >> 16) & 7;
-        let (step, per) = match prim { 0|2 => (1,6), 1 => (2,6), 3 => (3, 3), 4|5 => (1,3), 6 => (2, 6), _ => return Err(-2) };
+        // rest; the eighth value keeps the kind the list drew last, points
+        // if it has drawn none (ppsspp-ref GPUCommon.cpp Execute_Prim,
+        // DrawEngineCommon.cpp SubmitPrim).
+        let prim = match (data >> 16) & 7 { 7 => self.previous_prim, p => { self.previous_prim = p; p } };
+        let (step, per) = match prim { 0|2 => (1,6), 1 => (2,6), 3 => (3, 3), 4|5 => (1,3), _ => (2, 6) };
         let groups = if matches!(prim,4|5) { count.saturating_sub(2) } else { count/step };
         let f = ge.vertex_format();
         // Every draw buffer format is drawn: the narrow ones keep their own
@@ -655,7 +688,7 @@ impl Visitor<'_> {
         let clear = ge.is_clear_mode();
         let textured = !clear && ge.is_texture_enabled();
         let morph_count=f.morph_count();
-        if morph_count>1 && (f.is_through() || f.has_weights() || textured || !matches!((f.0>>2)&7,0|7)) { return Err(-2); }
+        if morph_count>1 && (f.is_through() || f.has_weights() || textured || !matches!((f.0>>2)&7,0|7)) { return Err(-27); }
         let morph_weights: [f32;8]=core::array::from_fn(|i| nativeres_core::ge_state::float24(ge.register(0x2c+i as u8)));
         let blend = !clear && ge.is_blend_enabled();
         let alpha_test = !clear && ge.register(0x22)!=0;
@@ -888,13 +921,19 @@ impl Visitor<'_> {
                 IndexFormat::None => i,
                 IndexFormat::U8 => u32::from(PspMemory::read_u8(mem, ge.index_address + i).ok_or(-3)?),
                 IndexFormat::U16 => u32::from(PspMemory::read_u16(mem, ge.index_address + 2*i).ok_or(-3)?),
-                _ => return Err(-2),
+                // The GE reads 32-bit indices too, little endian like the
+                // rest (ppsspp-ref GPU/Common/VertexDecoderCommon.cpp).
+                IndexFormat::U32 => {
+                    let at = ge.index_address + 4*i;
+                    u32::from(PspMemory::read_u16(mem, at).ok_or(-3)?) |
+                        u32::from(PspMemory::read_u16(mem, at+2).ok_or(-3)?) << 16
+                }
             };
             let address = idx.checked_mul(layout.size).and_then(|n| ge.vertex_address.checked_add(n)).ok_or(-3)?;
             let skew = address&3;
             let n = ((f.bytes_used(layout)+skew+3)/4) as usize;
-            let mut words = [0;20];
-            let raw = words.get_mut(..n).ok_or(-2)?;
+            let mut words = [0;64];
+            let raw = words.get_mut(..n).ok_or(-26)?;
             PspMemory::read_words(mem,address&!3,raw).ok_or(-3)?;
             let bytes = VertexBytes::new(raw,skew);
              let mut v = f.decode(&bytes,layout).ok_or(-3)?;
@@ -978,6 +1017,9 @@ impl Visitor<'_> {
             let depth=(z*65535.0+0.5) as u32;
             f.is_through() || (ge.register(0xd6)..=ge.register(0xd7)).contains(&depth)
         };
+        // The depth range in the same units as a vertex's depth.
+        let (low,high)=(ge.register(0xd6).min(65535) as f32/65535.0,
+            ge.register(0xd7).min(65535) as f32/65535.0);
         let viewport = near_cut::Viewport {
             centre:[0x45,0x46].map(|op| nativeres_core::ge_state::float24(ge.register(op))),
             scale:[0x42,0x43].map(|op| nativeres_core::ge_state::float24(ge.register(op))),
@@ -1081,11 +1123,25 @@ impl Visitor<'_> {
                     } else if corners.iter().any(|v|v.w<=0.0 || !viewport.in_range(v)) { continue; }
                 }
                 for tri in pieces[..used].chunks_exact(3) {
-                let (a,b,last)=(tri[0],tri[1],tri[2]);
-                if !f.is_through() && (!z_range(a.z) || !z_range(b.z) || !z_range(last.z)) {
-                    if a.z==b.z && a.z==last.z { continue; }
-                    return Err(-2);
+                // The GE keeps the fragments whose depth lies in its range
+                // and drops the rest (ppsspp-ref Software/Rasterizer.cpp,
+                // minz and maxz). Depth is linear in screen space, as every
+                // value the GE interpolates is, so cutting the triangle at
+                // the two planes leaves exactly those fragments.
+                let mut polygon=[Vertex::default();8];
+                polygon[..3].copy_from_slice(tri);
+                let mut count=3usize;
+                if !clear {
+                    for (depth,above) in [(low,true),(high,false)] {
+                        let mut next=[Vertex::default();8];
+                        count=cut_depth(&polygon[..count],depth,above,&mut next);
+                        polygon=next;
+                        if count<3 { break }
+                    }
                 }
+                if count<3 { continue }
+                for fan in 0..count-2 {
+                let (a,b,last)=(polygon[0],polygon[fan+1],polygon[fan+2]);
                 if !clear && ge.register(0x1d)!=0 {
                     let area = (b.x-a.x)*(last.y-a.y)-(b.y-a.y)*(last.x-a.x);
                     if area==0.0 || (area>0.0)!=(ge.register(0x9b)!=0) { continue; }
@@ -1098,6 +1154,7 @@ impl Visitor<'_> {
                     Vertex { rgba: if flat { c.rgba } else { b.rgba }, ..b }, Vertex {rgba:if flat {c.rgba} else {last.rgba},..last}]);
                 n+=3;
                 if n==batch.len() { submit(&batch,None)?; n=0; }
+                }
                 }
                 continue;
             }
@@ -1271,7 +1328,7 @@ pub unsafe extern "C" fn ge_run_memory(ge: *mut Ge, stall: u32, budget: u32, rea
     if !ge.active || budget == 0 || stall & 3 != 0 { return -1; }
     let stopped = core::cell::Cell::new(false);
     let mut memory = Memory { read, user, stopped: &stopped };
-    let mut visitor = Visitor { draw, read, write, user, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, buffers: (0,0) };
+    let mut visitor = Visitor { draw, read, write, user, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, buffers: (0,0), previous_prim: 0 };
     ge.list.set_stall(stall);
     let result = walk(&mut ge.list, &mut ge.state, &mut memory, &mut visitor, budget, &mut 0);
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }

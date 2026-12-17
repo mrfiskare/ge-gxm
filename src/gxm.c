@@ -322,12 +322,18 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             rc = sceGxmTextureInitLinearStrided(&t,
                 (uint32_t *)drawn + (uint64_t)(r->feedback-1)*feedback*pitch,
                 SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width*feedback, height*feedback, pitch*4);
+        } else if (width < 8) {
+            /* A linear texture's rows are whole multiples of eight texels;
+             * the GE's narrowest are one, two and four, which a stride says
+             * exactly. */
+            rc = sceGxmTextureInitLinearStrided(&t, texels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+                width, height, width*4);
         } else rc = sceGxmTextureInitLinear(&t, texels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
             width, height, 1);
         /* The fragment program fetches its own texels, mip levels included. */
         /* A strided texture takes its minifying filter from the magnifying
          * one: the bits that would hold it are part of its stride. */
-        if (!rc && !feedback) rc = sceGxmTextureSetMinFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
+        if (!rc && !feedback && width >= 8) rc = sceGxmTextureSetMinFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
         if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
         if (!rc) rc = sceGxmTextureSetUAddrMode(&t, r->texture_wrap & 1 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
         if (!rc) rc = sceGxmTextureSetVAddrMode(&t, r->texture_wrap & 0x100 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
