@@ -1,4 +1,33 @@
-# Validation of the initial implementation
+# Validation
+
+## Expanded GXM conformance
+
+| Check | Result |
+|---|---|
+| Built-in GXM suite, Vulkan, cold and matching warm cache | 120/120 each: 60 fixtures at both resolutions, guest exit and teardown passed |
+| External PSP exact-color probes, Vulkan, 480×272 | 87/107 CRC matches, 18 rendered mismatches, 2 rejected mip filter commands |
+| Host GE tests | 5/5, including 23 hardware-derived transfer stride/size observations |
+| PPSSPP software reference, CI corpus | 52/52, zero failures, errors or new references; separate software run |
+| PPSSPP packet inventory | 55 recordings, 793,309 register words parsed; no translated dump rendering claimed |
+| Physical Vita | NOT TESTED |
+
+Package SHA-256: `eaa13af75aa56a2106ef40d7b915b82a4f196e97d2037f0bf1483d84efde6976`. Cold: `build/vita3k-1797487298568498700/`; warm: `build/vita3k-1797487358239407700/`; PSP probes: `build/vita3k-1797487409514176000/`. `guest.log`, `jobs.txt` and `guest.pixels` identify cases, expected and actual CRC, rejection stages and mismatched raw pixels. Of the 136 exact jobs in that checkout, 29 require initialization or readback features not yet supported by the importer and were not run. The selected probes' exit is deliberately nonzero when CRC or command validation fails.
+
+The cold built-in suite reported median case time per iteration of 12.7 ms at 480×272 and 181.6 ms at 960×544 on this emulator. These are elapsed guest times including transfer and synchronization; they are not physical GPU throughput.
+
+Reproduce the external checks on Windows after building:
+
+```powershell
+python tools/geprobe.py C:/Git/_reference/pspautotests/tests/gpu/exact --export build/jobs
+python tools/replay_vita3k.py --cold --probes build/jobs --exe <Vita3K.exe> --config <profile-config.yml> --profile <VitaFS>
+python -m pip install cramjam==2.15.0
+python tools/coverage.py C:/Git/_reference/PPSSPP build/coverage.csv
+python tools/ppdmp.py C:/Git/_reference/PPSSPP/frametests/dumps
+```
+
+The PPSSPP reference was built in WSL using `HEADLESS=ON`, `HEADLESS_CROSS=ON`, `NO_OPENGL=ON`, `CMAKE_CXX_FLAGS=-DNO_OPENGL=1`, vendored libpng/FFmpeg/zstd, and the pinned upstream submodules. For the Linux headless build, the `PPSSPP_API_ANY_GL` definition in `ppsspp_config.h` was gated on `!defined(NO_OPENGL)`; the local source edit was restored after the build. `PPSSPP_HEADLESS=<binary> python3 frametests.py <corpus>/frametests.json --jobs 4` used the CI corpus at `1e75daa95397a0fded0f9df568688f4202aaa7a0`.
+
+## Initial implementation (historical)
 
 | Check | Result |
 |---|---|

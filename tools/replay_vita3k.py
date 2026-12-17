@@ -15,6 +15,7 @@ p.add_argument('--profile', type=Path, required=True)
 p.add_argument('--vpk', type=Path, default=Path('build/vita/gecheck.vpk'))
 p.add_argument('--async-pipelines', action='store_true')
 p.add_argument('--cold', action='store_true')
+p.add_argument('--probes', type=Path, help='directory of external geprobe snapshots')
 p.add_argument('--warm-from', type=Path, help='shader-cache-generated directory from a matching cold run')
 args = p.parse_args()
 exe, config, profile = (x.resolve(strict=True) for x in (args.exe, args.config, args.profile))
@@ -37,7 +38,9 @@ with zipfile.ZipFile(args.vpk) as archive:
 candidate = app / ('ge-' + digest[:16] + '.bin')
 oracle = profile / 'ux0/data/gegpu0001.log'
 stop = oracle.with_suffix('.stop')
-if candidate.exists() or stop.exists():
+probe_path=oracle.with_suffix('.probes')
+probe_owned=False
+if candidate.exists() or stop.exists() or probe_path.exists():
     raise SystemExit('Candidate or stop path already exists')
 shader_cache = exe.parent / 'cache/shaders/GEGPU0001'
 cache_backup = None
@@ -55,8 +58,9 @@ try:
         backup.write_bytes(data)
         if backup.read_bytes() != data:
             raise RuntimeError('Config backup verification failed')
-    if oracle.is_file():
-        oracle.rename(evidence.resolve() / 'previous-guest.log')
+    for prior in (oracle,oracle.with_suffix('.pixels')):
+        if prior.is_file():
+            prior.rename(evidence.resolve() / ('previous-guest.log' if prior==oracle else 'previous-guest.pixels'))
     if args.cold or args.warm_from:
         if shader_cache.exists():
             backup = evidence.resolve() / 'shader-cache-before'
@@ -71,12 +75,21 @@ try:
                 raise ValueError('Warm seed belongs to a different package')
             shutil.copytree(seed, shader_cache)
     print(f'Evidence: {evidence}', flush=True)
+    if args.probes:
+        jobs=sorted(args.probes.glob('*.gep'))
+        if not jobs or len(jobs)>512:
+            raise ValueError('Expected 1..512 jobs')
+        with probe_path.open('xb') as f:
+            probe_owned=True
+            for job in jobs:
+                f.write(job.read_bytes())
+        (evidence/'jobs.txt').write_text('\n'.join(j.name for j in jobs))
     (evidence / 'vpk.sha256').write_text(digest + '\n')
     default_cfg.write_bytes(effective)
     with subprocess.Popen([str(exe), '--config-location', str(default_cfg), '--frontend', 'sdl',
                            '--installed-path', 'GEGPU0001', '--self', candidate.name], cwd=exe.parent) as proc:
         try:
-            until = time.monotonic() + 25
+            until = time.monotonic() + 180
             while time.monotonic() < until and proc.poll() is None:
                 time.sleep(.25)
                 if oracle.is_file():
@@ -94,7 +107,9 @@ try:
             print(f'VPK SHA256: {digest}', flush=True)
             print(f'Emulator SHA256: {hashlib.sha256(exe.read_bytes()).hexdigest()}', flush=True)
             result = oracle.read_text(errors='replace') if oracle.is_file() else ''
-            print(result or 'No fresh guest results', flush=True)
+            for line in result.splitlines():
+                if not line.startswith('PROBE ') and (not line.startswith('CASE ') or ' mismatches=0 rc=0 ' not in line):
+                    print(line, flush=True)
             (evidence / 'guest.log').write_text(result)
             clean = proc.poll() == 0 and 'DONE rc=0 cleanup=0' in result
         finally:
@@ -102,9 +117,21 @@ try:
                 proc.terminate()
                 proc.wait(timeout=10)
     shutil.copyfile(exe.parent / 'vita3k.log', evidence / 'emulator.log')
-    success = clean and 'SUITE cases=22 failed=0' in result and 'PRESENTED' in result
+    for source,dest in ((oracle,'guest-current.log'),(oracle.with_suffix('.pixels'),'guest.pixels')):
+        if source.is_file(): shutil.copyfile(source,evidence/dest)
+    suite = re.search(r'^SUITE cases=(\d+) failed=0$',result,re.M)
+    checks = re.findall(r'^CASE (\d+) .* scale=([12]) pixels=(\d+) mismatches=0 rc=0 ',result.split('SUITE')[0],re.M)
+    expected = [(str(i),str(s),str(480*272*s*s)) for s in (1,2) for i in range(cols)] if suite and (cols:=int(suite[1])//2)>=11 else []
+    success = clean and expected and checks == expected and len(checks)==int(suite[1]) and 'PRESENTED' in result
+    if args.probes:
+        from collections import Counter
+        probes=re.findall(r'^PROBE (\d+) rc=(-?\d+) fault=(\w+) crc=(\w+) expected=(\w+)',result,re.M)
+        print(Counter('fault '+fault[:2] if rc!='0' else 'match' if a==b else 'mismatch' for _,rc,fault,a,b in probes))
+        success=success and len(probes)==len(jobs) and f'PROBES count={len(jobs)} failed=0' in result
 finally:
     candidate.unlink()
+    if probe_owned:
+        probe_path.unlink()
     if stop_owned:
         stop.unlink()
     if cache_isolated and shader_cache.exists():

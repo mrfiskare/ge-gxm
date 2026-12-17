@@ -6,11 +6,18 @@
 extern "C" {
 #endif
 typedef struct Ge Ge;
-typedef struct { float x, y, z; uint32_t rgba; float u, v; } GeVertex;
+typedef struct { float x, y, z; uint32_t rgba; float u, v, w, fog; } GeVertex;
 typedef struct {
     uint32_t clear, depth_test, depth_func, depth_write, color_write, blend;
     uint32_t texture_width, texture_height, texture_wrap;
     const uint8_t *texture;
+    float stencil[2][4], write[4];
+    uint32_t frame_read, equation;
+    uint32_t filter, texture_func, fog_color, shader;
+    float alpha[4];
+    uint32_t fixed_a, fixed_b;
+    float planes[4][4];
+    float pixel[18][4];
 } GeRaster;
 /* A draw is a triangle list. Vertex positions are in PSP pixels; Z is [0,1].
  * Callback storage expires on return. Return zero on success or a negative error. */
@@ -31,6 +38,7 @@ int ge_run(Ge *, uint32_t stall, uint32_t budget, GeRead, GeDraw, void *);
  * a submission. Writable mappings need not be returned by read. */
 int ge_run_memory(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, GeDraw, void *);
 uint32_t ge_fault(const Ge *); /* failing command word or bad address */
+uint32_t ge_stage(const Ge *); /* diagnostic stage, not an implementation status */
 #ifdef __cplusplus
 }
 #endif

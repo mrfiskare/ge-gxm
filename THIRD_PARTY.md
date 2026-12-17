@@ -2,4 +2,8 @@
 
 The GE front end links `nativeres-core` from [NativeRes](https://github.com/Divi-0/adrenaline-native-res/tree/8140645230b629130330e36bafb4a6d48edeffd0), revision `8140645230b629130330e36bafb4a6d48edeffd0`, GPL-3.0-or-later. The same revision supplies `vita/shaders/nativeres_color_{v,f}.gxp`, `nativeres_texture_v.gxp`, `nativeres_texture_tint_f.gxp`, `nativeres_color_read_f.gxp` and the matching `.cg` sources. `tools/build.sh` fetches that exact source and builds against it. Its GPLv3 license is packaged in the VPK. This project's code is GPL-3.0-or-later.
 
-The app's lifecycle follows the GPL-3.0-or-later `homebrew/gxm-standalone` probe in VitaHomebrewLab. No vitaGL, Sony shader compiler, Adrenaline module, game dump, or pspautotests binary is included in the VPK.
+The app's lifecycle follows the GPL-3.0-or-later `homebrew/gxm-standalone` probe in VitaHomebrewLab. Additional NativeRes GXP programs embedded by the build are listed in `tools/shaders.py`; their source is in the pinned checkout. `shaders/` contains this project's compiled GXP and corresponding Cg source.
+
+Line interpolation, patch-line indexing, fixed-plane setup and fragment operations use algorithms from PPSSPP's `GPU/Software/` and `GPU/Common/SplineCommon.cpp`, copyright the PPSSPP Project, GPL-2.0-or-later, distributed here under GPL-3.0-or-later.
+
+No vitaGL, Sony shader compiler, Adrenaline module, game dump, or pspautotests binary is included in the VPK. `tools/geprobe.py` and `tools/ppdmp.py` consume local reference data separately. Shader regeneration uses the local NativeRes compiler utility and the user's existing lab compiler installation.

@@ -21,6 +21,11 @@ export PATH="$VITASDK/bin:$PATH"
 target=armv7-sony-vita-newlibeabihf
 cargo "$nightly" build --release --locked --target "$target" -Z build-std=core,compiler_builtins
 mkdir -p build/vita
+if [ -f build/vita/gecheck.vpk ] && [ ! -e build/vita/gecheck-2ca4291.vpk ]; then
+    if [ "$(sha256sum build/vita/gecheck.vpk | cut -d' ' -f1)" = 5b1d2373e1d2483bc0d37c256444a5ea95a714c5921047fd1b30483783bf17d5 ]; then
+        cp build/vita/gecheck.vpk build/vita/gecheck-2ca4291.vpk
+    fi
+fi
 python3 tools/shaders.py .deps/nativeres/vita/shaders build/vita/shader_bytes.h
 arm-vita-eabi-gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Ibuild/vita -c src/gxm.c -o build/vita/gxm.o
 arm-vita-eabi-ar rcs build/vita/libgegxm.a build/vita/gxm.o

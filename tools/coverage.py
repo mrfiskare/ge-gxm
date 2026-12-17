@@ -20,15 +20,20 @@ for name, value in re.findall(r'\bGE_CMD_(\w+)\b\s*(?:=\s*(0[xX][\da-fA-F]+|\d+)
 
 groups = [
     ('restricted', 'List walk; control flow without asynchronous GE callback/sync timing', (0,1,2,8,10,11,12,15,16,19,20,255)),
-    ('restricted', 'Through-mode triangle lists and rectangles; 8/16-bit indices or unindexed', (4,18,80,85,88)),
-    ('restricted', 'Matrix upload and unlit in-bounds triangle transforms; no clipping or exact GE arithmetic', (58,59,60,61,62,63,66,67,68,69,70,71,76,77)),
+    ('restricted', 'Points, lines/strips, triangle lists/strips/fans and rectangles; 8/16-bit indices or unindexed', (4,18,80,85,88)),
+    ('restricted', 'NativeRes patch tessellation, unindexed control points, no texture or weights', (5,6,54,55,56)),
+    ('restricted', 'GE matrix/viewport arithmetic, skinning, near clipping and supported culling', (28,29,42,43,58,59,60,61,62,63,66,67,68,69,70,71,76,77,155)),
+    ('restricted', 'Untextured lighting, combined specular only', tuple(range(23,28))+(81,83,84,86,87)+tuple(range(91,155))),
     ('register-only', 'Texture matrix register storage; no implemented texture projection path', (64,65)),
-    ('restricted', 'Zero origin, fixed region/depth range, limited framebuffer and inclusive untextured rectangle scissor', (21,22,156,157,158,159,210,212,213,214,215)),
+    ('restricted', 'Zero origin, fixed framebuffer and region; limited scissor and transformed Z range', (21,22,156,157,158,159,210,212,213,214,215)),
     ('restricted', 'RGB and depth clear; depth comparisons; full-channel RGB masks', (35,211,222,231,232,233)),
-    ('restricted', 'Through-mode rectangle texture; single level; packed linear RGBA8888 RAM; nearest; replace', (30,160,168,184,192,194,195,198,199,200,201,203,204)),
-    ('restricted', 'Nonoverlapping main-RAM transfer, checked 16/32-bit row copies', (178,179,180,181,234,235,236,238)),
-    ('restricted', 'Untextured source-alpha/inverse-source-alpha add equation via native destination read', (33,223)),
-    ('disable-only', 'Only disabled state accepted; no native enabled implementation', tuple(range(23,30))+(31,32,34)+tuple(range(36,41))),
+    ('restricted', 'Point/bilinear and fixed mip; NativeRes packed, swizzled, indexed and DXT decoding', (30,72,73,74,75)+tuple(range(160,178))+tuple(range(184,193))+tuple(range(194,202))),
+    ('restricted', 'Nonoverlapping RAM or ordinary VRAM transfer, checked 16/32-bit row copies', (178,179,180,181,234,235,236,238)),
+    ('restricted', 'Add/subtract/reverse/min/max via destination read; standard factors and fixed black/white', (33,223,224,225)),
+    ('restricted', 'ABGR8888 stencil tests with masked pass operations and KEEP on reachable fails', (36,220,221)),
+    ('restricted', 'Fog, dither, alpha/color tests, line antialias and RGB logic operations', (31,32,34,37,39,40,205,206,207,216,217,218,219,226,227,228,229,230)),
+    ('register-only', 'Immediate texture upload; PSP cache persistence and timing missing', (203,204)),
+    ('disable-only', 'Only disabled state accepted; no native enabled implementation', (38,)),
 ]
 mapping = {opcode: (status, behavior) for status, behavior, codes in groups for opcode in codes}
 if len(mapping) != sum(len(codes) for _, _, codes in groups):

@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GE integer fragment path. Based on PPSSPP GPU/Software/DrawPixel.cpp and
+// Sampler.cpp (Copyright 2013- PPSSPP Project, GPL-2.0-or-later), and the
+// NativeRes nodepth shader's four-point bilinear filter (GPL-3.0-or-later).
+float3 blendTerm(float3 c, float3 f) {
+    return sign(f)*floor((c*2+1)*(abs(f)*2+1)*(1.0/1024));
+}
+float3 factor(float id, float3 other, float src, float dst, float3 fixedColor) {
+    if (id>=10) return fixedColor;
+    float3 f=other;
+    if (id>=2) f=(id<4 || (id>=6 && id<8)) ? src.xxx : dst.xxx;
+    if (id>=6) f*=2;
+    return frac(id*0.5)>0 ? 255-f : f;
+}
+float4 sampleGE(sampler2D tex, float2 uv, float4 size) {
+    float2 st=uv*size.xy*16;
+    float2 grid=(sign(st)*floor(abs(st))-size.z)*(1.0/16);
+    float2 lo=(floor(grid)+0.5)/size.xy;
+    float2 hi=lo+1.0/size.xy;
+    float2 w=frac(grid)*size.w;
+    float4 a=tex2D<float4>(tex,lo);
+    float4 b=tex2D<float4>(tex,float2(hi.x,lo.y));
+    float4 c=tex2D<float4>(tex,float2(lo.x,hi.y));
+    float4 d=tex2D<float4>(tex,hi);
+    float4 top=floor(lerp(a,b,w.x)*255+0.03125);
+    float4 bottom=floor(lerp(c,d,w.x)*255+0.03125);
+    return floor(lerp(top,bottom,w.y));
+}
+__nativecolor __regformat unsigned char4 main(
+    __regformat unsigned char4 target:FRAGCOLOR, float4 pos:WPOS,
+    float2 uv:TEXCOORD0, float4 color:TEXCOORD1, float2 fog:TEXCOORD2,
+    uniform sampler2D tex, uniform float4 sizeInfo, uniform float4 texMode,
+    uniform float4 env, uniform float4 fogColor, uniform float4 blendMode,
+    uniform float4 fixA, uniform float4 fixB, uniform float4 writeMask,
+    uniform float4 d0, uniform float4 d1, uniform float4 d2, uniform float4 d3,
+    uniform float4 state, uniform float4 test, uniform float4 stencil,
+    uniform float4 alphaOp, uniform float4 colorRef, uniform float4 colorMask) : COLOR {
+    float4 src=floor(color*(255/fog.y)+0.01);
+    float4 dst=(float4)target;
+    if (texMode.x>=0) {
+        float4 t=sampleGE(tex,uv,sizeInfo);
+        float3 rgb;
+        if (texMode.x<0.5) rgb=(src.rgb+1)*t.rgb;
+        else if (texMode.x<1.5) rgb=texMode.y>0 ? (src.rgb+1)*(255-t.a)+(t.rgb+1)*t.a : t.rgb*256;
+        else if (texMode.x<2.5) rgb=(255-t.rgb)*src.rgb+t.rgb*env.rgb+255;
+        else if (texMode.x<3.5) rgb=t.rgb*256;
+        else rgb=(src.rgb+t.rgb)*256;
+        src.rgb=min(float3(255,255,255),floor(rgb*texMode.z*(1.0/256)));
+        if (texMode.y>0 && texMode.x!=1) src.a=texMode.x==3 ? t.a : floor((src.a+1)*t.a*(1.0/256));
+    }
+    float f=min(floor(saturate(fog.x/fog.y)*256+0.01),255);
+    if (fogColor.a>0) src.rgb=floor((f*(src.rgb-fogColor.rgb)+fogColor.rgb*255+255)*(1.0/256));
+    float a=(float)((unsigned char)src.a & (unsigned char)test.w);
+    float s=(float)(target.a & (unsigned char)stencil.w);
+    if ((a-test.x)*(test.y-a)*test.z<0 || (s-stencil.x)*(stencil.y-s)*stencil.z<0) discard;
+    unsigned char3 masked=(unsigned char3)src.rgb & (unsigned char3)colorMask.rgb;
+    if (colorRef.a==0 || (colorRef.a>=2 && (all(masked==(unsigned char3)colorRef.rgb) != (colorRef.a==2)))) discard;
+    if (blendMode.w>0) {
+        float3 sa=blendTerm(src.rgb,factor(blendMode.x,dst.rgb,src.a,dst.a,fixA.rgb));
+        float3 db=blendTerm(dst.rgb,factor(blendMode.y,src.rgb,src.a,dst.a,fixB.rgb));
+        if (blendMode.z==0) src.rgb=sa+db;
+        else if (blendMode.z==1) src.rgb=sa-db;
+        else if (blendMode.z==2) src.rgb=db-sa;
+        else if (blendMode.z==3) src.rgb=min((float3)src.rgb,(float3)dst.rgb);
+        else if (blendMode.z==4) src.rgb=max((float3)src.rgb,(float3)dst.rgb);
+        else src.rgb=abs(src.rgb-dst.rgb);
+    }
+    if (state.x>0) {
+        float2 cell=frac(floor(pos.xy*state.y)*0.25)*4;
+        float4 col=float4(0,1,2,3);
+        float4 weights=saturate(1-abs(cell.y-col));
+        src.rgb+=dot(weights.x*d0+weights.y*d1+weights.z*d2+weights.w*d3,saturate(1-abs(cell.x-col)));
+    }
+    src.rgb=clamp(src.rgb,0,255);
+    if (alphaOp.x==0) src.a=dst.a;
+    else if (alphaOp.x==1) src.a=0;
+    else if (alphaOp.x==2) src.a=alphaOp.y;
+    else if (alphaOp.x==3) src.a=255-dst.a;
+    else if (alphaOp.x==4) src.a=min(255,dst.a+1);
+    else if (alphaOp.x==5) src.a=max(0,dst.a-1);
+    unsigned char4 pixel=(unsigned char4)src;
+    if (state.z>=0) {
+        unsigned char3 u=pixel.rgb,v=target.rgb;
+        unsigned char3 bits=(unsigned char3)state.www;
+        unsigned char3 b0=(unsigned char3)((bits&1)*255);
+        unsigned char3 b1=(unsigned char3)(((bits>>1)&1)*255);
+        unsigned char3 b2=(unsigned char3)(((bits>>2)&1)*255);
+        unsigned char3 b3=(unsigned char3)(((bits>>3)&1)*255);
+        pixel.rgb=(b0 & ~u & ~v)|(b1 & ~u & v)|(b2 & u & ~v)|(b3 & u & v);
+    }
+    unsigned char4 keep=(unsigned char4)writeMask;
+    return (target & keep) | (pixel & ~keep);
+}

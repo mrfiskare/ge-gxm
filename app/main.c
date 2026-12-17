@@ -9,15 +9,52 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { RAM = 0x08000000, VERTICES = 2048, TRANSFER = 4096, TEXELS = 6144, CASES = 11, REPEAT = 4 };
+enum { RAM = 0x08000000, VERTICES = 2048, TRANSFER = 4096, TEXELS = 6144, CLUT = 8192, REPEAT = 4 };
 static uint32_t ram[4096];
+static uint8_t probe_memory[2*1024*1024];
+static unsigned probe_size;
 static uint32_t commands, cursor;
 static unsigned mismatches;
-static const char *names[] = {"clear", "rectangle", "depth less", "depth write disabled", "color mask", "scissor", "triangle", "transfer to vertices", "texture replace", "matrix transform", "alpha blend"};
+static const char *names[] = {"clear", "rectangle", "depth less", "depth write disabled", "color mask", "scissor", "triangle", "transfer to vertices", "texture replace", "matrix transform", "alpha blend",
+    "bgr565", "abgr5551", "abgr4444", "swizzled 8888", "clut4", "clut8", "clut16", "clut32", "dxt1", "dxt3", "dxt5", "fixed mip 1",
+    "stencil replace", "stencil mask", "stencil zero", "rgb mask", "blend min", "blend max", "blend subtract", "blend reverse",
+    "triangle strip", "triangle fan", "bezier patch", "spline patch", "directional light", "bone translation",
+    "alpha never", "alpha always", "alpha equal", "alpha different", "alpha less", "alpha lequal", "alpha greater", "alpha gequal",
+    "color never", "color always", "color equal", "color different", "cull cw", "cull ccw",
+    "signed dither", "logic xor", "logic and", "logic copy inverted",
+    "stencil invert", "stencil increment", "stencil decrement", "stencil partial replace", "texture upload reuse"};
+enum { CASES = sizeof(names)/sizeof(names[0]) };
+#include "panel.h"
+static int results[CASES][2], menu=1;
+static unsigned duration;
 #define BLUE 0x00a04418u
 #define GREEN 0x0010c030u
 #define RED 0x002040f0u
 static const uint32_t tex_colors[] = { RED, GREEN, 0x00ff5030u, 0x0000f0f0u };
+static const uint32_t primary[] = {0xff0000ff,0xff00ff00,0xffff0000,0xffffffff};
+
+static void texture_data(unsigned format) {
+    static const uint16_t packed[][4] = {
+        {31,0x7e0,0xf800,0xffff}, {0x801f,0x83e0,0xfc00,0xffff}, {0xf00f,0xf0f0,0xff00,0xffff},
+    };
+    static const uint16_t dxt[] = {0xf800,0x07e0,31,0xffff};
+    uint8_t *p = (uint8_t *)ram + TEXELS;
+    memcpy((uint8_t *)ram+CLUT, primary, sizeof(primary));
+    for (unsigned y=0;y<8;++y) for (unsigned x=0;x<8;++x) {
+        unsigned i = (x>=4) + 2*(y>=4), k = y*8+x;
+        if (format<3) memcpy(p+k*2, &packed[format][i], 2);
+        else if (format==3) memcpy(p+(x/4)*128+y*16+(x%4)*4, &primary[i], 4);
+        else if (format==4) p[y*16+x/2] |= i << (4*(x&1));
+        else if (format==5) p[y*16+x] = (i<<2) | 3;
+        else if (format==6) p[k*2] = i;
+        else if (format==7) p[k*4] = i;
+        else {
+            unsigned block = i*(format==8 ? 8 : 16);
+            memcpy(p+block+4, &dxt[i], 2);
+            if (format!=8) memset(p+block+8, 255, 8);
+        }
+    }
+}
 
 static void record(const char *format, ...) {
     char text[512];
@@ -59,6 +96,7 @@ static void fixture(unsigned mode) {
     commands = 0; cursor = VERTICES/4;
     cmd(0x10, 0x080000); cmd(0x01, VERTICES); cmd(0x12, 0x800000 | 0x100 | 0x1c);
     cmd(0x16, 271<<10 | 479); cmd(0x9c, 0); cmd(0x9d, 512); cmd(0xd2, 3); cmd(0xd4, 0); cmd(0xd5, 271<<10 | 479);
+    cmd(0xd6,0); cmd(0xd7,65535);
     cmd(0xe9, 255); cmd(0xd3, 0x501);
     rect(0, 0, 480, 272, 50000, BLUE);
     cmd(0xd3, 0);
@@ -74,24 +112,59 @@ static void fixture(unsigned mode) {
         cmd(0x01, TRANSFER);
     }
     if (mode && mode != 6 && mode < 8) rect(75, 43, 320, 220, 10000, GREEN);
-    if (mode == 6) {
+    if (mode>=37 && mode<=48) {
+        if (mode<=44) { cmd(0x22,1); cmd(0xdb,0xf08f00 | (mode-37)); }
+        else { cmd(0x27,1); cmd(0xd8,mode-45); cmd(0xd9,0xdead30); cmd(0xda,0xff); }
+        rect(75,43,320,220,10000,GREEN|0x81000000);
+        rect(200,95,460,243,25000,RED|0x40000000);
+    }
+    if (mode==49 || mode==50) { cmd(0x1d,1); cmd(0x9b,mode-49); }
+    if (mode == 6 || mode==49 || mode==50) {
         cmd(0x12, 0x800000 | 0x180 | 0x1c); cmd(0x01, cursor*4);
         vertex_float(50.25f, 50.125f, 10000, RED);
         vertex_float(200.25f, 50.125f, 10000, RED);
         vertex_float(50.25f, 200.125f, 10000, GREEN);
         cmd(0x04, 3 << 16 | 3);
     }
-    if (mode == 8) {
+    if (mode == 8 || (mode >= 11 && mode <= 22) || mode==59) {
         for (unsigned y=0; y<8; ++y) for (unsigned x=0; x<8; ++x)
             ram[TEXELS/4 + y*8 + x] = 0xff000000 | tex_colors[(x>=4) + 2*(y>=4)];
         cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
         cmd(0xa0, TEXELS); cmd(0xa8, 0x080008); cmd(0xb8, 0x0303);
-        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
+        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        if (mode>=11 && mode<=21) {
+            unsigned format = mode-11;
+            memset((uint8_t *)ram+TEXELS,0,256);
+            texture_data(format);
+            cmd(0xc3, format);
+            if (format==3) cmd(0xc2,1);
+            if (format>=4 && format<=7) {
+                cmd(0xb0,CLUT); cmd(0xb1,0x080000); cmd(0xc5,format==5 ? 0x30b : 0xff03);
+                cmd(0xc4,1);
+                if (format<=5) cmd(0xa8,0x080000 | (format==4 ? 32 : 16));
+            }
+        }
+        if (mode==22) {
+            cmd(0xa0,TEXELS+512); cmd(0xa8,0x080010); cmd(0xb8,0x0404);
+            cmd(0xa1,TEXELS); cmd(0xa9,0x080008); cmd(0xb9,0x0303);
+            cmd(0xc2,0x10000); cmd(0xc6,4); cmd(0xc8,0x100001);
+        }
+        cmd(0xcb, 0); cmd(0x1e, 1);
         ram[cursor++] = 0; vertex(64, 64, 10000, 0xffffffff);
-        ram[cursor++] = 8 | 8<<16; vertex(320, 192, 10000, 0xffffffff);
+        ram[cursor++] = mode==22 ? 0x100010 : 0x80008; vertex(320, 192, 10000, 0xffffffff);
         cmd(0x04, 6 << 16 | 2);
+        if (mode==59) {
+            ram[cursor++] = 0; vertex(336, 64, 10000, 0xffffffff);
+            ram[cursor++] = 0x80008; vertex(464, 192, 10000, 0xffffffff);
+            cmd(0x04, 6 << 16 | 2);
+        }
     }
-    if (mode == 9) {
+    if (mode==31 || mode==32) {
+        vertex(75,43,0,GREEN); vertex(320,43,0,GREEN);
+        vertex(mode==31?75:320,220,0,GREEN); vertex(mode==31?320:75,220,0,GREEN);
+        cmd(4, ((mode==31?4:5)<<16)|4);
+    }
+    if (mode == 9 || (mode>=33 && mode<=36)) {
         static const float world[] = {1,0,0, 0,1,0, 0,0,1, .125f,-.0625f,0};
         static const float view[] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
         static const float proj[] = {.5f,0,0,0, 0,.5f,0,0, 0,0,1,0, 0,0,0,1};
@@ -101,13 +174,64 @@ static void fixture(unsigned mode) {
         cmd(0x3e, 0); for (unsigned i=0; i<16; ++i) cmd_float(0x3f, proj[i]);
         cmd_float(0x42, 256); cmd_float(0x43, 256); cmd_float(0x44, 32767);
         cmd_float(0x45, 80.125f); cmd_float(0x46, 89.125f); cmd_float(0x47, 32768);
-        vertex_float(0,0,0,RED); vertex_float(1,0,0,RED); vertex_float(0,1,0,GREEN);
-        cmd(0x04, 3 << 16 | 3);
+        if (mode==33 || mode==34) {
+            cmd(0x36,0x0808); cmd(0x37,0);
+            for (unsigned j=0;j<4;j++) for (unsigned i=0;i<4;i++)
+                vertex_float(i*.5f,j*.25f,0,GREEN);
+            cmd(mode==33?5:6,mode==33?0x404:0xf0404);
+        } else {
+            if (mode==35) {
+                cmd(0x12,0x1fc); cmd(0x17,1); cmd(0x18,1); cmd(0x5f,0);
+                cmd_float(0x65,1); cmd(0x90,0xffffff); cmd(0x56,GREEN);
+            }
+            if (mode==36) {
+                cmd(0x12,0x79c); cmd(0x2a,0);
+                for (unsigned i=0;i<12;i++) cmd_float(0x2b,i==9?.5f:view[i]);
+            }
+            for (unsigned i=0;i<3;i++) {
+                if (mode==36) ram[cursor++]=0x3f800000;
+                if (mode==35) {
+                    ram[cursor++]=RED; ram[cursor++]=0; ram[cursor++]=0; ram[cursor++]=0x3f800000;
+                    ram[cursor++]=i==1?0x3f800000:0; ram[cursor++]=i==2?0x3f800000:0; ram[cursor++]=0;
+                } else vertex_float(i==1,i==2,0,i==2?GREEN:RED);
+            }
+            cmd(0x04, 3 << 16 | 3);
+        }
     }
     if (mode == 10) {
         cmd(0xdf, 0x32); cmd(0x21, 1);
         rect(75, 43, 320, 220, 10000, 0x7d000000 | GREEN);
         rect(200, 95, 460, 243, 25000, 0xb1000000 | RED);
+    }
+    if (mode>=23 && mode<=25) {
+        cmd(0xe9,0); cmd(0xd3,0x201); rect(0,0,480,272,0,0x12000000); cmd(0xd3,0);
+        cmd(0x24,1); cmd(0xdc,0xff3701); cmd(0xdd,(mode==25 ? 1 : 2)<<16);
+        cmd(0xe8,0xffffff); rect(75,43,320,220,10000,RED);
+        cmd(0xe8,0); cmd(0xdd,0); cmd(0xdc,mode==25 ? 0xff0002 : mode==24 ? 0xf03002 : 0xff3702);
+        rect(0,0,480,272,0,GREEN);
+    }
+    if (mode>=26 && mode<=30) {
+        static const unsigned eq[] = {0,3,4,1,2};
+        if (mode==26) cmd(0xe8,0x00ff00);
+        else { cmd(0xdf,eq[mode-26]<<8 | 0x32); cmd(0x21,1); }
+        rect(75,43,320,220,10000,0x7d000000|GREEN);
+    }
+    if (mode==51) {
+        for (unsigned row=0; row<4; ++row) cmd(0xe2+row,0xf871);
+        cmd(0x20,1);
+        rect(75,43,320,220,10000,GREEN);
+    }
+    if (mode>=52 && mode<=54) {
+        static const unsigned op[]={6,1,12};
+        cmd(0xe6,op[mode-52]); cmd(0x28,1);
+        rect(75,43,320,220,10000,GREEN);
+    }
+    if (mode>=55 && mode<=58) {
+        static const unsigned op[]={3,4,5,2};
+        cmd(0xe9,0); cmd(0xd3,0x201); rect(0,0,480,272,0,0x12000000); cmd(0xd3,0);
+        cmd(0x24,1); cmd(0xdc,0xff3701); cmd(0xdd,op[mode-55]<<16);
+        cmd(0xe9,mode==58?0xf0:0); cmd(0xe8,0xffffff);
+        rect(75,43,320,220,10000,RED);
     }
     if (mode == 2 || mode == 3) rect(200, 95, 460, 243, 25000, RED);
     cmd(0x0f, 0); cmd(0x0c, 0);
@@ -115,8 +239,57 @@ static void fixture(unsigned mode) {
 
 static const uint8_t *guest(void *p, uint32_t address, uint32_t size) {
     (void)p;
+    if (probe_size) {
+        uint32_t offset=address-RAM;
+        return offset<=probe_size && size<=probe_size-offset ? probe_memory+offset : NULL;
+    }
     if (address < RAM || address-RAM > sizeof(ram) || size > sizeof(ram)-(address-RAM)) return NULL;
     return (const uint8_t *)ram + (address-RAM);
+}
+
+static int external_probes(Ge *ge) {
+    SceUID f=sceIoOpen("ux0:data/gegpu0001.probes",SCE_O_RDONLY,0);
+    if (f<0) return 0;
+    uint32_t header[4],table[256];
+    for (unsigned i=0;i<256;i++) {
+        unsigned v=i;
+        for (int j=0;j<8;j++) v=(v>>1)^((v&1)?0xedb88320u:0);
+        table[i]=v;
+    }
+    unsigned failed=0,count=0;
+    for (;;) {
+        int n=sceIoRead(f,header,sizeof(header));
+        if (!n) break;
+        if (n!=sizeof(header) || header[0]!=0x31504547 || header[1]>sizeof(probe_memory) ||
+            !header[1] || !header[2] || header[2]>272 || count==512 ||
+            sceIoRead(f,probe_memory,header[1])!=(int)header[1]) { failed++; break; }
+        probe_size=header[1];
+        ge_reset(ge);
+        int rc=ge_start(ge,RAM);
+        const uint32_t *pixels=NULL;
+        uint32_t stride=0,crc=~0u;
+        if (!rc) rc=gpu_render(ge,1,guest,NULL,NULL,&pixels,&stride);
+        if (!rc) for (unsigned y=0;y<header[2];y++) {
+            const uint8_t *src=(const uint8_t *)(pixels+y*stride);
+            for (unsigned i=0;i<480*4;i++) crc=table[(crc^src[i])&255]^(crc>>8);
+        }
+        crc=~crc;
+        record("PROBE %u rc=%d fault=%08x crc=%08x expected=%08x stage=%u\n",count,rc,(unsigned)ge_fault(ge),(unsigned)crc,(unsigned)header[3],(unsigned)ge_stage(ge));
+        if (!rc && crc!=header[3] && pixels) {
+            SceUID out=sceIoOpen("ux0:data/gegpu0001.pixels",SCE_O_WRONLY|SCE_O_CREAT|SCE_O_APPEND,0666);
+            if (out>=0) {
+                sceIoWrite(out,header,16);
+                for (unsigned y=0;y<header[2];y++) sceIoWrite(out,pixels+y*stride,480*4);
+                sceIoClose(out);
+            }
+        }
+        count++;
+        failed+=rc!=0 || crc!=header[3];
+    }
+    sceIoClose(f);
+    probe_size=0;
+    record("PROBES count=%u failed=%u\n",count,failed);
+    return failed || !count ? -9 : 0;
 }
 static uint8_t *guest_write(void *p, uint32_t address, uint32_t size) {
     if (address < RAM + TRANSFER) return NULL;
@@ -135,19 +308,60 @@ static uint32_t blend_oracle(uint32_t src, uint32_t dst, unsigned alpha) {
 
 static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale) {
     unsigned x = px/scale, y = py/scale;
-    if (mode == 6) {
+    if (mode == 6 || mode==50) {
         unsigned xs = px*16+8, ys = py*16+8;
         return xs >= 804*scale && ys >= 802*scale && xs+ys < 4006*scale ? GREEN : BLUE;
     }
     if (mode == 5 && x >= 91 && x <= 257 && y >= 65 && y <= 174) return GREEN;
-    if (mode == 8 && x >= 64 && x < 320 && y >= 64 && y < 192)
+    if (mode>=11 && mode<=21 && x>=64 && x<320 && y>=64 && y<192)
+        /* PSP DXT endpoints are left shifted, not bit replicated (PPSSPP
+         * TextureDecoder.cpp, DXTDecoder::DecodeColors). */
+        return primary[(x>=192) + 2*(y>=128)] & (mode>=19 ? 0xf8fcf8 : 0xffffff);
+    if (mode==59 && x>=336 && x<464 && y>=64 && y<192)
+        return tex_colors[(x>=400) + 2*(y>=128)];
+    if ((mode == 8 || mode == 22 || mode==59) && x >= 64 && x < 320 && y >= 64 && y < 192)
         return tex_colors[(x>=192) + 2*(y>=128)];
-    if (mode == 9) {
+    if (mode==33 || mode==34) return x>=96 && x<288 && y>=81 && y<177 ? GREEN : BLUE;
+    if (mode == 9 || mode==35 || mode==36) {
         unsigned xs = px*16+8, ys = py*16+8;
+        if (mode==36) { if (x<64) return BLUE; xs-=1024*scale; }
         return xs >= 1538*scale && ys >= 1298*scale && xs+ys < 4884*scale ? GREEN : BLUE;
     }
     unsigned green = x >= 75 && x < 320 && y >= 43 && y < 220;
     unsigned red = x >= 200 && x < 460 && y >= 95 && y < 243;
+    if (green && mode==51) {
+        static const int d[]={1,7,-8,-1};
+        return (uint32_t)((0x10+d[x&3])<<16 | (0xc0+d[x&3])<<8 | (0x30+d[x&3]));
+    }
+    if (green && mode==52) return GREEN^BLUE;
+    if (green && mode==53) return GREEN&BLUE;
+    if (green && mode==54) return GREEN^0xffffff;
+    if (mode>=55 && mode<=58) {
+        static const unsigned a[]={0xed,0x13,0x11,0x17};
+        return BLUE | ((green ? a[mode-55] : 0x12u)<<24);
+    }
+    if (mode>=37 && mode<=48) {
+        /* Result bits for the two fixed incoming values. */
+        static const uint8_t pass[]={0,3,1,2,2,3,0,1,0,3,1,2};
+        unsigned flags=pass[mode-37];
+        return red && (flags&2) ? RED : green && (flags&1) ? GREEN : BLUE;
+    }
+    if (mode==31 || mode==32) return green ? GREEN : BLUE;
+    if (mode>=23 && mode<=25) {
+        unsigned a = green ? (mode==25 ? 0 : 0x37) : 0x12;
+        return (a<<24) | (green ? GREEN : BLUE);
+    }
+    if (green && mode==26) return (GREEN & 0xff00ff) | (BLUE & 0xff00);
+    if (green && mode>=27 && mode<=30) {
+        uint32_t out=0;
+        for (unsigned shift=0;shift<24;shift+=8) {
+            int a=(GREEN>>shift)&255,b=(BLUE>>shift)&255;
+            int diff=((2*a+1)*251>>10)-((2*b+1)*261>>10);
+            int v=mode==27 ? (a<b?a:b) : mode==28 ? (a>b?a:b) : mode==29 ? diff : -diff;
+            if (v>0) out|=(uint32_t)v<<shift;
+        }
+        return out;
+    }
     if (mode == 10) {
         uint32_t pixel = green ? blend_oracle(GREEN, BLUE, 0x7d) : BLUE;
         return red ? blend_oracle(RED, pixel, 0xb1) : pixel;
@@ -172,7 +386,7 @@ static int render(Ge *ge, unsigned mode, unsigned scale, unsigned repeats, const
     unsigned elapsed = (unsigned)(sceKernelGetProcessTimeWide() - start);
     unsigned errors = 0, first = 0, first_ref = 0, first_x = 0, first_y = 0;
     if (!rc) for (unsigned y = 0; y < 272*scale; ++y) for (unsigned x = 0; x < 480*scale; ++x) {
-        uint32_t pixel = (*actual)[y*(*stride)+x] & 0xffffff;
+        uint32_t pixel = (*actual)[y*(*stride)+x] & ((mode>=23 && mode<=25) || (mode>=55 && mode<=58) ? 0xffffffffu : 0xffffffu);
         uint32_t ref = expected(mode, x, y, scale);
         if (pixel != ref && !errors++) { first = pixel; first_ref = ref; first_x = x; first_y = y; }
     }
@@ -180,6 +394,8 @@ static int render(Ge *ge, unsigned mode, unsigned scale, unsigned repeats, const
             mode, names[mode], scale, rc ? 0 : 480*272*scale*scale, errors, rc, (unsigned)ge_fault(ge),
             first_x, first_y, (unsigned)first, (unsigned)first_ref, repeats, elapsed);
     mismatches = errors;
+    results[mode][scale-1] = rc || errors ? -1 : 1;
+    duration = elapsed/repeats;
     return rc;
 }
 
@@ -187,16 +403,13 @@ static int show(unsigned mode, unsigned s, unsigned view, const uint32_t *actual
     uint32_t *dst = gpu_display_buffer();
     for (unsigned y=0; y<544; ++y) for (unsigned x=0; x<960; ++x) {
         uint32_t ref = expected(mode, x*s/2, y*s/2, s);
-        uint32_t gpu = actual[(y*s/2)*stride + x*s/2] & 0xffffff;
-        dst[y*960+x] = 0xff000000 | (view == 0 ? gpu : view == 1 ? ref : gpu ^ ref);
+        uint32_t raw = actual[(y*s/2)*stride + x*s/2];
+        uint32_t gpu = raw & 0xffffff;
+        dst[y*960+x] = 0xff000000 | (view == 0 ? gpu : view == 1 ? ref : view==3 ? (raw>>24)*0x10101 : gpu ^ ref);
     }
-    /* A narrow status strip outside the compared image: mode block, view, scale, result. */
-    for (unsigned y=0; y<12; ++y) for (unsigned x=0; x<960; ++x) {
-        unsigned block = x / 68;
-        dst[y*960+x] = block < CASES ? (block == mode ? 0xffffffff : 0xff404040) :
-            block == 11 ? (0xff606060u << view) | 0xff000000 :
-            block == 12 ? (s == 2 ? 0xffffffff : 0xff404040) : (mismatches ? 0xff0000ff : 0xff00ff00);
-    }
+    unsigned passed=0;
+    for (unsigned i=0;i<CASES;i++) passed+=(results[i][0]>0)+(results[i][1]>0);
+    panel(dst,mode,s,view,menu,duration,mismatches,passed,results);
     return gpu_present();
 }
 
@@ -220,6 +433,7 @@ int main(void) {
     const uint32_t *pixels = NULL;
     uint32_t stride;
     unsigned mode=0, scale=2, view=0, last=0;
+    int probes = external_probes(ge);
     int suite = run_all(ge, &pixels, &stride);
     rc = render(ge, mode, scale, 1, &pixels, &stride);
     if (!rc) rc = show(mode, scale, view, pixels, stride);
@@ -235,17 +449,21 @@ int main(void) {
         unsigned pressed = input.buttons & ~last;
         last = input.buttons;
         if (pressed & SCE_CTRL_START) break;
-        if (pressed & SCE_CTRL_RIGHT) mode = (mode+1)%CASES;
-        if (pressed & SCE_CTRL_LEFT) mode = (mode+CASES-1)%CASES;
+        unsigned previous=mode;
+        if (pressed & (SCE_CTRL_RIGHT|SCE_CTRL_DOWN)) mode = (mode+1)%CASES;
+        if (pressed & (SCE_CTRL_LEFT|SCE_CTRL_UP)) mode = (mode+CASES-1)%CASES;
+        if (pressed & SCE_CTRL_LTRIGGER) mode=mode>=16?mode-16:CASES-1;
+        if (pressed & SCE_CTRL_RTRIGGER) mode=mode+16<CASES?mode+16:0;
+        if (pressed & SCE_CTRL_SELECT) menu=!menu;
         if (pressed & SCE_CTRL_TRIANGLE) scale = 3-scale;
-        if (pressed & SCE_CTRL_SQUARE) view = (view+1)%3;
+        if (pressed & SCE_CTRL_SQUARE) view = (view+1)%4;
         if (pressed & SCE_CTRL_CIRCLE) suite = run_all(ge, &pixels, &stride);
-        if (pressed & (SCE_CTRL_LEFT|SCE_CTRL_RIGHT|SCE_CTRL_TRIANGLE|SCE_CTRL_CROSS|SCE_CTRL_CIRCLE))
+        if (mode!=previous || (pressed & (SCE_CTRL_TRIANGLE|SCE_CTRL_CROSS|SCE_CTRL_CIRCLE)))
             rc = render(ge, mode, scale, 1, &pixels, &stride);
         if (!rc && pressed) rc = show(mode, scale, view, pixels, stride);
         if (!pressed) sceDisplayWaitVblankStart();
     }
-    if (!rc) rc = suite;
+    if (!rc) rc = probes ? probes : suite;
 done:
     record("STOP rc=%d\n", rc);
     ge_destroy(ge);

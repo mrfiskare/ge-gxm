@@ -104,7 +104,7 @@ int gpu_init(void) {
     pp.bufferMem = alloc("ge-patch", pp.bufferMemSize, 0, NULL);
     pp.vertexUsseMem = alloc("ge-vusse", pp.vertexUsseMemSize, 1, &pp.vertexUsseOffset);
     pp.fragmentUsseMem = alloc("ge-fusse", pp.fragmentUsseMemSize, 2, &pp.fragmentUsseOffset);
-    unsigned arena_size = 512*1024;
+    unsigned arena_size = 2*1024*1024;
     void *arena = alloc("ge-upload", arena_size, 0, NULL);
     completion = alloc("ge-completion", 4096, 0, NULL);
     readback = alloc("ge-readback", 960*544*4, 0, NULL);
@@ -119,7 +119,7 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, c
     ge_gxm_recycle(backend);
     CALL(sceGxmBeginScene(ctx, 0, targets[i].target, NULL, NULL, targets[i].sync, &targets[i].color, &targets[i].depth));
     int rc = ge_gxm_begin(backend, scale);
-    if (!rc) rc = ge_gxm_run_memory(backend, ge, 0, 8192, read, write, user);
+    if (!rc) rc = ge_gxm_run_memory(backend, ge, 0, 1u<<20, read, write, user);
     SceGxmNotification notify = {.address = completion, .value = ++sequence};
     int end = sceGxmEndScene(ctx, NULL, &notify);
     if (!end) end = sceGxmNotificationWait(&notify);
