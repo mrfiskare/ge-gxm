@@ -22,7 +22,8 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "alpha never", "alpha always", "alpha equal", "alpha different", "alpha less", "alpha lequal", "alpha greater", "alpha gequal",
     "color never", "color always", "color equal", "color different", "cull cw", "cull ccw",
     "signed dither", "logic xor", "logic and", "logic copy inverted",
-    "stencil invert", "stencil increment", "stencil decrement", "stencil partial replace", "texture upload reuse"};
+    "stencil invert", "stencil increment", "stencil decrement", "stencil partial replace", "texture upload reuse",
+    "rgb bit mask", "blend absdiff", "blend fixed rgb", "texture decal", "texture env blend", "texture add"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -233,6 +234,24 @@ static void fixture(unsigned mode) {
         cmd(0xe9,mode==58?0xf0:0); cmd(0xe8,0xffffff);
         rect(75,43,320,220,10000,RED);
     }
+    if (mode>=60 && mode<=62) {
+        if (mode==60) cmd(0xe8,0x55aa0f);
+        else {
+            cmd(0x21,1); cmd(0xdf,mode==61?0x532:0xaa);
+            if (mode==62) { cmd(0xe0,0x3480cb); cmd(0xe1,0x9f7424); }
+        }
+        rect(75,43,320,220,10000,GREEN);
+    }
+    if (mode>=63 && mode<=65) {
+        static const unsigned func[]={1,2,4};
+        for (unsigned i=0;i<64;i++) ram[TEXELS/4+i]=0x80000000|BLUE;
+        cmd(0x12,0x80011e); cmd(0x01,cursor*4);
+        cmd(0xa0,TEXELS); cmd(0xa8,0x080008); cmd(0xb8,0x0303); cmd(0xc3,3);
+        cmd(0xc7,0x101); cmd(0xc9,0x100|func[mode-63]); cmd(0xca,RED); cmd(0x1e,1);
+        ram[cursor++]=0; vertex(75,43,10000,GREEN);
+        ram[cursor++]=0x80008; vertex(320,220,10000,GREEN);
+        cmd(4,0x60002);
+    }
     if (mode == 2 || mode == 3) rect(200, 95, 460, 243, 25000, RED);
     cmd(0x0f, 0); cmd(0x0c, 0);
 }
@@ -329,6 +348,22 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     }
     unsigned green = x >= 75 && x < 320 && y >= 43 && y < 220;
     unsigned red = x >= 200 && x < 460 && y >= 95 && y < 243;
+    if (green && mode>=63 && mode<=65) {
+        static const uint32_t color[]={0x588224,0x1a9e42,0xb0ff48};
+        return color[mode-63];
+    }
+    if (green && mode==60) return (BLUE & 0x55aa0f)|(GREEN & 0xaa55f0);
+    if (green && mode==61) return 0x907c18;
+    if (green && mode==62) {
+        uint32_t out=0;
+        for (unsigned shift=0; shift<24; shift+=8) {
+            unsigned s=(GREEN>>shift)&255,d=(BLUE>>shift)&255;
+            unsigned a=(0x3480cb>>shift)&255,b=(0x9f7424>>shift)&255;
+            unsigned v=((2*s+1)*(2*a+1)>>10)+((2*d+1)*(2*b+1)>>10);
+            out |= (v>255?255:v)<<shift;
+        }
+        return out;
+    }
     if (green && mode==51) {
         static const int d[]={1,7,-8,-1};
         return (uint32_t)((0x10+d[x&3])<<16 | (0xc0+d[x&3])<<8 | (0x30+d[x&3]));

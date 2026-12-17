@@ -215,9 +215,9 @@ fn check(c: Command) -> bool {
         0xdc => d & 0xf8 == 0,
         0xdd => (0..3).all(|i| (d >> (8*i)) & 255 <= 5),
         0xde => d <= 7,
-        0xdf => d & 15 <= 10 && (d>>4)&15 <= 10 && d>>8 <= 4,
+        0xdf => d & 15 <= 10 && (d>>4)&15 <= 10 && d>>8 <= 5,
         0xe0..=0xe5 => true,
-        0xe8 => (0..3).all(|i| matches!((d >> (8*i)) & 255,0|255)),
+        0xe8 => true,
         0xe9 => d <= 255,
         0xa0..=0xa7 | 0xb0 | 0xb1 | 0xc4 | 0xc5 => true,
         0xa8..=0xaf => d & !0xff07ff == 0,
@@ -229,7 +229,8 @@ fn check(c: Command) -> bool {
         0xc8 => d & 0xffff <= 2,
         0xd0 => nativeres_core::ge_state::float24(d).is_finite(),
         0xc7 => d & !0x101 == 0,
-        0xc9 => matches!(d & !0x10100,0|3),
+        0xc9 => d & !0x10107 == 0,
+        0xca => true,
         0xcb | 0xcc => true,
         0xb2..=0xb5 => true,
         0xeb | 0xec | 0xee => d <= 0xfffff,
@@ -403,20 +404,19 @@ impl Visitor<'_> {
             Stencil::Exact(s) => Some(nativeres_core::blend::StencilState::new(
                 s.test().map(|(op,r,m)| (op,r&m,m)),s.write())), Stencil::Off => None,
         }};
-        let mask = if clear { if ge.clear_writes_color() { 0 } else { 0xffffff } } else { ge.register(0xe8) };
+        let mask = if clear && !ge.clear_writes_color() { 0xffffff } else { ge.register(0xe8) };
         let partial_clear=clear && ge.clear_writes_stencil() && alpha_mask!=0 && alpha_mask!=255;
         let write_alpha = ge.clear_writes_stencil() && clear || state.and_then(|s| s.write()).is_some() || shader_stencil.is_some();
         let read = blend || state.is_some() || write_alpha || !matches!(mask,0|0xffffff) || textured && alpha_test;
         let fog=!clear && !f.is_through() && ge.register(0x1f)!=0;
         let shader=fog || textured && (read || ge.register(0xc6)&1!=0 || ge.register(0xc9)&0x10007!=3 || !f.is_through());
-        let generic = ge.register(0x20)!=0 || ge.register(0x28)!=0 || shader_stencil.is_some() || partial_clear ||
-            textured && (fog || tests || blend) || fog && (read || tests);
         let blend_mode=ge.register(0xdf);
-        if blend && blend_mode>>8<3 {
-            for (factor,fixed) in [(blend_mode&15,ge.register(0xe0)),(blend_mode>>4&15,ge.register(0xe1))] {
-                if (6..=9).contains(&factor) || factor==10 && !matches!(fixed,0|0xffffff) { return Err(-2); }
-            }
-        }
+        let general_blend=blend && (blend_mode>>8==5 ||
+            [(blend_mode&15,ge.register(0xe0)),(blend_mode>>4&15,ge.register(0xe1))].into_iter().any(|(factor,fixed)|
+                (6..=9).contains(&factor) || factor==10 && !matches!(fixed,0|0xffffff)));
+        let bit_mask=mask.to_le_bytes()[..3].iter().any(|&v| v!=0 && v!=255);
+        let generic = ge.register(0x20)!=0 || ge.register(0x28)!=0 || shader_stencil.is_some() || partial_clear ||
+            general_blend || bit_mask || textured && (fog || tests || blend || !matches!(ge.register(0xc9)&7,0|3)) || fog && (read || tests);
         let mut alpha=[-0.5,255.5,1.0,255.0];
         if textured && alpha_test {
             let reg=ge.register(0xdb);
@@ -482,7 +482,8 @@ impl Visitor<'_> {
             raster.pixel[4] = [(blend_mode&15) as f32,(blend_mode>>4&15) as f32,(blend_mode>>8) as f32,blend as u32 as f32];
             raster.pixel[5] = packed(ge.register(0xe0));
             raster.pixel[6] = packed(ge.register(0xe1));
-            raster.pixel[7] = raster.write.map(|v| (1.0-v)*255.0);
+            raster.pixel[7] = packed(mask);
+            raster.pixel[7][3]=if write_alpha {0.0} else {255.0};
             if shader_stencil.is_some() || partial_clear { raster.pixel[7][3]=alpha_mask as f32; }
             for row in 0..4 {
                 let v=ge.register(0xe2+row as u8);
