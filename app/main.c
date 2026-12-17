@@ -28,7 +28,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "stencil depth fail replace", "stencil depth fail increment", "stencil depth fail decrement", "stencil depth fail invert",
     "depth never", "depth equal", "depth different", "depth lequal", "depth greater", "depth gequal",
     "texture repeat", "texture clamp edge",
-    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range"};
+    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -283,6 +283,19 @@ static void fixture(unsigned mode) {
         rect(170,43,310,220,50000,GREEN);
         rect(320,43,460,220,60000,GREEN);
     }
+    if (mode==86) {
+        /* Vertices given as registers rather than read from memory: three of
+         * them, screen coordinates in 1/16 of a pixel biased by 0x8000, the
+         * kind of primitive in the first command and the rest continuing it
+         * (ppsspp-ref GPUCommon.cpp Execute_ImmVertexAlphaPrim). */
+        cmd(0x12, 0x800000 | 0x100 | 0x1c);
+        const unsigned xs[3] = {100, 380, 100}, ys[3] = {60, 60, 220};
+        for (unsigned i = 0; i < 3; i++) {
+            cmd(0xf0, 0x8000 + xs[i]*16); cmd(0xf1, 0x8000 + ys[i]*16);
+            cmd(0xf2, 10000); cmd(0xf6, GREEN & 0xffffff);
+            cmd(0xf7, (i ? 7u : 3u) << 8 | 255);
+        }
+    }
     if (mode==85) {
         /* A rectangle whose depth runs across it, with a depth range that
          * keeps its middle: the GE draws only the fragments inside the
@@ -516,6 +529,13 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         static const unsigned pass[]={0,2,5,3,4,6};
         unsigned area = x>=20 && x<160 ? 1 : x>=170 && x<310 ? 2 : x>=320 && x<460 ? 4 : 0;
         return y>=43 && y<220 && (pass[mode-72] & area) ? GREEN : BLUE;
+    }
+    if (mode==86) {
+        /* Twice each pixel centre, in target pixels: inside the triangle
+         * (100,60)-(380,60)-(100,220) when it is right of x=100, below y=60
+         * and inside the edge 4x+7y=1940 between the other two corners. */
+        unsigned cx = 2*px+1, cy = 2*py+1;
+        return cx >= 200*scale && cy >= 120*scale && 4*cx + 7*cy <= 3880*scale ? GREEN : BLUE;
     }
     if (mode==85) return x>=144 && x<272 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==84 && x>=64 && x<320 && y>=64 && y<192) {

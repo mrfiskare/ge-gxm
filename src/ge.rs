@@ -369,7 +369,11 @@ struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_
     /// rather than quietly composited onto the first.
     buffers: (u32, u32),
     /// The kind of primitive the list drew last, for a draw that keeps it.
-    previous_prim: u32 }
+    previous_prim: u32,
+    /// Vertices given as registers rather than read from memory, the kind of
+    /// primitive they build and the state its first command asked for
+    /// (ppsspp-ref GPUCommon.cpp Execute_ImmVertexAlphaPrim).
+    immediate: ([Vertex;128], usize, u32, u32) }
 
 // Unsupported opcodes are faults even if their payload is zero. The only
 // exception is known enable bits, for which disabling the feature is valid.
@@ -437,6 +441,10 @@ fn check(c: Command) -> bool {
         0xc6 => d&7<=7,
         0xc8 => d & 0xffff <= 2,
         0xd0 => nativeres_core::ge_state::float24(d).is_finite(),
+        // Vertices given as registers: screen coordinates, texture
+        // coordinates, colour, fog and the draw itself.
+        0xf0..=0xf2 | 0xf6 | 0xf7 | 0xf8 | 0xf9 => true,
+        0xf3..=0xf5 => nativeres_core::ge_state::float24(d).is_finite(),
         0xc7 => d & !0x101 == 0,
         0xc9 => d & !0x10107 == 0,
         0xca => true,
@@ -445,6 +453,65 @@ fn check(c: Command) -> bool {
         0xeb | 0xec | 0xee => d <= 0xfffff,
         op::TRANSFER_START => d <= 1,
         _ => false,
+    }
+}
+
+impl Visitor<'_> {
+    /// A vertex the list gave as registers, and the draw it completes
+    /// (ppsspp-ref GPUCommon.cpp Execute_ImmVertexAlphaPrim and FlushImm).
+    /// Screen coordinates in 1/16 of a pixel, the colour's alpha in the
+    /// command itself, and a kind of primitive that is drawn as soon as it
+    /// has the vertices it needs; the eighth kind continues the last.
+    fn vertex_register(&mut self, word: u32, ge: &GeState, mem: &mut impl PspMemory) -> Result<(),i32> {
+        let data = word & 0xff_ffff;
+        let prim = (data >> 8) & 7;
+        if prim != 7 { self.flush_immediate(ge, mem)?; }
+        let through = ge.vertex_format().is_through();
+        let (offset_x, offset_y) = if through { (0x8000, 0x8000) }
+            else { (ge.register(0x4c) & 0xffff, ge.register(0x4d) & 0xffff) };
+        let coordinate = |register: u8, offset: u32|
+            ((ge.register(register) & 0xffff) as i32 - offset as i32) as f32 / 16.0;
+        let float24 = nativeres_core::ge_state::float24;
+        let vertex = Vertex {
+            x: coordinate(0xf0, offset_x), y: coordinate(0xf1, offset_y),
+            z: (ge.register(0xf2) & 0xffff) as f32 / 65535.0,
+            rgba: (ge.register(0xf6) & 0xff_ffff) | (data & 0xff) << 24,
+            u: float24(ge.register(0xf3)), v: float24(ge.register(0xf4)),
+            w: float24(ge.register(0xf5)),
+            fog: (ge.register(0xf8) & 0xff) as f32 / 255.0,
+        };
+        let (held, count, kind, flags) = &mut self.immediate;
+        if *count < held.len() { held[*count] = vertex; }
+        *count += 1;
+        if prim != 7 { (*kind, *flags) = (prim, word & 0x00ff_f800); }
+        // Each kind is drawn as soon as it has the vertices for one; strips
+        // and fans have no such count and wait for the kind to change.
+        else if *kind < 8 {
+            const WHEN: [usize;8] = [1,2,0,3,0,0,2,0];
+            if *count == WHEN[*kind as usize] { self.flush_immediate(ge, mem)?; }
+        }
+        if self.immediate.1 >= self.immediate.0.len() { return Err(-30); }
+        Ok(())
+    }
+
+    /// Draws the immediate vertices gathered so far, if they make a
+    /// primitive. The state its first command asked for has to be the state
+    /// the list is in: the GE draws with the command's own flags, which this
+    /// does not override.
+    fn flush_immediate(&mut self, ge: &GeState, mem: &mut impl PspMemory) -> Result<(),i32> {
+        let (held, count, kind, flags) = self.immediate;
+        self.immediate.1 = 0;
+        self.immediate.2 = 8;
+        if count == 0 || kind >= 8 { return Ok(()) }
+        let needed = (flags & 0x0020_0000 != 0) == ge.is_texture_enabled()
+            && (flags & 0x0004_0000 != 0) == (ge.register(0x50) != 0)
+            && (flags & 0x0008_0000 != 0) == (ge.register(0x1d) != 0)
+            && (flags & 0x0010_0000 != 0) == (ge.register(0x9b) != 0)
+            && (flags & 0x0080_0000 != 0) == (ge.register(0x20) != 0)
+            && (flags & 0x0800 != 0) == (ge.register(0x21) != 0);
+        if !needed { return Err(-31) }
+        let vertices = &held[..count.min(held.len())];
+        self.draw(kind << 16 | vertices.len() as u32, ge, mem, Some(vertices)).map(|_| ())
     }
 }
 
@@ -458,6 +525,8 @@ impl CommandVisitor for Visitor<'_> {
             self.curve(c,ge,mem).err().unwrap_or(0)
         } else if c.opcode() == 0xc4 {
             self.textures.load(ge,c.data(),mem)
+        } else if c.opcode()==0xf7 {
+            self.vertex_register(c.0, ge, mem).err().unwrap_or(0)
         } else if c.opcode()==0xcb {
             self.textures.flush(); 0
         } else if c.opcode() == op::TRANSFER_START {
@@ -663,6 +732,11 @@ impl Visitor<'_> {
     }
 
     fn primitive(&mut self, data: u32, ge: &GeState, mem: &mut impl PspMemory) -> Result<i32, i32> {
+        self.flush_immediate(ge, mem)?;
+        self.draw(data, ge, mem, None)
+    }
+
+    fn draw(&mut self, data: u32, ge: &GeState, mem: &mut impl PspMemory, given: Option<&[Vertex]>) -> Result<i32, i32> {
         let stage=&self.stage;
         stage.set(1);
         let count = data & 65535;
@@ -675,6 +749,9 @@ impl Visitor<'_> {
         let (step, per) = match prim { 0|2 => (1,6), 1 => (2,6), 3 => (3, 3), 4|5 => (1,3), _ => (2, 6) };
         let groups = if matches!(prim,4|5) { count.saturating_sub(2) } else { count/step };
         let f = ge.vertex_format();
+        // Vertices the list gave as registers are screen coordinates with
+        // their own colour: the vertex format does not describe them.
+        let through = f.is_through() || given.is_some();
         // Every draw buffer format is drawn: the narrow ones keep their own
         // precision in the native-color shader.
         if !check(Command((u32::from(op::VERTEX_TYPE) << 24) | f.0)) ||
@@ -688,7 +765,7 @@ impl Visitor<'_> {
         let clear = ge.is_clear_mode();
         let textured = !clear && ge.is_texture_enabled();
         let morph_count=f.morph_count();
-        if morph_count>1 && (f.is_through() || f.has_weights() || textured || !matches!((f.0>>2)&7,0|7)) { return Err(-27); }
+        if morph_count>1 && (through || f.has_weights() || textured || !matches!((f.0>>2)&7,0|7)) { return Err(-27); }
         let morph_weights: [f32;8]=core::array::from_fn(|i| nativeres_core::ge_state::float24(ge.register(0x2c+i as u8)));
         let blend = !clear && ge.is_blend_enabled();
         let alpha_test = !clear && ge.register(0x22)!=0;
@@ -721,7 +798,7 @@ impl Visitor<'_> {
         let partial_clear=clear && ge.clear_writes_stencil() && alpha_mask!=0 && alpha_mask!=255;
         let write_alpha = ge.clear_writes_stencil() && clear || state.and_then(|s| s.write()).is_some() || shader_stencil.is_some();
         let read = blend || state.is_some() || write_alpha || !matches!(mask,0|0xffffff) || textured && alpha_test;
-        let fog=!clear && !f.is_through() && ge.register(0x1f)!=0;
+        let fog=!clear && !through && ge.register(0x1f)!=0;
         let shader=fog || textured;
         let blend_mode=ge.register(0xdf);
         let general_blend=blend && (blend_mode>>8==5 ||
@@ -742,7 +819,7 @@ impl Visitor<'_> {
             alpha=stencil_uniforms(Some(test))[0];
         }
         let channel = |shift: u32| if (mask >> shift) & 255 == 0 { 1.0 } else { 0.0 };
-        let transform = if f.is_through() { None } else {
+        let transform = if through { None } else {
             if clear { return Err(-2); }
             Some(nativeres_core::transform::Transform::new(ge, f))
         };
@@ -829,7 +906,6 @@ impl Visitor<'_> {
             raster.pixel[18]=shader_stencil.map_or([0.0;4],|(_,reference,_,_,fail,_)|[fail as f32,reference as f32,alpha_mask as f32,0.0]);
             raster.depth_fail=shader_stencil.map_or(0,|(..,zfail)| zfail);
         }
-        let through=f.is_through();
         // The per draw part of the GE's mip level: slope mode takes it from
         // TEXLODSLOPE, automatic mode from the primitive's own texture
         // coordinate gradient, both less the pixel's own log2 1/w, which the
@@ -917,6 +993,12 @@ impl Visitor<'_> {
         let layout = ge.vertex_layout();
         stage.set(2);
         let get = |mem: &mut _, i: u32| -> Result<(Vertex,ClipVertex), i32> {
+            if let Some(vertices) = given {
+                let v = *vertices.get(i as usize).ok_or(-3)?;
+                return Ok((Vertex {
+                    u: if textured { v.u/tw as f32 } else { v.u },
+                    v: if textured { v.v/th as f32 } else { v.v }, ..v }, ClipVertex::default()));
+            }
             let idx = match f.index_format() {
                 IndexFormat::None => i,
                 IndexFormat::U8 => u32::from(PspMemory::read_u8(mem, ge.index_address + i).ok_or(-3)?),
@@ -1008,14 +1090,14 @@ impl Visitor<'_> {
             let subpixel = |value: f32| ((value*16.0) as i32) as f32/16.0;
             Ok((Vertex { x: subpixel(v.x), y: subpixel(v.y), z: (v.z as u32) as f32 / 65535.0,
                         rgba: v.color.unwrap_or(ge.material_color()), w:1.0,fog:1.0,
-                        u: if textured && f.is_through() { v.u/tw as f32 } else { v.u },
-                        v: if textured && f.is_through() { v.v/th as f32 } else { v.v } },clip))
+                        u: if textured && through { v.u/tw as f32 } else { v.u },
+                        v: if textured && through { v.v/th as f32 } else { v.v } },clip))
         };
         let mut batch = [Vertex::default(); 192];
         let mut n = 0;
         let z_range=|z:f32| {
             let depth=(z*65535.0+0.5) as u32;
-            f.is_through() || (ge.register(0xd6)..=ge.register(0xd7)).contains(&depth)
+            through || (ge.register(0xd6)..=ge.register(0xd7)).contains(&depth)
         };
         // The depth range in the same units as a vertex's depth.
         let (low,high)=(ge.register(0xd6).min(65535) as f32/65535.0,
@@ -1328,7 +1410,7 @@ pub unsafe extern "C" fn ge_run_memory(ge: *mut Ge, stall: u32, budget: u32, rea
     if !ge.active || budget == 0 || stall & 3 != 0 { return -1; }
     let stopped = core::cell::Cell::new(false);
     let mut memory = Memory { read, user, stopped: &stopped };
-    let mut visitor = Visitor { draw, read, write, user, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, buffers: (0,0), previous_prim: 0 };
+    let mut visitor = Visitor { draw, read, write, user, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, buffers: (0,0), previous_prim: 0, immediate: ([Vertex::default();128],0,8,0) };
     ge.list.set_stall(stall);
     let result = walk(&mut ge.list, &mut ge.state, &mut memory, &mut visitor, budget, &mut 0);
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }
