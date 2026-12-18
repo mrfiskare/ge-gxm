@@ -151,7 +151,9 @@ int gpu_init(void) {
         targets[i].stride = stride;
         CALL(sceGxmColorSurfaceInit(&targets[i].color, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
             SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, w, h, stride, color));
-        CALL(sceGxmDepthStencilSurfaceInit(&targets[i].depth, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8,
+        /* Not DF32M_S8: its mask bit would be loaded from this zeroed memory,
+         * and a console then rejects every fragment. */
+        CALL(sceGxmDepthStencilSurfaceInit(&targets[i].depth, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8,
             SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, stride, depth, stencil));
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&targets[i].depth, 1.0f);
         sceGxmDepthStencilSurfaceSetBackgroundStencil(&targets[i].depth, 0);
@@ -246,7 +248,7 @@ static struct Buffer *buffer_for(const GeSurface *want, unsigned scale) {
     if (sceGxmCreateRenderTarget(&rp, &b->target)) return NULL;
     if (sceGxmColorSurfaceInit(&b->color, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
         SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, w, h, stride, color)) return NULL;
-    if (sceGxmDepthStencilSurfaceInit(&b->depth, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8,
+    if (sceGxmDepthStencilSurfaceInit(&b->depth, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8,
         SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, stride, depth, stencil)) return NULL;
     sceGxmDepthStencilSurfaceSetBackgroundDepth(&b->depth, 1.0f);
     sceGxmDepthStencilSurfaceSetBackgroundStencil(&b->depth, 0);
