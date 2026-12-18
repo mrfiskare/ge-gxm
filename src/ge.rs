@@ -1874,14 +1874,15 @@ mod tests {
         }
         for h in [512,256,128,64,4,1] { probe(512,1024,h,0); }
         probe(512,1,1,0);
-        // The recorded PSP results, from a pspautotests clone beside the
-        // repository or above it: PSP_TRANSFER_EXPECTED names the file,
-        // and without it the path is searched upwards, so moving the
-        // repository between checkout layouts keeps the test running.
-        let tail = "_reference/pspautotests/tests/gpu/commands/blocktransfer.expected";
+        // The recorded PSP results come from a pspautotests clone, which
+        // PSP_TRANSFER_EXPECTED names outright. Without it the file is
+        // looked for beside the repository and above it, directly or under
+        // a _reference directory, so no checkout layout is assumed.
+        let tail = "pspautotests/tests/gpu/commands/blocktransfer.expected";
         let reference = match std::env::var("PSP_TRANSFER_EXPECTED") {
             Ok(path) => std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("PSP_TRANSFER_EXPECTED ({path}): {e}")),
-            Err(_) => (1..=4).find_map(|up| std::fs::read_to_string(std::format!("{}{tail}","../".repeat(up))).ok())
+            Err(_) => (1..=4).flat_map(|up| ["","_reference/"].map(move |dir| std::format!("{}{dir}{tail}","../".repeat(up))))
+                .find_map(|path| std::fs::read_to_string(path).ok())
                 .expect("set PSP_TRANSFER_EXPECTED to pspautotests blocktransfer.expected"),
         };
         let expected: Vec<usize> = reference.lines().filter_map(|s| s.rsplit_once(": ").map(|(_,n)| n.parse().unwrap())).collect();

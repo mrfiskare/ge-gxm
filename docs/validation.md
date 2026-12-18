@@ -14,11 +14,11 @@ profile with a cold shader cache, at a 1x emulator resolution multiplier.
 | Opcode inventory | 256 rows: 230 restricted, 22 unknown, 3 unsupported, 1 disable-only |
 | Physical Vita | NOT TESTED |
 
-Evidence: suite and probes `build/vita3k-1797583845859090900/`; recorded
-frames `build/vita3k-1797583959762296900/`. `guest.log`, `jobs.txt` and
+Evidence: suite and probes `build/vita3k-1797585680697912700/`; recorded
+frames `build/vita3k-1797585793535554600/`. `guest.log`, `jobs.txt` and
 `guest.pixels` identify cases, expected and actual CRC, rejection stages and
 mismatched raw pixels. Package SHA-256:
-`888bf2554c706e16749385d363449346345c73375a522c72bc8336f052c58653`, which
+`4cc65e80abb05e22a0a513bc20ef73978c3b3c02a864b9debbeac19ca9342c36`, which
 names the artifact these runs used: the VPK is a zip, and its entry times
 change from build to build, so the same sources do not hash the same twice. Vita3K
 executable SHA-256:

@@ -1,4 +1,10 @@
-"""Run the candidate SELF in the already provisioned VitaHomebrewLab profile."""
+"""Install this project's VPK into a Vita3K profile and run it, saving the evidence.
+
+Point --exe, --config and --profile at a Vita3K executable, the config.yml
+to run with and a disposable profile directory: the run installs into that
+profile, snapshots the configuration and writes per-run evidence under
+build/. Never aim it at a profile holding games or saves of your own.
+"""
 from pathlib import Path
 import argparse
 import hashlib

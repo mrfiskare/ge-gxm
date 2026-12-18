@@ -59,6 +59,31 @@ sh tools/build.sh         # Vita static libraries and VPK
 - The output is `build/vita/gecheck.vpk` (title `GEGPU0001`). It needs no runtime shader compiler and no
   plugin.
 
+### What you need
+
+| To build and test | Why | Where it comes from |
+|---|---|---|
+| VitaSDK with `armv7-sony-vita-newlibeabihf` | the GXM backend, the app and the VPK | `VITASDK`, or `/usr/local/vitasdk` |
+| Rust nightly `2026-10-01` with `rust-src` | the GE front end, built `no_std` through `-Z build-std` | `rustup toolchain install nightly-2026-10-01` and `rustup component add rust-src --toolchain nightly-2026-10-01` |
+| Python 3 | the build's shader table, and every tool in `tools/` | your own installation |
+| Git | fetching the pinned NativeRes source | your own installation |
+| NativeRes at `8140645230b629130330e36bafb4a6d48edeffd0` | the GE algorithms and GXP programs this project shares with it | fetched into `.deps/` by `tools/build.sh`; see [THIRD_PARTY.md](THIRD_PARTY.md) |
+
+Nothing else is needed to build the VPK or to run the host tests. The rest only reproduces the
+measurements in [docs/validation.md](docs/validation.md):
+
+| To reproduce the measurements | Why | Where it comes from |
+|---|---|---|
+| Vita3K and a disposable profile | running the VPK and the probe jobs without hardware | `tools/replay_vita3k.py --exe --config --profile` |
+| `ur0:data/libshacccg.suprx` in that profile | recompiling `shaders/*.cg`; the compiled `.gxp` are committed, so only a shader change needs it | extracted from a PS Vita you own, and not redistributable; `tools/compile_gxp.py --exe --profile`, or `GE_VITA3K_EXE` and `GE_VITA3K_PROFILE` |
+| A [pspautotests](https://github.com/hrydgard/pspautotests) clone | the recorded PSP results the host transfer oracle compares against, and the jobs `tools/geprobe.py` builds | found beside this repository or above it, or named by `PSP_TRANSFER_EXPECTED` |
+| A [PPSSPP](https://github.com/hrydgard/ppsspp) checkout | `tools/coverage.py`, which rebuilds `docs/coverage.csv` from the opcode tables | passed as its first argument |
+| `cramjam` | `tools/ppdmp.py` and `tools/ppplay.py`, which read PPSSPP GE recordings | `python -m pip install cramjam==2.15.0` |
+| Probe snapshots in `build/jobs` and frame recordings in `build/dumps` | the external PSP probes and the recorded-frame corpus | recorded from hardware and games of your own; none are distributed here |
+
+Every tool takes its paths as flags or environment variables, so no install location or checkout
+layout is assumed, and nothing outside `build/` and the profile you name is written.
+
 ### Conformance app
 
 The app runs every case at both resolutions at startup, and its panel lists 113 cases with their results. It also replays recorded PSP hardware probes and recorded PPSSPP frames placed in `ux0:data/` as `.gep` jobs.

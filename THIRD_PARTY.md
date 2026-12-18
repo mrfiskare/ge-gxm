@@ -6,4 +6,4 @@ The app's lifecycle follows the GPL-3.0-or-later `homebrew/gxm-standalone` probe
 
 Line interpolation, patch-line indexing, fixed-plane setup and fragment operations use algorithms from PPSSPP's `GPU/Software/` and `GPU/Common/SplineCommon.cpp`, copyright the PPSSPP Project, GPL-2.0-or-later, distributed here under GPL-3.0-or-later.
 
-No vitaGL, Sony shader compiler, Adrenaline module, game dump, or pspautotests binary is included in the VPK. `tools/geprobe.py` and `tools/ppdmp.py` consume local reference data separately. Shader regeneration uses the local NativeRes compiler utility and the user's existing lab compiler installation.
+No vitaGL, Sony shader compiler, Adrenaline module, game dump, or pspautotests binary is included in the VPK. `tools/geprobe.py` and `tools/ppdmp.py` consume local reference data separately. Regenerating the shaders uses the NativeRes compiler utility from the pinned checkout together with a `libshacccg.suprx` that you extract from a PS Vita you own; that module is not redistributable and is not in this repository.
