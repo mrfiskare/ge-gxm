@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// shacc: precise
+// shacc: exact-math
 // GE setup gradients in units of 1/16384 per subpixel. Evaluate in screen
 // coordinates so GXM's perspective interpolation cannot change the planes.
-float4 main(float4 at : WPOS, uniform float4 base, uniform float4 dx,
+// The position comes from pixel_v.cg's varying (times w, like the fog): one
+// taken from WPOS is constant over the primitive, which made each triangle
+// one flat colour on a console. origin.z is 16 over the target's scale.
+float4 main(float2 fog : TEXCOORD2, float2 pixelPos : TEXCOORD3, uniform float4 base, uniform float4 dx,
             uniform float4 dy, uniform float4 origin, uniform float4 fogColor) : COLOR {
-    float2 p = (floor(at.xy) + 0.5) * origin.z - origin.xy;
+    float2 p = (floor(pixelPos / fog.y * (16.0 / origin.z)) + 0.5) * origin.z - origin.xy;
     float4 value = floor(base + (dx * p.x + dy * p.y) * (1.0 / 16384.0));
     value = clamp(value,0.0,255.0);
     if (origin.w > 0.0) {

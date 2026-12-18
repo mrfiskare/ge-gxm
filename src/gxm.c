@@ -161,7 +161,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
             SCE_GXM_MULTISAMPLE_NONE, &blend,
             /* Pair each fragment program with the vertex program it runs
              * behind: the varyings are matched against that one. */
-            programs[i==7 ? 10 : i==4 || i==5 ? 5 : i == 2 ? 2 : 0], &g->fs[i]);
+            programs[i>=6 ? 10 : i==4 || i==5 ? 5 : i == 2 ? 2 : 0], &g->fs[i]);
         if (rc) goto fail;
     }
     for (unsigned i = 0; i < INDEX_COUNT; ++i) ((uint16_t *)arena)[i] = i;
@@ -264,6 +264,9 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     uint32_t bytes = count * sizeof(*vertices);
     if (count > INDEX_COUNT) return -47;
     unsigned advanced=r->shader==1 || r->shader==3;
+    /* Both programs that evaluate the GE's planes need the pixel's position,
+     * which only pixel_v.cg hands them. */
+    unsigned planes=r->shader==2 && r->color_write;
     unsigned textured = (r->texture || r->source.address) && (r->color_write || advanced);
     /* The arena holds a scene's vertices and textures until it is rendered.
      * When it fills, the scene ends and another begins on the same buffer,
@@ -289,7 +292,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
      * fragment program measures its texels with. Texture coordinates reach
      * it already divided by the texture's size, so they do not change. */
     unsigned feedback = r->source.address ? g->scale : 0;
-    if (advanced) {
+    if (advanced || planes) {
         typedef struct { float x,y,z,w,u,v; uint32_t color; float fog, q; } Shaded;
         _Static_assert(sizeof(Shaded)==sizeof(GeVertex),"vertex stride");
         for (unsigned i=0;i<count;i++) {
@@ -299,9 +302,9 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         }
     } else memcpy(start, vertices, bytes);
     g->used += bytes;
-    unsigned vs = r->shader==3 ? 3 : advanced ? 2 : textured;
+    unsigned vs = r->shader==3 || planes ? 3 : advanced ? 2 : textured;
     unsigned fragment = advanced ? 4+r->frame_read : r->frame_read ? 3 : !r->color_write ? 0 : textured ? 2 : 1;
-    if (r->shader==2 && r->color_write) fragment=6;
+    if (planes) fragment=6;
     if (r->shader==3) fragment=7;
     void *f = NULL;
     /* The GE's scissor, which it applies to every primitive: inclusive, in
@@ -336,6 +339,10 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         float fog[]={r->fog_color&255,(r->fog_color>>8)&255,(r->fog_color>>16)&255,0};
         int rc=sceGxmReserveFragmentDefaultUniformBuffer(ctx,&f);
         g->state.pixels=0;
+        if (!rc && !g->state.vertex_buffer) {
+            rc=sceGxmSetVertexUniformBuffer(ctx,1,g->arena+INDEX_BYTES);
+            if (!rc) g->state.vertex_buffer=1;
+        }
         for (unsigned i=0;i<5 && !rc;i++)
             rc=sceGxmSetUniformDataF(f,g->planes[i],0,4,i==4?fog:i==3?origin:r->planes[i]);
         if (rc) return rc;
