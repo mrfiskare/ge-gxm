@@ -6,7 +6,10 @@
 extern "C" {
 #endif
 typedef struct Ge Ge;
-typedef struct { float x, y, z; uint32_t rgba; float u, v, w, fog; } GeVertex;
+/* `q` is the third texture coordinate a projective texgen gave the vertex,
+   which u, v and w have already been divided by; it is 0 for every other
+   draw, and the backend's programs do not read it. */
+typedef struct { float x, y, z; uint32_t rgba; float u, v, w, fog, q; } GeVertex;
 /* A buffer the GE draws into: its address and pixel format as the GE holds
  * them, the pixels one row is apart, and the size of the region drawn in, in
  * PSP pixels. `depth` is the depth buffer's address. */

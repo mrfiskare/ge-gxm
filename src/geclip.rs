@@ -13,6 +13,11 @@ use nativeres_core::ge_math::{add, product_to_f24, recip, truncate24};
 use nativeres_core::near_cut::Viewport;
 use nativeres_core::transform::ClipVertex;
 
+/// A clip-space corner and the third texture coordinate a projective texgen
+/// gives it, which the GE divides the other two by per pixel.
+#[derive(Clone,Copy,Default)]
+pub struct Corner { pub v: ClipVertex, pub q: f32 }
+
 /// Where the edge from `inside` to `outside` crosses the near plane
 /// (`TransformUnit::NearPlaneT`).
 fn near_t(inside: &ClipVertex, outside: &ClipVertex) -> f32 {
@@ -23,7 +28,9 @@ fn near_t(inside: &ClipVertex, outside: &ClipVertex) -> f32 {
 }
 
 /// The corner at that crossing (`nearPoint` in `ProcessTriangle`).
-fn near_point(inside: &ClipVertex, outside: &ClipVertex) -> ClipVertex {
+fn near_point(inside: &Corner, outside: &Corner) -> Corner {
+    let (iq, oq) = (inside.q, outside.q);
+    let (inside, outside) = (&inside.v, &outside.v);
     let t = near_t(inside, outside);
     let f24 = |a: f32, b: f32| {
         let delta = truncate24(add(b, -a));
@@ -38,7 +45,7 @@ fn near_point(inside: &ClipVertex, outside: &ClipVertex) -> ClipVertex {
         channel(0) | channel(8) | channel(16) | channel(24)
     };
     let eighth = |value: f32| (value * 256.0) as i32;
-    ClipVertex {
+    Corner { q: f24(iq, oq), v: ClipVertex {
         x: f24(inside.x, outside.x),
         y: f24(inside.y, outside.y),
         z: f24(inside.z, outside.z),
@@ -47,7 +54,7 @@ fn near_point(inside: &ClipVertex, outside: &ClipVertex) -> ClipVertex {
         v: f24(inside.v, outside.v),
         color: mix8(inside.color, outside.color),
         fog: ((eighth(inside.fog) * (256 - steps) + eighth(outside.fog) * steps) >> 8) as f32 * (1.0 / 256.0),
-    }
+    } }
 }
 
 /// The triangles the GE draws of `triangle` with depth clip on: none when a
@@ -57,10 +64,10 @@ fn near_point(inside: &ClipVertex, outside: &ClipVertex) -> ClipVertex {
 ///
 /// With one corner outside, the quad is split from the corner *before* it
 /// in the submitted order, which is what the GE does.
-pub fn cut(triangle: &[ClipVertex; 3], viewport: &Viewport, out: &mut [ClipVertex; 6]) -> usize {
-    let outside = triangle.each_ref().map(|corner| corner.z < -corner.w);
+pub fn cut(triangle: &[Corner; 3], viewport: &Viewport, out: &mut [Corner; 6]) -> usize {
+    let outside = triangle.each_ref().map(|corner| corner.v.z < -corner.v.w);
     let count = outside.iter().filter(|&&out| out).count();
-    let in_range = |corner: &ClipVertex| viewport.in_range(corner);
+    let in_range = |corner: &Corner| viewport.in_range(&corner.v);
     if count == 0 {
         if triangle.iter().any(|corner| !in_range(corner)) {
             return 0;
@@ -72,7 +79,7 @@ pub fn cut(triangle: &[ClipVertex; 3], viewport: &Viewport, out: &mut [ClipVerte
         return 0;
     }
     let mut corners = 0;
-    let mut piece = |a: &ClipVertex, b: &ClipVertex, c: &ClipVertex| {
+    let mut piece = |a: &Corner, b: &Corner, c: &Corner| {
         if [a, b, c].into_iter().all(&in_range) {
             for corner in [a, b, c] {
                 out[corners] = *corner;

@@ -267,12 +267,12 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
      * it already divided by the texture's size, so they do not change. */
     unsigned feedback = r->source.address ? g->scale : 0;
     if (advanced) {
-        typedef struct { float x,y,z,w,u,v; uint32_t color; float fog; } Shaded;
+        typedef struct { float x,y,z,w,u,v; uint32_t color; float fog, q; } Shaded;
         _Static_assert(sizeof(Shaded)==sizeof(GeVertex),"vertex stride");
         for (unsigned i=0;i<count;i++) {
             const GeVertex *v=vertices+i;
             uint32_t color=r->shader!=3 && (r->texture_func&7)==3 ? 0xffffffffu : v->rgba;
-            ((Shaded *)start)[i]=(Shaded){v->x,v->y,v->z,v->w,v->u,v->v,color,v->fog};
+            ((Shaded *)start)[i]=(Shaded){v->x,v->y,v->z,v->w,v->u,v->v,color,v->fog,v->q};
         }
     } else memcpy(start, vertices, bytes);
     g->used += bytes;

@@ -105,6 +105,15 @@ fn normalize(v: &mut [f32; 3], d2: f32) -> f32 {
     product_to_f24(f64::from(d2) * f64::from(r))
 }
 
+/// `v` normalized, a zero vector left as it is: what the GE's normalized
+/// normal texgen source takes (`GENormalize4`, whose comment in PPSSPP's
+/// TransformUnit.cpp notes it does not fall back to (0, 0, 1)).
+pub fn normalized(mut v: [f32; 3]) -> [f32; 3] {
+    let length2 = dot3(v, v);
+    normalize(&mut v, length2);
+    v
+}
+
 /// `v . n` for an unnormalized `n`, scaled by its reciprocal length
 /// (`GENormalDot`).
 fn normal_dot(v: [f32; 3], n: [f32; 3], n_rsqrt: f32) -> f32 {
@@ -181,6 +190,9 @@ struct Light {
     spot: bool,
     powered_diffuse: bool,
     specular: bool,
+    /// Whether the light's computation includes specular, as its register
+    /// says: shade mapping's half vector goes by that alone.
+    specular_type: bool,
     ambient: bool,
     diffuse: bool,
     position: [f32; 3],
@@ -221,10 +233,12 @@ pub struct Lights {
 }
 
 impl Lights {
-    /// This draw's lighting state, or `None` with lighting disabled.
+    /// This draw's lighting state, or `None` with lighting disabled unless
+    /// `force`: shade mapping generates texture coordinates from the lights
+    /// whether or not they light anything (`Lighting::GenerateLightST`).
     /// `has_color0` says whether the vertex format carries a colour.
-    pub fn new(ge: &GeState, has_color0: bool) -> Option<Lights> {
-        if ge.register(0x17) == 0 {
+    pub fn of(ge: &GeState, has_color0: bool, force: bool) -> Option<Lights> {
+        if ge.register(0x17) == 0 && !force {
             return None;
         }
         let f24 = |op: u8| float24(ge.register(op));
@@ -258,12 +272,28 @@ impl Lights {
         let world_translation: [f32; 3] = core::array::from_fn(|i| truncate24(ge.matrices.world[9 + i]));
         let (mut any_ambient, mut any_diffuse, mut any_specular) = (false, false, false);
         for index in 0..4usize {
+            let kind = ge.register(0x5f + index as u8);
             let light = &mut state.lights[index];
             light.enabled = ge.register(0x18 + index as u8) & 1 != 0;
+            // Where a light is and which way it points, which shade mapping
+            // takes whether or not the light is enabled or lights anything
+            // (`GEShadeMapCoord` reads the registers).
+            light.position = core::array::from_fn(|axis| f24(0x63 + 3 * index as u8 + axis as u8));
+            light.directional = (kind >> 8) & 3 == DIRECTIONAL;
+            light.specular_type = kind & 3 == BOTH;
+            if light.directional {
+                // A zero direction stays zero: no diffuse, and the half
+                // vector is the eye's alone.
+                let d2 = dot3(light.position, light.position);
+                normalize(&mut light.position, d2);
+            } else {
+                light.translated = core::array::from_fn(|axis| {
+                    truncate24(add(light.position[axis], f32::from_bits(world_translation[axis].to_bits() ^ 0x8000_0000)))
+                });
+            }
             if !light.enabled {
                 continue;
             }
-            let kind = ge.register(0x5f + index as u8);
             let computation = kind & 3;
             light.powered_diffuse = computation == POWERED_DIFFUSE;
             light.specular = computation == BOTH;
@@ -283,18 +313,8 @@ impl Lights {
                 light.enabled = false;
                 continue;
             }
-            light.position = core::array::from_fn(|axis| f24(0x63 + 3 * index as u8 + axis as u8));
-            light.directional = (kind >> 8) & 3 == DIRECTIONAL;
-            if light.directional {
-                // A zero direction stays zero: no diffuse, and the half
-                // vector is the eye's alone.
-                let d2 = dot3(light.position, light.position);
-                normalize(&mut light.position, d2);
-            } else {
+            if !light.directional {
                 light.attenuation = core::array::from_fn(|axis| f24(0x7b + 3 * index as u8 + axis as u8));
-                light.translated = core::array::from_fn(|axis| {
-                    truncate24(add(light.position[axis], f32::from_bits(world_translation[axis].to_bits() ^ 0x8000_0000)))
-                });
                 state.uses_position = true;
             }
             light.spot = (kind >> 8) & 3 >= 2;
@@ -411,6 +431,32 @@ impl Lights {
             }
             (world, 1.0)
         }
+    }
+
+    /// The texture coordinates shade mapping generates, one from each of
+    /// the two lights `which` names: the cosine between the light and the
+    /// vertex's normal, moved into 0..1 (`Lighting::GenerateLightST` and
+    /// `GEShadeMapCoord`). Lighting need not be enabled.
+    pub fn shade_map(&self, which: [u32; 2], model: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
+        let (world, world_rsqrt) = self.world_normal(normal);
+        which.map(|which| {
+            let light = &self.lights[(which & 3) as usize];
+            let mut vector = if light.directional {
+                light.position
+            } else {
+                self.light_vector(light, model)
+            };
+            let length2 = dot3(vector, vector);
+            normalize(&mut vector, length2);
+            if light.specular_type {
+                vector = core::array::from_fn(|i| {
+                    row_sum(&[product(1.0, vector[i]), product(1.0, self.view_direction[i])])
+                });
+                let length2 = dot3(vector, vector);
+                normalize(&mut vector, length2);
+            }
+            row_sum(&[product(1.0, normal_dot(vector, world, world_rsqrt)), product(1.0, 1.0)]) * 0.5
+        })
     }
 
     /// The lit colour of a vertex: its own `colour` (`None`: the format

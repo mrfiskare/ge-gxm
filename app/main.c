@@ -31,7 +31,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "stencil depth fail replace", "stencil depth fail increment", "stencil depth fail decrement", "stencil depth fail invert",
     "depth never", "depth equal", "depth different", "depth lequal", "depth greater", "depth gequal",
     "texture repeat", "texture clamp edge",
-    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer", "textured colour test", "textured line", "textured point", "indexed patch", "skinned patch"};
+    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer", "textured colour test", "textured line", "textured point", "indexed patch", "skinned patch", "texture matrix uv", "shade mapped uv", "projective texture matrix"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -104,6 +104,14 @@ static void vertex_float(float x, float y, float z, uint32_t color) {
     ram[cursor++] = color;
     memcpy(ram + cursor, position, sizeof(position));
     cursor += 3;
+}
+
+/* A vertex of a shade mapped quad: colour, normal, position. */
+static void vertex_normal(float nx, float ny, float x, float y, uint32_t color) {
+    float fields[] = {nx, ny, 0.0f, x, y, 0.0f};
+    ram[cursor++] = color;
+    memcpy(ram + cursor, fields, sizeof(fields));
+    cursor += 6;
 }
 
 static void fixture(unsigned mode) {
@@ -191,7 +199,7 @@ static void fixture(unsigned mode) {
         vertex(mode==31?75:320,220,0,GREEN); vertex(mode==31?320:75,220,0,GREEN);
         cmd(4, ((mode==31?4:5)<<16)|4);
     }
-    if (mode == 9 || (mode>=33 && mode<=36) || mode==66 || mode==92 || mode==93) {
+    if (mode == 9 || (mode>=33 && mode<=36) || mode==66 || (mode>=92 && mode<=96)) {
         static const float world[] = {1,0,0, 0,1,0, 0,0,1, .125f,-.0625f,0};
         static const float view[] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
         static const float proj[] = {.5f,0,0,0, 0,.5f,0,0, 0,0,1,0, 0,0,0,1};
@@ -201,7 +209,65 @@ static void fixture(unsigned mode) {
         cmd(0x3e, 0); for (unsigned i=0; i<16; ++i) cmd_float(0x3f, proj[i]);
         cmd_float(0x42, 256); cmd_float(0x43, 256); cmd_float(0x44, 32767);
         cmd_float(0x45, 80.125f); cmd_float(0x46, 89.125f); cmd_float(0x47, 32768);
-        if (mode==33 || mode==34 || mode==92 || mode==93) {
+        if (mode==96) {
+            /* A projective texture matrix: the GE divides the coordinates it
+             * generates by the third one, per pixel, so u walks the texture
+             * unevenly across an evenly spaced quad (ppsspp-ref
+             * Rasterizer.cpp, where the numerator and the denominator share
+             * the perspective weights). s is twice the model x, q is one
+             * plus it, so u = 2x/(1+x), and t keeps v in the third row. */
+            for (unsigned ty=0; ty<4; ++ty) for (unsigned tx=0; tx<4; ++tx)
+                ram[TEXELS/4 + ty*4 + tx] = 0xff000000 | tex_colors[(tx>=2) + 2*(ty>=2)];
+            cmd(0xa0, TEXELS); cmd(0xa8, 0x080004); cmd(0xb8, 0x0202);
+            cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
+            cmd(0xc0, 1);
+            static const float tgen[] = {2,.625f,1, 0,0,0, 0,0,0, 0,.625f,1};
+            cmd(0x40, 0); for (unsigned i=0;i<12;i++) cmd_float(0x41, tgen[i]);
+            static const unsigned char corner[] = {0,0, 1,0, 0,1, 1,0, 1,1, 0,1};
+            for (unsigned i=0;i<6;i++) vertex_float(corner[2*i], corner[2*i+1], 0, 0xffffffff);
+            cmd(0x04, 3 << 16 | 6);
+        } else if (mode==95) {
+            /* Shade mapping: the GE takes one texture coordinate from each
+             * of two lights, the cosine between the light and the vertex's
+             * normal moved into 0..1, whether or not lighting is enabled
+             * (ppsspp-ref Lighting::GenerateLightST). Four quads, each with
+             * a normal of its own, so each lands in a block of the texture:
+             * light 0 points along x and light 1 along y, so a normal of
+             * (+-0.6, +-0.8) gives coordinates of 0.2 or 0.8 and 0.1 or
+             * 0.9. */
+            for (unsigned ty=0; ty<4; ++ty) for (unsigned tx=0; tx<4; ++tx)
+                ram[TEXELS/4 + ty*4 + tx] = 0xff000000 | tex_colors[(tx>=2) + 2*(ty>=2)];
+            cmd(0xa0, TEXELS); cmd(0xa8, 0x080004); cmd(0xb8, 0x0202);
+            cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
+            cmd(0x12, 0x1fc);
+            cmd(0x5f, 0); cmd(0x60, 0);
+            cmd_float(0x63, 1); cmd_float(0x67, 1);
+            cmd(0xc0, 2); cmd(0xc1, 1 << 8);
+            static const unsigned char corner[] = {0,0, 1,0, 0,1, 1,0, 1,1, 0,1};
+            for (unsigned quad=0; quad<4; ++quad) {
+                float nx = quad & 1 ? .6f : -.6f, ny = quad & 2 ? .8f : -.8f;
+                float x0 = quad & 1 ? .75f : 0.0f, y0 = quad & 2 ? .75f : 0.0f;
+                for (unsigned i=0;i<6;i++)
+                    vertex_normal(nx, ny, x0 + .5f*corner[2*i], y0 + .5f*corner[2*i+1], 0xffffffff);
+            }
+            cmd(0x04, 3 << 16 | 24);
+        } else if (mode==94) {
+            /* Texture coordinates the GE generates from the vertex instead
+             * of reading them: the texture matrix over the model position,
+             * which maps the unit square the quad spans onto the whole
+             * texture (ppsspp-ref TransformUnit.cpp GETexGen). The vertex
+             * format carries no coordinates at all. */
+            for (unsigned ty=0; ty<4; ++ty) for (unsigned tx=0; tx<4; ++tx)
+                ram[TEXELS/4 + ty*4 + tx] = 0xff000000 | tex_colors[(tx>=2) + 2*(ty>=2)];
+            cmd(0xa0, TEXELS); cmd(0xa8, 0x080004); cmd(0xb8, 0x0202);
+            cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
+            cmd(0xc0, 1);
+            static const float tgen[] = {1,0,0, 0,1,0, 0,0,0, 0,0,1};
+            cmd(0x40, 0); for (unsigned i=0;i<12;i++) cmd_float(0x41, tgen[i]);
+            static const unsigned char corner[] = {0,0, 1,0, 0,1, 1,0, 1,1, 0,1};
+            for (unsigned i=0;i<6;i++) vertex_float(corner[2*i], corner[2*i+1], 0, 0xffffffff);
+            cmd(0x04, 3 << 16 | 6);
+        } else if (mode==33 || mode==34 || mode==92 || mode==93) {
             cmd(0x36,0x0808); cmd(0x37,0);
             /* The same patch as case 33, read through an index list that
              * reverses the order its control points are stored in, or
@@ -611,6 +677,29 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         if (x>=64&&x<192&&y>=64&&y<128) return 0x00ff0000;
         if (x>=224&&x<352&&y>=64&&y<128) return 0x00ff0000;
         if (x>=64&&x<192&&y>=144&&y<208) return 0x000000ff;
+    }
+    if (mode==96) {
+        /* The same square as the plain texture matrix case, with u = 2x/(1+x)
+         * over it: the texel boundary at one half sits at a third of the
+         * way, 42.7 pixels in, and v stays at five eighths, in the third
+         * row. */
+        if (x < 96 || x >= 224 || y < 81 || y >= 209) return BLUE;
+        float model = (((float)px + .5f)/(float)scale - 96.125f)/128.0f;
+        return tex_colors[(2*model/(1+model) >= .5f) + 2];
+    }
+    if (mode==95) {
+        /* Each quad covers 64 pixels from the corner of the unit square it
+         * sits in, and shows the block of the texture its normal names. */
+        unsigned col = x>=96 && x<160 ? 0 : x>=192 && x<256 ? 1 : 2;
+        unsigned row = y>=81 && y<145 ? 0 : y>=177 && y<241 ? 1 : 2;
+        return col<2 && row<2 ? tex_colors[col + 2*row] : BLUE;
+    }
+    if (mode==94) {
+        /* The unit square covers screen x 96.125 to 224.125 and y 81.125 to
+         * 209.125, with a texel every 32 pixels. */
+        if (x < 96 || x >= 224 || y < 81 || y >= 209) return BLUE;
+        unsigned tx = (x - 96)/32, ty = (y - 81)/32;
+        return tex_colors[(tx>=2) + 2*(ty>=2)];
     }
     if (mode==33 || mode==34 || mode==92) return x>=96 && x<288 && y>=81 && y<177 ? GREEN : BLUE;
     /* The same patch, moved 64 pixels right by the bone its control points

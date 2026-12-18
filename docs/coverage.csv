@@ -1,0 +1,257 @@
+opcode,ppsspp_name,implementation,scope
+00,NOP,restricted,List walk; control flow without asynchronous GE callback/sync timing
+01,VADDR,restricted,List walk; control flow without asynchronous GE callback/sync timing
+02,IADDR,restricted,List walk; control flow without asynchronous GE callback/sync timing
+03,UNKNOWN_03,unknown,No semantics assumed; submission rejects opcode
+04,PRIM,restricted,"Points, lines/strips, triangle lists/strips/fans and rectangles, the last kind drawn repeated; 8/16/32-bit indices or unindexed"
+05,BEZIER,restricted,"NativeRes patch tessellation, unindexed control points, no texture or weights"
+06,SPLINE,restricted,"NativeRes patch tessellation, unindexed control points, no texture or weights"
+07,BOUNDINGBOX,unsupported,Submission rejects opcode
+08,JUMP,restricted,List walk; control flow without asynchronous GE callback/sync timing
+09,BJUMP,unsupported,Submission rejects opcode
+0A,CALL,restricted,List walk; control flow without asynchronous GE callback/sync timing
+0B,RET,restricted,List walk; control flow without asynchronous GE callback/sync timing
+0C,END,restricted,List walk; control flow without asynchronous GE callback/sync timing
+0D,UNKNOWN_0D,unknown,No semantics assumed; submission rejects opcode
+0E,SIGNAL,unsupported,Submission rejects opcode
+0F,FINISH,restricted,List walk; control flow without asynchronous GE callback/sync timing
+10,BASE,restricted,List walk; control flow without asynchronous GE callback/sync timing
+11,UNKNOWN_11,unknown,No semantics assumed; submission rejects opcode
+12,VERTEXTYPE,restricted,"Points, lines/strips, triangle lists/strips/fans and rectangles, the last kind drawn repeated; 8/16/32-bit indices or unindexed"
+13,OFFSETADDR,restricted,List walk; control flow without asynchronous GE callback/sync timing
+14,ORIGIN,restricted,List walk; control flow without asynchronous GE callback/sync timing
+15,REGION1,restricted,"One draw buffer and one depth buffer per list, at any address but 512-pixel stride and the whole region; every draw buffer format; any scissor; the depth range clipped to"
+16,REGION2,restricted,"One draw buffer and one depth buffer per list, at any address but 512-pixel stride and the whole region; every draw buffer format; any scissor; the depth range clipped to"
+17,LIGHTINGENABLE,restricted,"Untextured lighting, combined specular only"
+18,LIGHTENABLE0,restricted,"Untextured lighting, combined specular only"
+19,LIGHTENABLE1,restricted,"Untextured lighting, combined specular only"
+1A,LIGHTENABLE2,restricted,"Untextured lighting, combined specular only"
+1B,LIGHTENABLE3,restricted,"Untextured lighting, combined specular only"
+1C,DEPTHCLIPENABLE,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+1D,CULLFACEENABLE,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+1E,TEXTUREMAPENABLE,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+1F,FOGENABLE,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+20,DITHERENABLE,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+21,ALPHABLENDENABLE,restricted,Add/subtract/reverse/min/max/absdiff via destination read; RGB fixed factors
+22,ALPHATESTENABLE,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+23,ZTESTENABLE,restricted,RGB and depth clear; depth comparisons; ABGR8888 bit masks
+24,STENCILTESTENABLE,restricted,"ABGR8888 stencil tests with masked pass, fail and depth-fail operations"
+25,ANTIALIASENABLE,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+26,PATCHCULLENABLE,disable-only,Only disabled state accepted; no native enabled implementation
+27,COLORTESTENABLE,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+28,LOGICOPENABLE,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+29,UNKNOWN_29,unknown,No semantics assumed; submission rejects opcode
+2A,BONEMATRIXNUMBER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+2B,BONEMATRIXDATA,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+2C,MORPHWEIGHT0,restricted,"Morph targets for unskinned, untextured transform-mode draws with RGBA8888 or no color"
+2D,MORPHWEIGHT1,restricted,"Morph targets for unskinned, untextured transform-mode draws with RGBA8888 or no color"
+2E,MORPHWEIGHT2,restricted,"Morph targets for unskinned, untextured transform-mode draws with RGBA8888 or no color"
+2F,MORPHWEIGHT3,restricted,"Morph targets for unskinned, untextured transform-mode draws with RGBA8888 or no color"
+30,MORPHWEIGHT4,restricted,"Morph targets for unskinned, untextured transform-mode draws with RGBA8888 or no color"
+31,MORPHWEIGHT5,restricted,"Morph targets for unskinned, untextured transform-mode draws with RGBA8888 or no color"
+32,MORPHWEIGHT6,restricted,"Morph targets for unskinned, untextured transform-mode draws with RGBA8888 or no color"
+33,MORPHWEIGHT7,restricted,"Morph targets for unskinned, untextured transform-mode draws with RGBA8888 or no color"
+34,UNKNOWN_34,unknown,No semantics assumed; submission rejects opcode
+35,UNKNOWN_35,unknown,No semantics assumed; submission rejects opcode
+36,PATCHDIVISION,restricted,"NativeRes patch tessellation, unindexed control points, no texture or weights"
+37,PATCHPRIMITIVE,restricted,"NativeRes patch tessellation, unindexed control points, no texture or weights"
+38,PATCHFACING,restricted,"NativeRes patch tessellation, unindexed control points, no texture or weights"
+39,UNKNOWN_39,unknown,No semantics assumed; submission rejects opcode
+3A,WORLDMATRIXNUMBER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+3B,WORLDMATRIXDATA,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+3C,VIEWMATRIXNUMBER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+3D,VIEWMATRIXDATA,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+3E,PROJMATRIXNUMBER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+3F,PROJMATRIXDATA,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+40,TGENMATRIXNUMBER,register-only,Texture matrix register storage; no implemented texture projection path
+41,TGENMATRIXDATA,register-only,Texture matrix register storage; no implemented texture projection path
+42,VIEWPORTXSCALE,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+43,VIEWPORTYSCALE,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+44,VIEWPORTZSCALE,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+45,VIEWPORTXCENTER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+46,VIEWPORTYCENTER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+47,VIEWPORTZCENTER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+48,TEXSCALEU,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+49,TEXSCALEV,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+4A,TEXOFFSETU,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+4B,TEXOFFSETV,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+4C,OFFSETX,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+4D,OFFSETY,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+4E,UNKNOWN_4E,unknown,No semantics assumed; submission rejects opcode
+4F,UNKNOWN_4F,unknown,No semantics assumed; submission rejects opcode
+50,SHADEMODE,restricted,"Points, lines/strips, triangle lists/strips/fans and rectangles, the last kind drawn repeated; 8/16/32-bit indices or unindexed"
+51,REVERSENORMAL,restricted,"Untextured lighting, combined specular only"
+52,UNKNOWN_52,unknown,No semantics assumed; submission rejects opcode
+53,MATERIALUPDATE,restricted,"Untextured lighting, combined specular only"
+54,MATERIALEMISSIVE,restricted,"Untextured lighting, combined specular only"
+55,MATERIALAMBIENT,restricted,"Points, lines/strips, triangle lists/strips/fans and rectangles, the last kind drawn repeated; 8/16/32-bit indices or unindexed"
+56,MATERIALDIFFUSE,restricted,"Untextured lighting, combined specular only"
+57,MATERIALSPECULAR,restricted,"Untextured lighting, combined specular only"
+58,MATERIALALPHA,restricted,"Points, lines/strips, triangle lists/strips/fans and rectangles, the last kind drawn repeated; 8/16/32-bit indices or unindexed"
+59,UNKNOWN_59,unknown,No semantics assumed; submission rejects opcode
+5A,UNKNOWN_5A,unknown,No semantics assumed; submission rejects opcode
+5B,MATERIALSPECULARCOEF,restricted,"Untextured lighting, combined specular only"
+5C,AMBIENTCOLOR,restricted,"Untextured lighting, combined specular only"
+5D,AMBIENTALPHA,restricted,"Untextured lighting, combined specular only"
+5E,LIGHTMODE,restricted,"Untextured lighting, combined specular only"
+5F,LIGHTTYPE0,restricted,"Untextured lighting, combined specular only"
+60,LIGHTTYPE1,restricted,"Untextured lighting, combined specular only"
+61,LIGHTTYPE2,restricted,"Untextured lighting, combined specular only"
+62,LIGHTTYPE3,restricted,"Untextured lighting, combined specular only"
+63,LX0,restricted,"Untextured lighting, combined specular only"
+64,LY0,restricted,"Untextured lighting, combined specular only"
+65,LZ0,restricted,"Untextured lighting, combined specular only"
+66,LX1,restricted,"Untextured lighting, combined specular only"
+67,LY1,restricted,"Untextured lighting, combined specular only"
+68,LZ1,restricted,"Untextured lighting, combined specular only"
+69,LX2,restricted,"Untextured lighting, combined specular only"
+6A,LY2,restricted,"Untextured lighting, combined specular only"
+6B,LZ2,restricted,"Untextured lighting, combined specular only"
+6C,LX3,restricted,"Untextured lighting, combined specular only"
+6D,LY3,restricted,"Untextured lighting, combined specular only"
+6E,LZ3,restricted,"Untextured lighting, combined specular only"
+6F,LDX0,restricted,"Untextured lighting, combined specular only"
+70,LDY0,restricted,"Untextured lighting, combined specular only"
+71,LDZ0,restricted,"Untextured lighting, combined specular only"
+72,LDX1,restricted,"Untextured lighting, combined specular only"
+73,LDY1,restricted,"Untextured lighting, combined specular only"
+74,LDZ1,restricted,"Untextured lighting, combined specular only"
+75,LDX2,restricted,"Untextured lighting, combined specular only"
+76,LDY2,restricted,"Untextured lighting, combined specular only"
+77,LDZ2,restricted,"Untextured lighting, combined specular only"
+78,LDX3,restricted,"Untextured lighting, combined specular only"
+79,LDY3,restricted,"Untextured lighting, combined specular only"
+7A,LDZ3,restricted,"Untextured lighting, combined specular only"
+7B,LKA0,restricted,"Untextured lighting, combined specular only"
+7C,LKB0,restricted,"Untextured lighting, combined specular only"
+7D,LKC0,restricted,"Untextured lighting, combined specular only"
+7E,LKA1,restricted,"Untextured lighting, combined specular only"
+7F,LKB1,restricted,"Untextured lighting, combined specular only"
+80,LKC1,restricted,"Untextured lighting, combined specular only"
+81,LKA2,restricted,"Untextured lighting, combined specular only"
+82,LKB2,restricted,"Untextured lighting, combined specular only"
+83,LKC2,restricted,"Untextured lighting, combined specular only"
+84,LKA3,restricted,"Untextured lighting, combined specular only"
+85,LKB3,restricted,"Untextured lighting, combined specular only"
+86,LKC3,restricted,"Untextured lighting, combined specular only"
+87,LKS0,restricted,"Untextured lighting, combined specular only"
+88,LKS1,restricted,"Untextured lighting, combined specular only"
+89,LKS2,restricted,"Untextured lighting, combined specular only"
+8A,LKS3,restricted,"Untextured lighting, combined specular only"
+8B,LKO0,restricted,"Untextured lighting, combined specular only"
+8C,LKO1,restricted,"Untextured lighting, combined specular only"
+8D,LKO2,restricted,"Untextured lighting, combined specular only"
+8E,LKO3,restricted,"Untextured lighting, combined specular only"
+8F,LAC0,restricted,"Untextured lighting, combined specular only"
+90,LDC0,restricted,"Untextured lighting, combined specular only"
+91,LSC0,restricted,"Untextured lighting, combined specular only"
+92,LAC1,restricted,"Untextured lighting, combined specular only"
+93,LDC1,restricted,"Untextured lighting, combined specular only"
+94,LSC1,restricted,"Untextured lighting, combined specular only"
+95,LAC2,restricted,"Untextured lighting, combined specular only"
+96,LDC2,restricted,"Untextured lighting, combined specular only"
+97,LSC2,restricted,"Untextured lighting, combined specular only"
+98,LAC3,restricted,"Untextured lighting, combined specular only"
+99,LDC3,restricted,"Untextured lighting, combined specular only"
+9A,LSC3,restricted,"Untextured lighting, combined specular only"
+9B,CULL,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+9C,FRAMEBUFPTR,restricted,"One draw buffer and one depth buffer per list, at any address but 512-pixel stride and the whole region; every draw buffer format; any scissor; the depth range clipped to"
+9D,FRAMEBUFWIDTH,restricted,"One draw buffer and one depth buffer per list, at any address but 512-pixel stride and the whole region; every draw buffer format; any scissor; the depth range clipped to"
+9E,ZBUFPTR,restricted,"One draw buffer and one depth buffer per list, at any address but 512-pixel stride and the whole region; every draw buffer format; any scissor; the depth range clipped to"
+9F,ZBUFWIDTH,restricted,"One draw buffer and one depth buffer per list, at any address but 512-pixel stride and the whole region; every draw buffer format; any scissor; the depth range clipped to"
+A0,TEXADDR0,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+A1,TEXADDR1,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+A2,TEXADDR2,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+A3,TEXADDR3,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+A4,TEXADDR4,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+A5,TEXADDR5,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+A6,TEXADDR6,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+A7,TEXADDR7,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+A8,TEXBUFWIDTH0,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+A9,TEXBUFWIDTH1,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+AA,TEXBUFWIDTH2,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+AB,TEXBUFWIDTH3,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+AC,TEXBUFWIDTH4,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+AD,TEXBUFWIDTH5,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+AE,TEXBUFWIDTH6,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+AF,TEXBUFWIDTH7,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+B0,CLUTADDR,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+B1,CLUTADDRUPPER,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+B2,TRANSFERSRC,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
+B3,TRANSFERSRCW,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
+B4,TRANSFERDST,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
+B5,TRANSFERDSTW,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
+B6,UNKNOWN_B6,unknown,No semantics assumed; submission rejects opcode
+B7,UNKNOWN_B7,unknown,No semantics assumed; submission rejects opcode
+B8,TEXSIZE0,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+B9,TEXSIZE1,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+BA,TEXSIZE2,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+BB,TEXSIZE3,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+BC,TEXSIZE4,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+BD,TEXSIZE5,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+BE,TEXSIZE6,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+BF,TEXSIZE7,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+C0,TEXMAPMODE,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+C1,TEXSHADELS,unsupported,Submission rejects opcode
+C2,TEXMODE,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+C3,TEXFORMAT,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+C4,LOADCLUT,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+C5,CLUTFORMAT,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+C6,TEXFILTER,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+C7,TEXWRAP,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+C8,TEXLEVEL,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+C9,TEXFUNC,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+CA,TEXENVCOLOR,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+CB,TEXFLUSH,restricted,"Texture cache flush; the translation uploads a texture before the draw that reads it, so the wait for an upload has nothing to wait for"
+CC,TEXSYNC,restricted,"Texture cache flush; the translation uploads a texture before the draw that reads it, so the wait for an upload has nothing to wait for"
+CD,FOG1,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+CE,FOG2,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+CF,FOGCOLOR,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+D0,TEXLODSLOPE,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+D1,UNKNOWN_D1,unknown,No semantics assumed; submission rejects opcode
+D2,FRAMEBUFPIXFORMAT,restricted,"One draw buffer and one depth buffer per list, at any address but 512-pixel stride and the whole region; every draw buffer format; any scissor; the depth range clipped to"
+D3,CLEARMODE,restricted,RGB and depth clear; depth comparisons; ABGR8888 bit masks
+D4,SCISSOR1,restricted,"One draw buffer and one depth buffer per list, at any address but 512-pixel stride and the whole region; every draw buffer format; any scissor; the depth range clipped to"
+D5,SCISSOR2,restricted,"One draw buffer and one depth buffer per list, at any address but 512-pixel stride and the whole region; every draw buffer format; any scissor; the depth range clipped to"
+D6,MINZ,restricted,"One draw buffer and one depth buffer per list, at any address but 512-pixel stride and the whole region; every draw buffer format; any scissor; the depth range clipped to"
+D7,MAXZ,restricted,"One draw buffer and one depth buffer per list, at any address but 512-pixel stride and the whole region; every draw buffer format; any scissor; the depth range clipped to"
+D8,COLORTEST,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+D9,COLORREF,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+DA,COLORTESTMASK,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+DB,ALPHATEST,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+DC,STENCILTEST,restricted,"ABGR8888 stencil tests with masked pass, fail and depth-fail operations"
+DD,STENCILOP,restricted,"ABGR8888 stencil tests with masked pass, fail and depth-fail operations"
+DE,ZTEST,restricted,RGB and depth clear; depth comparisons; ABGR8888 bit masks
+DF,BLENDMODE,restricted,Add/subtract/reverse/min/max/absdiff via destination read; RGB fixed factors
+E0,BLENDFIXEDA,restricted,Add/subtract/reverse/min/max/absdiff via destination read; RGB fixed factors
+E1,BLENDFIXEDB,restricted,Add/subtract/reverse/min/max/absdiff via destination read; RGB fixed factors
+E2,DITH0,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+E3,DITH1,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+E4,DITH2,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+E5,DITH3,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+E6,LOGICOP,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+E7,ZWRITEDISABLE,restricted,RGB and depth clear; depth comparisons; ABGR8888 bit masks
+E8,MASKRGB,restricted,RGB and depth clear; depth comparisons; ABGR8888 bit masks
+E9,MASKALPHA,restricted,RGB and depth clear; depth comparisons; ABGR8888 bit masks
+EA,TRANSFERSTART,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
+EB,TRANSFERSRCPOS,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
+EC,TRANSFERDSTPOS,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
+ED,UNKNOWN_ED,unknown,No semantics assumed; submission rejects opcode
+EE,TRANSFERSIZE,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
+EF,UNKNOWN_EF,unknown,No semantics assumed; submission rejects opcode
+F0,VSCX,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
+F1,VSCY,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
+F2,VSCZ,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
+F3,VTCS,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
+F4,VTCT,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
+F5,VTCQ,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
+F6,VCV,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
+F7,VAP,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
+F8,VFC,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
+F9,VSCV,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
+FA,UNKNOWN_FA,unknown,No semantics assumed; submission rejects opcode
+FB,UNKNOWN_FB,unknown,No semantics assumed; submission rejects opcode
+FC,UNKNOWN_FC,unknown,No semantics assumed; submission rejects opcode
+FD,UNKNOWN_FD,unknown,No semantics assumed; submission rejects opcode
+FE,UNKNOWN_FE,unknown,No semantics assumed; submission rejects opcode
+FF,NOP_FF,restricted,List walk; control flow without asynchronous GE callback/sync timing
