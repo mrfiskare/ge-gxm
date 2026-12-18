@@ -155,8 +155,13 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, G
     /* A job's list stops wherever the CPU wrote to memory between draws. */
     uint32_t stall = job ? job->next(job->user) : 0;
     int rc;
-    while ((rc = ge_gxm_run_memory(backend, ge, stall, 1u<<20, read, write, user)) == 1 && job)
-        stall = job->next(job->user);
+    /* A list that never ends is given up after this many more commands, each
+     * time it has gone nowhere else. */
+    unsigned spent = 0;
+    while ((rc = ge_gxm_run_memory(backend, ge, stall, 1u<<20, read, write, user)) > 0) {
+        if (rc == 1 && job) { stall = job->next(job->user); spent = 0; }
+        else if (rc == 1 || ++spent == 16) break;
+    }
     step("run", rc);
     int ended = step("end", ge_gxm_end(backend));
     if (!rc) rc = ended;

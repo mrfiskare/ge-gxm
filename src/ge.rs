@@ -4,11 +4,13 @@
 mod geclip;
 mod gelight;
 mod vram;
+mod list;
 
 use core::{ffi::c_void, slice};
 use vram::{Host, Vram, Buffers};
+use list::{List, Walked};
 use nativeres_core::{texture,patch,line,near_cut,ge_math,frame,transform::ClipVertex,vertex::VertexBytes};
-use nativeres_core::{command::{op, Command}, display_list::{walk, CommandVisitor, DisplayList, WalkResult},
+use nativeres_core::{command::{op, Command},
                     ge_state::GeState, memory::{physical, PspMemory}, vertex::IndexFormat};
 
 extern "C" {
@@ -364,7 +366,9 @@ impl Textures {
 impl Drop for Textures {
     fn drop(&mut self) { unsafe { free(self.pixels.cast()); free(self.raw.cast()); } }
 }
-pub struct Ge { state: GeState, list: DisplayList, active: bool, fault: u32, stage: u32, textures: Textures, kept: Kept, vram: Vram, carried: Carried }
+pub struct Ge { state: GeState, list: List, active: bool, fault: u32, stage: u32, textures: Textures, kept: Kept, vram: Vram, carried: Carried,
+    /// Whether the last bounding box was on the screen, which a jump asks.
+    on_screen: bool }
 
 #[no_mangle]
 pub extern "C" fn ge_create() -> *mut Ge {
@@ -376,7 +380,7 @@ pub extern "C" fn ge_create() -> *mut Ge {
 }
 impl Ge {
     const fn new() -> Self {
-        Self { state: GeState::new(), list: DisplayList::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE }
+        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, on_screen: false }
     }
 }
 #[no_mangle]
@@ -387,7 +391,7 @@ pub unsafe extern "C" fn ge_destroy(ge: *mut Ge) {
 #[no_mangle]
 pub unsafe extern "C" fn ge_reset(ge: *mut Ge) {
     if let Some(g) = ge.as_mut() {
-        g.state = GeState::new(); g.list = DisplayList::EMPTY; g.active = false; g.fault = 0; g.stage = 0;
+        g.state = GeState::new(); g.list = List::EMPTY; g.active = false; g.fault = 0; g.stage = 0;
         g.textures.palette.fill(0); g.textures.flush(); g.kept = Kept::NONE; g.vram = Vram::new(); g.carried = Carried::NONE;
     }
 }
@@ -396,15 +400,16 @@ pub unsafe extern "C" fn ge_reset(ge: *mut Ge) {
 pub unsafe extern "C" fn ge_start(ge: *mut Ge, pc: u32) -> i32 {
     let Some(ge) = ge.as_mut() else { return -1 };
     if ge.active || physical(pc) == 0 || pc & 3 != 0 { return -1; }
-    ge.list = DisplayList::new(0, pc, 0);
+    ge.list = List::new(physical(pc));
+    ge.on_screen = false;
     ge.kept = Kept::NONE;
     ge.active = true;
     ge.fault = 0;
     0
 }
 
-struct Memory<'a> { read: Read, user: *mut c_void, stopped: &'a core::cell::Cell<bool> }
-impl Memory<'_> {
+struct Memory { read: Read, user: *mut c_void }
+impl Memory {
     fn bytes(&self, address: u32, len: usize) -> Option<&[u8]> {
         let address = physical(address);
         if address as usize + len > 0x1000_0000 { return None; }
@@ -412,7 +417,7 @@ impl Memory<'_> {
         if p.is_null() { None } else { Some(unsafe { slice::from_raw_parts(p, len) }) }
     }
 }
-impl PspMemory for Memory<'_> {
+impl PspMemory for Memory {
     fn read_u32(&mut self, address: u32) -> Option<u32> {
         if address & 3 != 0 { return None; }
         Some(u32::from_le_bytes(self.bytes(address, 4)?.try_into().ok()?))
@@ -424,7 +429,6 @@ impl PspMemory for Memory<'_> {
         }
         Some(())
     }
-    fn walk_should_stop(&mut self) -> bool { self.stopped.get() }
 }
 
 /// One end of a block transfer: where its rows start, how far apart they are,
@@ -518,10 +522,11 @@ impl Side {
     }
 }
 
-struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, host: Host, vram: &'a mut Vram, stopped: &'a core::cell::Cell<bool>, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
+struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, host: Host, vram: &'a mut Vram, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
     kept: &'a mut Kept, carried: &'a mut Carried,
     /// Whether the normals drawn now are a patch's own.
-    generated_normals: bool }
+    generated_normals: bool,
+    on_screen: bool }
 
 /// What one draw of a list leaves for a later one, which a stall or a spent
 /// budget between them must not lose.
@@ -593,7 +598,7 @@ fn check(c: Command) -> bool {
     let d = c.data() & used_bits(c.opcode());
     match c.opcode() {
         op::NOP | 0xff | op::BASE | op::OFFSET_ADDRESS | op::ORIGIN | op::VERTEX_ADDRESS |
-        op::INDEX_ADDRESS | op::JUMP | op::CALL | op::RET | op::END | op::FINISH | op::PRIM => true,
+        op::INDEX_ADDRESS | 0x07 | 0x09 | 0x0e | op::JUMP | op::CALL | op::RET | op::END | op::FINISH | op::PRIM => true,
         // A format without a position is valid: its draws show nothing.
         op::VERTEX_TYPE => d & !0x9d_dfff == 0 && !matches!((d >> 2) & 7, 1..=3),
         op::BEZIER | op::SPLINE => true,
@@ -741,9 +746,9 @@ impl Visitor<'_> {
     }
 }
 
-impl CommandVisitor for Visitor<'_> {
-    fn visit<M: PspMemory>(&mut self, c: Command, ge: &GeState, mem: &mut M) {
-        if self.error != 0 { return; }
+impl Visitor<'_> {
+    /// What a command does beside setting its register.
+    fn command(&mut self, c: Command, ge: &GeState, mem: &mut impl PspMemory) {
         self.stage.set(0);
         self.error = if !check(c) { -2 } else if c.opcode() == op::PRIM {
             self.primitive(c.data(), ge, mem).unwrap_or_else(|e| e)
@@ -758,11 +763,47 @@ impl CommandVisitor for Visitor<'_> {
         } else if c.opcode()==0xcb {
             self.textures.flush(); 0
         } else if c.opcode() == op::TRANSFER_START {
-            // The upstream walker discards its own copy: this memory's
-            // begin_write and redirect_write deliberately return false.
             self.transfer(c.data(), ge).err().unwrap_or(0)
+        } else if c.opcode() == 0x07 {
+            self.on_screen = self.bounding_box(c.data() & 0xffff, ge, mem);
+            0
+        } else if c.opcode() == op::FINISH {
+            self.flush_immediate(ge, mem).err().unwrap_or(0)
         } else { 0 };
-        if self.error != 0 { self.fault = c.0; self.stopped.set(true); }
+        if self.error != 0 { self.fault = c.0; }
+    }
+
+    /// Whether a box whose corners these are may be on the screen: not when
+    /// all of them are past one side of what is drawn (ppsspp-ref
+    /// DrawEngineCommon::TestBoundingBox). Corners that cannot be read count
+    /// as on it.
+    fn bounding_box(&mut self, count: u32, ge: &GeState, mem: &mut impl PspMemory) -> bool {
+        let f = ge.vertex_format();
+        if count == 0 { return false }
+        // Of more than 256 corners the GE looks at one run.
+        let (first, count) = match count { 0..=0x100 => (0, count), 0x101..=0x200 => (0, count-0x100), _ => (count-0x200, 0x100) };
+        let float24 = |r: u8| nativeres_core::ge_state::float24(ge.used(r));
+        let corner = |x: u32, y: u32, d: f32| [(ge.used(0x4c)/16 + x) as f32 + d, (ge.used(0x4d)/16 + y) as f32 + d];
+        let (left, top, right, bottom) = (ge.used(0xd4) & 1023, ge.used(0xd4) >> 10, ge.used(0xd5) & 1023, ge.used(0xd5) >> 10);
+        let [left, top] = corner(left, top, -1.0);
+        let [right, bottom] = corner(right.min(ge.used(0x16) & 1023), bottom.min(ge.used(0x16) >> 10), 1.0);
+        // A box that leaves the GE's own coordinates always passes.
+        if right >= 4096.0 || bottom >= 4096.0 || left < 1.0 || top < 1.0 { return true }
+        let m = &ge.matrices;
+        let rows = |a: &[f32;12]| core::array::from_fn(|r| core::array::from_fn(|c| a[c*3+r]));
+        let projection = core::array::from_fn(|r| core::array::from_fn(|c| m.projection[c*4+r]));
+        let combined = ge_math::combined(&rows(&m.world), &rows(&m.view), &projection);
+        let weights = morph_weights(ge, f);
+        let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
+        let mut past = if ge.used(0x1c) != 0 { 63u32 } else { 15 };
+        for i in first..first+count {
+            let Ok(v) = fetch(ge, mem, f, i, &weights, weight_count) else { return true };
+            let [x,y,z,w] = [0,1,2,3].map(|c| ge_math::clip_component(v.position, &combined, c));
+            let (x, y) = (x*float24(0x42) + float24(0x45)*w, y*float24(0x43) + float24(0x46)*w);
+            let inside = [x >= left*w, x <= right*w, y >= top*w, y <= bottom*w, z >= -w, z <= w];
+            past &= inside.into_iter().enumerate().fold(0, |m, (i, inside)| m | (!inside as u32) << i);
+        }
+        past == 0
     }
 }
 
@@ -1898,19 +1939,19 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     if !ge.active || budget == 0 || stall & 3 != 0 { return -1; }
     // The caller may have written anything since the last call.
     ge.textures.last = None;
-    let stopped = core::cell::Cell::new(false);
-    let mut memory = Memory { read, user, stopped: &stopped };
+    let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
-    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, generated_normals: false };
-    ge.list.set_stall(stall);
-    let result = walk(&mut ge.list, &mut ge.state, &mut memory, &mut visitor, budget, &mut 0);
+    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, generated_normals: false, on_screen: ge.on_screen };
+    let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
+    ge.on_screen = visitor.on_screen;
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }
     match result {
-        WalkResult::Finished => { ge.active = false; 0 },
-        WalkResult::Stalled => 1,
-        WalkResult::TooManyCommands => 2,
-        WalkResult::BadAddress(a) => { ge.active = false; ge.fault = a; -3 },
-        _ => { ge.active = false; -4 },
+        Walked::Finished => { ge.active = false; 0 },
+        Walked::Stalled => 1,
+        Walked::Budget => 2,
+        Walked::Paused => 3,
+        Walked::BadAddress(a) => { ge.active = false; ge.fault = a; -3 },
+        Walked::Failed => { ge.active = false; -4 },
     }
 }
 
@@ -2037,6 +2078,47 @@ mod tests {
         play(&mut r, &list);
         let half = |v: &[Vertex]| (v[0].x, v[1].x, v[0].fog);
         assert_eq!((half(&r.draws[..6]), half(&r.draws[6..])), ((0.0,64.0,0.75),(64.0,128.0,0.25)));
+    }
+
+    /// A jump on a bounding box is taken when the box is off the screen.
+    #[test]
+    fn a_box_off_the_screen_is_jumped_past() {
+        for (x, colour) in [(0.0f32, 0x11), (3.0, 0x22)] {
+            let mut r = Rig::new();
+            let mut list = vec![0x1008_0000];
+            transformed(&mut list);
+            // The GE's own coordinates start at 1800: a box that leaves them passes.
+            list.extend([0x4c00_7000, 0x4d00_7000, 0x4500_0000 | (1792.0f32).to_bits()>>8, 0x4600_0000 | (1792.0f32).to_bits()>>8,
+                0x0100_1000, 0x1200_0180, 0x0700_0002, 0x0900_0800, 0x5500_0011, 0x0f00_0000, 0x0c00_0000]);
+            r.words(0x800, &[0x5500_0022, 0x0f00_0000, 0x0c00_0000]);
+            r.words(0x1000, &[x, 0.1, 0.5, x+0.5, 0.5, 0.5].map(f32::to_bits));
+            assert_eq!(play(&mut r, &list).state.register(0x55), colour);
+        }
+    }
+
+    /// Plain calls go two deep; a signal jumps, calls and returns.
+    #[test]
+    fn calls_and_signals_go_where_the_ge_takes_them() {
+        let mut r = Rig::new();
+        r.words(0x400, &[0x0a00_0440, 0x5600_0001, 0x0b00_0000]);
+        r.words(0x440, &[0x0a00_0480, 0x5700_0002, 0x0b00_0000]);
+        // Three deep, never reached.
+        r.words(0x480, &[0x5800_0003, 0x0b00_0000]);
+        r.words(0x4c0, &[0x5400_0004, 0x0e12_0000, 0x0c00_0000]);
+        r.words(0x500, &[0x5c00_0005, 0x0f00_0000, 0x0c00_0000]);
+        let ge = play(&mut r, &[0x1008_0000, 0x0a00_0400, 0x0e11_0800, 0x0c00_04c0, 0x0e10_0800, 0x0c00_0500]);
+        assert_eq!([0x54,0x56,0x57,0x58,0x5c].map(|o| ge.state.register(o)), [4,1,2,0,5]);
+    }
+
+    /// A pause signal holds the list at the next FINISH; the next call goes on.
+    #[test]
+    fn a_pause_signal_holds_the_list_at_its_finish() {
+        let mut r = Rig::new();
+        r.words(0, &[0x0e03_0000, 0x0c00_0000, 0x5500_0001, 0x0f00_0000, 0x0c00_0000, 0x5500_0002, 0x0f00_0000, 0x0c00_0000]);
+        let mut ge = Ge::new();
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        let mut run = || (r.run(&mut ge, 0, 100), ge.state.register(0x55));
+        assert_eq!((run(), run()), ((3,1), (0,2)));
     }
 
     /// A morphed vertex is skinned after its targets have been summed.
@@ -2512,6 +2594,71 @@ mod tests {
             for (j, p) in v.iter().enumerate().take(24) {
                 println!("  v{j} ({:.4},{:.4},{:.6}) rgba={:08x} uv=({:.5},{:.5}) w={:.5} fog={:.5}", p.x, p.y, p.z, p.rgba, p.u, p.v, p.w, p.fog);
             }
+        }
+    }
+
+    /// Runs recorded jobs (tools/framedumps.py pack) through the front end
+    /// alone and says what each gave, so a refusal shows without a console.
+    // DUMPS=probes.bin cargo test replay_dumps -- --nocapture
+    #[test]
+    fn replay_dumps() {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        struct Replay { memory: Vec<u8>, vram: Vec<u8>, draws: u32 }
+        extern "C" fn read(p: *mut c_void, address: u32, n: u32) -> *const u8 { write(p, address, n) }
+        extern "C" fn write(p: *mut c_void, address: u32, n: u32) -> *mut u8 {
+            let r = unsafe { &mut *p.cast::<Replay>() };
+            let (from, at) = if address >= 0x0800_0000 { (&mut r.memory, address-0x0800_0000) } else { (&mut r.vram, address & 0x1f_ffff) };
+            from.get_mut(at as usize..(at+n) as usize).map_or(core::ptr::null_mut(), |s| s.as_mut_ptr())
+        }
+        extern "C" fn draw(p: *mut c_void, _: *const Vertex, _: u32, _: *const Raster) -> i32 {
+            unsafe { (*p.cast::<Replay>()).draws += 1; }
+            0
+        }
+        let Ok(path) = std::env::var("DUMPS") else { return };
+        let mut file = std::fs::File::open(&path).expect("jobs");
+        let mut number = 0;
+        loop {
+            let mut head = [0u8;32];
+            if file.read_exact(&mut head).is_err() { break }
+            assert_eq!(&head[..4], b"GEPF");
+            let field = |i: usize| u32::from_le_bytes(head[4*i..4*i+4].try_into().unwrap());
+            let (memory, words, writes, blobs) = (field(1), field(3), field(4), field(5));
+            let mut r = Replay { memory: vec![0; memory as usize], vram: vec![0; 2<<20], draws: 0 };
+            file.read_exact(&mut r.memory).unwrap();
+            let mut table = vec![0u8; writes as usize*24];
+            file.read_exact(&mut table).unwrap();
+            let blob = file.stream_position().unwrap();
+            let user: *mut c_void = (&mut r as *mut Replay).cast();
+            let mut dropped = std::collections::BTreeSet::new();
+            for i in 0..words as usize {
+                let word = u32::from_le_bytes(r.memory[4*i..4*i+4].try_into().unwrap());
+                if !check(Command(word)) { r.memory[4*i..4*i+4].fill(0); dropped.insert(word); }
+            }
+            let mut ge = Ge::new();
+            let mut rc = unsafe { ge_start(&mut ge, BASE) };
+            for entry in table.chunks_exact(24).map(Some).chain([None]) {
+                let w = |i: usize| entry.map_or(0, |e| u32::from_le_bytes(e[4*i..4*i+4].try_into().unwrap()));
+                if rc < 0 { break }
+                let stall = if entry.is_some() { BASE+4*w(0) } else { 0 };
+                loop {
+                    rc = unsafe { ge_run_memory(&mut ge, stall, 2_000_000, Some(read), Some(write), Some(draw), user) };
+                    if rc != 2 { break }
+                }
+                if entry.is_none() || rc != 1 { break }
+                let (to, size, pitch, rows, from) = (w(1), w(2), w(3), w(4), w(5));
+                for row in 0..rows {
+                    let out = write(user, to+row*pitch, size);
+                    assert!(!out.is_null());
+                    let out = unsafe { slice::from_raw_parts_mut(out, size as usize) };
+                    // One byte, all over.
+                    if from >= 0xffff_ff00 { out.fill(from as u8); continue }
+                    file.seek(SeekFrom::Start(blob+u64::from(from+row*pitch))).unwrap();
+                    file.read_exact(out).unwrap();
+                }
+            }
+            println!("DUMP {number} rc={rc} fault={:08x} stage={} draws={} dropped={dropped:08x?}", ge.fault, ge.stage, r.draws);
+            file.seek(SeekFrom::Start(blob+u64::from(blobs))).unwrap();
+            number += 1;
         }
     }
 

@@ -70,8 +70,10 @@ Ge *ge_create(void);
 void ge_destroy(Ge *);
 void ge_reset(Ge *);
 int ge_start(Ge *, uint32_t pc);
-/* 0 finished; 1 stalled; 2 budget exhausted. Negative results invalidate the
- * current list; failing submissions may have executed earlier draws. */
+/* 0 finished; 1 stalled; 2 budget exhausted; 3 paused at a FINISH, as a signal
+ * in the list asked: calling again goes on after it. Negative results
+ * invalidate the current list; failing submissions may have executed earlier
+ * draws. Signals for a handler are passed over: the caller has none here. */
 int ge_run(Ge *, uint32_t stall, uint32_t budget, GeRead, GeDraw, void *);
 /* As ge_run, with optional writes to ordinary guest RAM for block transfers.
  * Read and write callbacks must expose a consistent, stable memory map during
