@@ -1,4 +1,0 @@
-{
-  "name": "ge-conformance-exit",
-  "steps": [{"action":"press","button":"START"},{"action":"wait","seconds":0.3},{"action":"release","button":"START"}]
-}

@@ -2,51 +2,46 @@
 
 ## Measured results
 
-Every emulator run below used Vita3K's Vulkan backend on an isolated lab
+Every emulator run below used the official Vita3K build 4691 (`8041ef142`),
+pinned in `tools/vita3k.py`, with its Vulkan backend on an isolated
 profile with a cold shader cache, at a 1x emulator resolution multiplier.
 
 | Check | Result |
 |---|---|
 | Built-in GXM suite, Vulkan | 226/226: 113 fixtures at 480×272 and 960×544, every pixel compared against an analytic oracle |
-| External PSP exact-colour probes, Vulkan, 480×272 | 103/107 CRC matches; the four below are characterized, not hidden |
+| External PSP exact-colour probes, Vulkan, 480×272 | 95/107 CRC matches; the twelve below are listed, not hidden |
 | Host GE tests | 12/12, including 23 hardware-derived transfer stride/size observations |
 | Recorded PPSSPP frames through this front end and GXM backend | 35/39 rendered (`rc=0`); the four refusals are characterized below |
 | Opcode inventory | 256 rows: 230 restricted, 22 unknown, 3 unsupported, 1 disable-only |
 | Physical Vita, built-in suite | 226/226 on one console, with a clean shutdown; see [below](#physical-vita) |
 | Physical Vita, PSP probes and recorded frames | NOT TESTED |
 
-Evidence: suite and probes `build/vita3k-1797588563929669300/`; recorded
-frames `build/vita3k-1797588663053156100/`. `guest.log`, `jobs.txt` and
+Evidence: suite and probes `build/vita3k-1797591000716737200/`; recorded
+frames `build/vita3k-1797590188436599900/`. `guest.log`, `jobs.txt` and
 `guest.pixels` identify cases, expected and actual CRC, rejection stages and
 mismatched raw pixels. Package SHA-256:
 `3828435c283ca76ea3eb6e071e6985a728182417249cda78d4b0933da027253c`, which
 names the artifact these runs used: the VPK is a zip, and its entry times
 change from build to build, so the same sources do not hash the same twice. Vita3K
 executable SHA-256:
-`12ba947bc4b889a9386b1ea5ca20f39bdc1b45270caa3ceb548ffdc9692c5ab4`.
+`b344fb177d264ff35f4a45ec01c3be87960e623b003e8cb5e13daad527d7be22`.
 
-Vita3K does not survive the app's shutdown: the build above hangs while it
-destroys the GXM context, and official build 4691 crashes a little later. The
-results are written before that, so `tools/replay_vita3k.py` reports it apart
-from them. The same package shuts down cleanly on a console.
+Vita3K crashes while the app shuts down. The results are written before that,
+so `tools/replay_vita3k.py` reports it apart from them. The same package shuts
+down cleanly on a console.
 
-### Other Vita3K builds
+### The Vita3K version
 
-The runs above used a local Vita3K build, 4229. The same package in other
-builds, each with an empty profile and no firmware:
+Official build 4691 is the reference: Windows as above, and the Linux AppImage
+with llvmpipe, a software Vulkan driver, where the suite also passes 226/226.
+Both ran with an empty profile and no firmware.
 
-| Vita3K | Suite | PSP probes |
-|---|---|---|
-| Official 4691 (`8041ef142`), Windows | 226/226 | 95/107 |
-| Official 4691, Linux AppImage, llvmpipe software Vulkan | 226/226 | Not run |
-| Unmodified upstream 4224 (`dbde5491`), Windows | Not run | 103/107 |
-
-So the suite does not depend on a special build. Eight more probes differ in
-4691 than in 4224: `planes` jobs 12 to 15 and `transform` jobs 1 to 4. Upstream
-changed something between the two; what, and which is closer to a console, has
-not been established. Four of the 39 recorded frames also give other pixels in
-4691, with the same 35 rendering. Compare probe results only between runs of
-the same Vita3K build.
+Earlier results in this repository came from a modified local build, 4229.
+Those are superseded and must not be reproduced with it. There, and in
+unmodified upstream 4224 (`dbde5491`), eight more probes matched (103/107):
+`planes` jobs 12 to 15 and `transform` jobs 1 to 4. Four of the 39 recorded
+frames also had other pixels. Upstream changed something between 4224 and 4691;
+what, and which is closer to a console, has not been established.
 
 ### Physical Vita
 
@@ -76,7 +71,7 @@ accepted all of the following, and a console did not:
 | The app stopped about 12 seconds into the suite on an idle console | It now sends a power tick for every case. That this is the idle display timer is an inference from the fix. |
 | Shutdown returned `0x80290006`, `0x805B000C` and `0x80024703` in turn | An immediate frame buffer change, a vertex program that was not released, and a pool that was freed while mapped. |
 
-### The four hardware probes that still differ
+### The four probes that differ in every build
 
 | Probe | What it draws | What is known |
 |---|---|---|
@@ -97,7 +92,7 @@ for every pixel, so the two levels are mixed on the CPU before upload.
 
 ### Timing
 
-These figures are from the package before the changes above. The built-in suite's median case took 28.5 ms per iteration at 480×272 and
+These figures are from the package before the changes above, in the superseded local Vita3K build. The built-in suite's median case took 28.5 ms per iteration at 480×272 and
 134.7 ms at 960×544. The 39 recorded frames took 73.6 s of guest time in
 total, and across repeated runs 74.3 s (median of five) with the backend's
 state cache against 75.5 s (median of three) without it; single runs ranged
@@ -113,11 +108,11 @@ Reproduce the external checks on Windows after building. `<reference-root>` is a
 
 ```powershell
 python tools/geprobe.py <reference-root>/pspautotests/tests/gpu/exact --export build/jobs
-python tools/replay_vita3k.py --cold --probes build/jobs --exe <Vita3K.exe>
+python tools/replay_vita3k.py --cold --probes build/jobs
 python -m pip install cramjam==2.15.0
 python tools/coverage.py <reference-root>/PPSSPP docs/coverage.csv
 python tools/ppplay.py <recordings> --export build/dumps --limit 6291456 --frames 2 --report build/dump-replay.json
-python tools/replay_vita3k.py --cold --probes build/dumps --probes-only --exe <Vita3K.exe>
+python tools/replay_vita3k.py --cold --probes build/dumps --probes-only
 ```
 
 

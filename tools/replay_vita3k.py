@@ -1,11 +1,9 @@
 """Run this project's VPK in Vita3K and save the evidence.
 
-All it needs is a Vita3K executable; the official builds from
-https://github.com/Vita3K/Vita3K/releases work, and no Vita firmware is needed:
+  python tools/replay_vita3k.py
 
-  python tools/replay_vita3k.py --exe <Vita3K>
-
---exe can also be given as GE_VITA3K_EXE. The run generates its own
+It uses the official Vita3K build pinned in tools/vita3k.py, which it downloads
+on first use, and needs no Vita firmware. The run generates its own
 configuration and profile under build/, so it neither reads nor changes the
 Vita3K settings, apps or saves you already have. Evidence goes to a new
 build/vita3k-<time>/ directory for each run. The exit code is 0 if every case
@@ -15,29 +13,18 @@ from collections import Counter
 from pathlib import Path
 import argparse
 import hashlib
-import os
 import re
 import shutil
 import subprocess
 import time
 
-TITLE = 'GEGPU0001'
-CONFIG = """---
-pref-path: {profile}/
-initial-setup: true
-show-welcome: false
-check-for-updates: false
-backend-renderer: Vulkan
-resolution-multiplier: 1
-disable-surface-sync: false
-async-pipeline-compilation: {pipelines}
-...
-"""
+import vita3k
 
+TITLE = 'GEGPU0001'
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-p.add_argument('--exe', type=Path, default=os.environ.get('GE_VITA3K_EXE'), help='a Vita3K executable')
+vita3k.add_arguments(p)
 p.add_argument('--vpk', type=Path, default=Path('build/vita/gecheck.vpk'))
-p.add_argument('--profile', type=Path, default=Path('build/vita3k-profile'),
+p.add_argument('--profile', type=Path, default=vita3k.PROFILE,
     help='disposable Vita3K data directory, created if missing (default: %(default)s)')
 p.add_argument('--timeout', type=float, default=600, help='seconds to wait for the results (default: %(default)s)')
 p.add_argument('--async-pipelines', action='store_true')
@@ -46,9 +33,6 @@ p.add_argument('--probes', type=Path, help='directory of external geprobe snapsh
 p.add_argument('--probes-only', action='store_true', help='skip the built-in suite (debugging loop)')
 p.add_argument('--warm-from', type=Path, help='shader-cache-generated directory from a matching cold run')
 args = p.parse_args()
-if not args.exe:
-    p.error('--exe or GE_VITA3K_EXE is required')
-exe = Path(args.exe).resolve(strict=True)
 if not args.vpk.is_file():
     p.error(f'{args.vpk} does not exist: run tools/build.sh first')
 digest = hashlib.sha256(args.vpk.read_bytes()).hexdigest()
@@ -60,6 +44,7 @@ if args.warm_from:
     if (seed.parent / 'vpk.sha256').read_text().strip() != digest:
         p.error('the warm seed belongs to a different package')
 
+exe = vita3k.resolve(args)
 profile = args.profile.resolve()
 app = profile / 'ux0/app' / TITLE
 data = profile / 'ux0/data'
@@ -82,7 +67,7 @@ if args.probes_only:
     quick.write_bytes(b'1\n')
 (evidence / 'vpk.sha256').write_text(digest + '\n')
 config = evidence / 'config.yml'
-config.write_text(CONFIG.format(profile=profile.as_posix(), pipelines=str(args.async_pipelines).lower()), encoding='utf-8')
+config.write_text(vita3k.CONFIG.format(profile=profile.as_posix(), pipelines=str(args.async_pipelines).lower()), encoding='utf-8')
 
 # Vita3K keeps its shader cache beside the executable or in its data directory.
 caches = [root / 'cache/shaders' / TITLE for root in (exe.parent, profile)]
@@ -94,10 +79,8 @@ if args.cold or args.warm_from:
             shutil.copytree(seed, cache)
 
 with (evidence / 'emulator.log').open('wb') as output:
-    # Given the package, Vita3K installs and runs it. Older builds look up
-    # --installed-path in their default profile rather than in this one.
     proc = subprocess.Popen([str(exe), '--config-location', str(config), '--frontend', 'sdl',
-        str(args.vpk.resolve())], cwd=evidence, stdout=output, stderr=subprocess.STDOUT)
+        str(args.vpk.resolve())], cwd=evidence, env=vita3k.environment(), stdout=output, stderr=subprocess.STDOUT)
     try:
         until = time.monotonic() + args.timeout
         while time.monotonic() < until and proc.poll() is None:
