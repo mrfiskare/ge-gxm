@@ -382,7 +382,7 @@ int gpu_shutdown(void) {
         if (displayed && blocks[i].kind == 3) continue;
         if (blocks[i].kind == 2) CLEAN(sceGxmUnmapFragmentUsseMemory(blocks[i].p));
         if (blocks[i].kind == 1) CLEAN(sceGxmUnmapVertexUsseMemory(blocks[i].p));
-        if (blocks[i].kind == 0) CLEAN(sceGxmUnmapMemory(blocks[i].p));
+        if (blocks[i].kind == 0 || blocks[i].kind == 4) CLEAN(sceGxmUnmapMemory(blocks[i].p));
         CLEAN(sceKernelFreeMemBlock(blocks[i].id));
     }
     MARK("CLEAN terminate");
