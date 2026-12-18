@@ -209,11 +209,14 @@ __nativecolor __regformat unsigned char4 main(
     unsigned char4 pixel=(unsigned char4)src;
     if (state.z>=0) {
         unsigned char3 u=pixel.rgb,v=target.rgb;
-        unsigned char3 bits=(unsigned char3)state.www;
-        unsigned char3 b0=(unsigned char3)((bits&1)*255);
-        unsigned char3 b1=(unsigned char3)(((bits>>1)&1)*255);
-        unsigned char3 b2=(unsigned char3)(((bits>>2)&1)*255);
-        unsigned char3 b3=(unsigned char3)(((bits>>3)&1)*255);
+        // Each bit of the operation as a mask of 0 or 255, taken apart in
+        // float: shifting an unsigned char vector gives zero on a console,
+        // though not in Vita3K, which left only the unshifted bit's term.
+        float3 code=state.www;
+        unsigned char3 b0=(unsigned char3)(frac(code*0.5)*510);
+        unsigned char3 b1=(unsigned char3)(frac(floor(code*0.5)*0.5)*510);
+        unsigned char3 b2=(unsigned char3)(frac(floor(code*0.25)*0.5)*510);
+        unsigned char3 b3=(unsigned char3)(frac(floor(code*0.125)*0.5)*510);
         pixel.rgb=(b0 & ~u & ~v)|(b1 & ~u & v)|(b2 & u & ~v)|(b3 & u & v);
     }
     unsigned char4 keep=(unsigned char4)writeMask;
