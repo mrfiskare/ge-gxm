@@ -3,8 +3,10 @@
 
 mod geclip;
 mod gelight;
+mod vram;
 
 use core::{ffi::c_void, slice};
+use vram::{Host, Vram, Buffers};
 use nativeres_core::{texture,patch,line,near_cut,ge_math,frame,transform::ClipVertex,vertex::VertexBytes};
 use nativeres_core::{command::{op, Command}, display_list::{walk, CommandVisitor, DisplayList, WalkResult},
                     ge_state::GeState, memory::{physical, PspMemory}, vertex::IndexFormat};
@@ -28,7 +30,7 @@ pub struct Vertex { x: f32, y: f32, z: f32, rgba: u32, u: f32, v: f32, w: f32, f
 /// A buffer the GE draws into, as `GeSurface` in the C interface.
 #[repr(C)]
 #[derive(Clone,Copy,Default,PartialEq)]
-pub struct Surface { address: u32, stride: u32, format: u32, width: u32, height: u32, depth: u32 }
+pub struct Surface { address: u32, stride: u32, format: u32, width: u32, height: u32, depth: u32, depth_stride: u32 }
 
 #[repr(C)]
 pub struct Raster {
@@ -40,6 +42,34 @@ pub struct Raster {
     alpha: [f32;4], fixed_a: u32, fixed_b: u32,
     planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4],
     target: Surface, source: Surface, source_row: u32, source_column: u32, pixel: [[f32;4];25],
+}
+
+impl Raster {
+    /// Draws these texels over rows of a buffer as they are: every channel
+    /// written, nothing tested or mixed.
+    fn load(target: &Surface, texels: *const u8, rows: u32) -> Self {
+        let (width, height) = (target.stride, rows);
+        let mut pixel = [[0.0;4];25];
+        pixel[0] = [width as f32, height as f32, 6.0, 0.0];
+        pixel[1] = [3.0, 1.0, 1.0, 0.0];
+        pixel[12] = [0.0, 0.5, -1.0, 0.0];
+        pixel[13] = [-0.5, 255.5, 1.0, 255.0];
+        pixel[14] = nativeres_core::blend::stencil_uniforms(None)[0];
+        pixel[15] = [-1.0, 0.0, 0.0, 0.0];
+        pixel[24] = frame_bits(target.format);
+        Self { clear: 0, depth_test: 0, depth_func: 1, depth_write: 0, color_write: 1, blend: 0,
+            texture_width: width, texture_height: height, texture_wrap: 0x101, texture_levels: 1, texture: texels,
+            stencil: nativeres_core::blend::stencil_uniforms(None), write: [1.0;4], frame_read: 1, equation: 0,
+            filter: 0, texture_func: 0x103, fog_color: 0, shader: 3, alpha: pixel[13], fixed_a: 0, fixed_b: 0,
+            planes: [[0.0;4];4], depth_fail: 0, texture_serial: 0,
+            scissor: [0, 0, target.stride-1, target.height-1], target: *target, source: Surface::NONE,
+            source_row: 0, source_column: 0, pixel }
+    }
+}
+/// How many bits each channel of a buffer of this format keeps, for the
+/// native-color shader.
+fn frame_bits(format: u32) -> [f32;4] {
+    match format { 0 => [0.0,5.0,6.0,5.0], 1 => [1.0,5.0,5.0,5.0], 2 => [2.0,4.0,4.0,4.0], _ => [3.0,0.0,0.0,0.0] }
 }
 
 type Read = extern "C" fn(*mut c_void, u32, u32) -> *const u8;
@@ -95,7 +125,7 @@ impl Textures {
 
     /// Reads the guest texture, with every mip level the GE could select, laid
     /// out as GXM wants them. Returns its size, the level count and the pixels.
-    fn decode(&mut self, ge: &GeState, read: Read, user: *mut c_void) -> Result<(u32,u32,u32,*const u8),i32> {
+    fn decode(&mut self, ge: &GeState, vram: &mut Vram, host: &Host) -> Result<(u32,u32,u32,*const u8),i32> {
         self.serial = self.serial.wrapping_add(1);
         let mut desc = texture::describe_current_texture(ge);
         // nativeres_core keeps mip levels behind a menu option; here they are
@@ -108,7 +138,7 @@ impl Textures {
         // travels; const mode keeps picking one below.
         if ge.used(0xc8)&3!=1 {
             if let Some(mip)=texture::describe_levels(ge,&desc) {
-                return self.decode_levels(ge,&desc,&mip,read,user);
+                return self.decode_levels(ge,&desc,&mip,vram,host);
             }
         }
         let filter = ge.used(0xc6);
@@ -125,7 +155,7 @@ impl Textures {
                 if let Some(mip)=texture::describe_levels(ge,&desc) {
                     let level=(detail>>4) as usize;
                     if level+1 < mip.count as usize {
-                        return self.decode_blend(ge,&desc,&mip,level,(detail&15) as u32,read,user);
+                        return self.decode_blend(ge,&desc,&mip,level,(detail&15) as u32,vram,host);
                     }
                 }
             }
@@ -145,7 +175,7 @@ impl Textures {
         let len = source_extent(&desc, texture::data_size(&desc).ok_or(-28)?);
         let address = desc.address;
         if !matches!(address, 0x08000000..=0x0bffffff | 0x04000000..=0x047fffff) { return Err(-29); }
-        let raw = self.guest_bytes(address,len,read,user)?;
+        let raw = self.guest_bytes(address,len,vram,host)?;
         if desc.format == 3 && desc.swizzled == 0 && desc.buffer_width == w { return Ok((w,h,1,self.raw)); }
         let count = (w*h) as usize;
         if count > self.capacity {
@@ -172,7 +202,7 @@ impl Textures {
     /// the levels texel by texel gives the GE's mixed sample
     /// (ppsspp-ref Sampler.cpp, `(c1*frac + c0*(16-frac)) >> 4`).
     fn decode_blend(&mut self, ge:&GeState, base:&frame::TextureDescriptor, mip:&texture::MipLevels,
-        level:usize, frac:u32, read:Read, user:*mut c_void) -> Result<(u32,u32,u32,*const u8),i32> {
+        level:usize, frac:u32, vram:&mut Vram, host:&Host) -> Result<(u32,u32,u32,*const u8),i32> {
         let near=texture::level_descriptor(base,&mip.levels,level);
         let far=texture::level_descriptor(base,&mip.levels,level+1);
         let (w,h)=(near.width as u32,near.height as u32);
@@ -194,7 +224,7 @@ impl Textures {
                 let entries=if desc.format==4 {16*n} else {256*(n&1)};
                 if desc.clut_format&3==3 {entries} else {entries/2}
             } else {0};
-            let data=self.level_bytes(desc,read,user)?;
+            let data=self.level_bytes(desc,vram,host)?;
             let (offset,pitch)=if which==0 {(0,w)} else {(count,fw)};
             let out=unsafe{slice::from_raw_parts_mut(self.pixels.add(offset),total-offset)};
             texture::decode_texture(data,desc,&self.palette[palette_offset..],out,pitch as usize).map_err(|_| -2)?;
@@ -219,31 +249,32 @@ impl Textures {
     }
 
     /// The guest bytes of one mip level, through the texture cache.
-    fn level_bytes(&mut self, desc:&frame::TextureDescriptor, read:Read, user:*mut c_void)
+    fn level_bytes(&mut self, desc:&frame::TextureDescriptor, vram:&mut Vram, host:&Host)
         -> Result<&'static [u8],i32> {
         let len = source_extent(desc, texture::data_size(desc).ok_or(-2)?);
         if !matches!(desc.address, 0x08000000..=0x0bffffff | 0x04000000..=0x047fffff) { return Err(-2); }
-        self.guest_bytes(desc.address,len,read,user)
+        self.guest_bytes(desc.address,len,vram,host)
     }
 
     /// Texture bytes from guest memory, through the texture cache. Video
     /// memory answers to four mirrors of the same 2 MiB, so what runs past
     /// the end of it goes on at its start.
-    fn guest_bytes(&mut self, address:u32, len:u32, read:Read, user:*mut c_void) -> Result<&'static [u8],i32> {
+    fn guest_bytes(&mut self, address:u32, len:u32, vram:&mut Vram, host:&Host) -> Result<&'static [u8],i32> {
         if len as usize>self.raw_capacity {
             let p=unsafe{malloc(len as usize).cast::<u8>()};
             if p.is_null(){return Err(-6)}
             unsafe{free(self.raw.cast())};self.raw=p;self.raw_capacity=len as usize;
         }
         let raw=unsafe{slice::from_raw_parts_mut(self.raw,len as usize)};
-        let vram=address<0x0800_0000;
+        vram.clean(host,address,len)?;
+        let in_vram=address<0x0800_0000;
         let mut done=0u32;
         while done<len {
-            let at=if vram {0x0400_0000 | (address+done)&0x1f_ffff} else {address+done};
-            let end=if vram {0x0420_0000} else {0x0c00_0000};
+            let at=if in_vram {0x0400_0000 | (address+done)&0x1f_ffff} else {address+done};
+            let end=if in_vram {0x0420_0000} else {0x0c00_0000};
             let part=(len-done).min(end-at);
             if part==0 { return Err(-3); }
-            let src=read(user,at,part);
+            let src=(host.read)(host.user,at,part);
             if src.is_null() { return Err(-3); }
             let original=unsafe{slice::from_raw_parts(src,part as usize)};
             self.cache_read(at,original,&mut raw[done as usize..(done+part) as usize]);
@@ -257,7 +288,7 @@ impl Textures {
     /// level 0. The fragment program addresses them itself, because the
     /// shader compiler ignores an explicit level on a texture fetch.
     fn decode_levels(&mut self, ge:&GeState, base:&frame::TextureDescriptor, mip:&texture::MipLevels,
-        read:Read, user:*mut c_void) -> Result<(u32,u32,u32,*const u8),i32> {
+        vram:&mut Vram, host:&Host) -> Result<(u32,u32,u32,*const u8),i32> {
         let (w,h)=(base.width as u32,base.height as u32);
         let rows:u32=(0..mip.count).map(|l| (h>>l).max(1)).sum();
         let total=(w*rows) as usize;
@@ -280,7 +311,7 @@ impl Textures {
             let offset=(row*w) as usize;
             let count=(w*desc.height as u32) as usize;
             if offset+count>self.capacity { return Err(-6); }
-            let data=self.level_bytes(&desc,read,user)?;
+            let data=self.level_bytes(&desc,vram,host)?;
             let out=unsafe{slice::from_raw_parts_mut(self.pixels.add(offset),count)};
             texture::decode_texture(data,&desc,&self.palette[palette_offset..],out,w as usize).map_err(|_| -2)?;
             row+=desc.height as u32;
@@ -291,7 +322,7 @@ impl Textures {
 impl Drop for Textures {
     fn drop(&mut self) { unsafe { free(self.pixels.cast()); free(self.raw.cast()); } }
 }
-pub struct Ge { state: GeState, list: DisplayList, active: bool, fault: u32, stage: u32, textures: Textures, kept: Kept }
+pub struct Ge { state: GeState, list: DisplayList, active: bool, fault: u32, stage: u32, textures: Textures, kept: Kept, vram: Vram }
 
 #[no_mangle]
 pub extern "C" fn ge_create() -> *mut Ge {
@@ -303,7 +334,7 @@ pub extern "C" fn ge_create() -> *mut Ge {
 }
 impl Ge {
     const fn new() -> Self {
-        Self { state: GeState::new(), list: DisplayList::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE }
+        Self { state: GeState::new(), list: DisplayList::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new() }
     }
 }
 #[no_mangle]
@@ -315,7 +346,7 @@ pub unsafe extern "C" fn ge_destroy(ge: *mut Ge) {
 pub unsafe extern "C" fn ge_reset(ge: *mut Ge) {
     if let Some(g) = ge.as_mut() {
         g.state = GeState::new(); g.list = DisplayList::EMPTY; g.active = false; g.fault = 0; g.stage = 0;
-        g.textures.palette.fill(0); g.textures.flush();
+        g.textures.palette.fill(0); g.textures.flush(); g.kept = Kept::NONE; g.vram = Vram::new();
     }
 }
 
@@ -356,41 +387,26 @@ impl PspMemory for Memory<'_> {
 
 /// One end of a block transfer: where its rows start, how far apart they are,
 /// and the memory they address, which for VRAM wraps at its 2 MiB mirrors.
-/// Whether a draw samples the buffer it draws into, and if so which of its
-/// rows the texture starts at, with the texture's size: a game draws a frame
-/// and reads it back as a texture, which guest memory never held because the
-/// GE wrote those pixels (ppsspp-ref TextureCacheCommon.cpp, framebuffer
-/// textures). Everything the backend cannot serve from the surface it drew
-/// is refused instead: a texture that reads the buffer at another stride or
-/// in another format than it was drawn in, or past its end.
-/// The buffer a draw would sample, out of the ones the list has drawn into,
-/// with the part of it the texture covers: the row and column it starts at,
-/// and its size clamped to what the buffer holds. A texture whose rows the
-/// buffer's own do not line up with is not one of these: the GE reads the
-/// memory for it, and so does the caller (ppsspp-ref TextureCacheCommon.cpp
-/// SetTextureFramebuffer, which leaves such a texture to the texture cache).
-fn frame_texture(ge: &GeState, drawn: &[Surface]) -> Option<(Surface,u32,u32,u32,u32)> {
-    let address = (ge.used(0xa0)&0xff_fff0) | (ge.used(0xa8)&0xf_0000)<<8;
-    let (format, bufw) = (ge.used(0xc3)&0xf, ge.used(0xa8)&0x7ff);
-    let buffer = *drawn.iter().find(|b| {
-        let bytes = if b.format == 3 { 4 } else { 2 };
-        (b.address..b.address + b.stride*bytes*b.height).contains(&address)
-            && b.format == format && b.stride == bufw
-    })?;
-    if ge.used(0xc2)>>8&1 != 0 { return None }
-    let bytes = if buffer.format == 3 { 4 } else { 2 };
-    let pitch = buffer.stride*bytes;
+struct Side { origin: u32, offset: u32, pitch: u32, span: u32, wrap: bool }
+
+/// The drawn buffer a texture is, when its texels are that buffer's pixels as
+/// they are: the buffer, the row and column the texture starts at, and its
+/// size, clamped to what the buffer holds. The backend then samples the buffer
+/// itself. Any other texture, one that reads the same bytes in another format
+/// or at another stride included, is read from guest memory, which holds what
+/// the GE drew by then (vram.rs).
+fn frame_texture(ge: &GeState, vram: &Vram) -> Option<(usize,Surface,u32,u32,u32,u32)> {
+    // Swizzled texels and smaller levels are read from memory.
+    if ge.used(0xc2)&1 != 0 || ge.used(0xc2)>>16 != 0 && ge.used(0xc6)&4 != 0 { return None }
+    let address = physical((ge.used(0xa0)&0xff_fff0) | (ge.used(0xa8)&0xf_0000)<<8);
+    if address & 0x3f80_0000 != 0x0400_0000 { return None }
     let size = ge.used(0xb8);
-    let (w,h) = (1u32<<(size&15), 1u32<<((size>>8)&15));
-    let offset = address - buffer.address;
-    if offset%bytes != 0 { return None }
-    let (row, column) = (offset/pitch, offset%pitch/bytes);
+    let (w,h) = (1u32<<(size&15), 1u32<<(size>>8));
+    let (index,row,column) = vram.sampled(address, ge.used(0xa8)&0x7ff, ge.used(0xc3), w, h)?;
+    let buffer = vram.surface(index);
     // A texture reaching past the buffer is drawn from what the buffer
-    // holds: the GE reads the memory beyond it, which a backend holding the
-    // pixels does not have.
-    let (w, h) = (w.min(buffer.stride.saturating_sub(column)), h.min(buffer.height.saturating_sub(row)));
-    if w == 0 || h == 0 { return None }
-    Some((buffer,row,column,w,h))
+    // holds.
+    Some((index, buffer, row, column, w.min(buffer.stride-column), h.min(buffer.height-row)))
 }
 
 /// A vertex on the segment from `a` to `b`, `t` of the way along. The GE
@@ -444,8 +460,6 @@ fn source_extent(desc: &frame::TextureDescriptor, size: u32) -> u32 {
     size + ((w - bufw)*bits + 7)/8
 }
 
-struct Side { origin: u32, offset: u32, pitch: u32, span: u32, wrap: bool }
-
 impl Side {
     /// The address this many bytes into the transfer's own addressing.
     fn at(&self, delta: u32) -> u32 {
@@ -458,15 +472,12 @@ impl Side {
     }
 }
 
-struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, stopped: &'a core::cell::Cell<bool>, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
+struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, host: Host, vram: &'a mut Vram, stopped: &'a core::cell::Cell<bool>, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
     kept: &'a mut Kept }
 
 /// What one draw of a list leaves for a later one, which a stall or a spent
 /// budget between them must not lose.
 struct Kept {
-    /// The buffers the list has drawn into, for a draw that samples one.
-    drawn: [Surface;8],
-    drawn_count: usize,
     /// The kind of primitive the list drew last, for a draw that keeps it.
     previous_prim: u32,
     /// Vertices given as registers rather than read from memory, the kind of
@@ -475,7 +486,7 @@ struct Kept {
     immediate: ([Vertex;128], usize, u32, u32),
 }
 impl Kept {
-    const NONE: Self = Self { drawn: [Surface { address:0, stride:0, format:0, width:0, height:0, depth:0 };8], drawn_count: 0, previous_prim: 0,
+    const NONE: Self = Self { previous_prim: 0,
         immediate: ([Vertex { x:0.0, y:0.0, z:0.0, rgba:0, u:0.0, v:0.0, w:0.0, fog:0.0, q:0.0 };128],0,8,0) };
 }
 
@@ -669,7 +680,9 @@ impl CommandVisitor for Visitor<'_> {
         } else if matches!(c.opcode(),op::BEZIER|op::SPLINE) {
             self.curve(c,ge,mem).err().unwrap_or(0)
         } else if c.opcode() == 0xc4 {
-            self.textures.load(ge,c.data(),mem)
+            let blocks = if c.data()&127==64 {64} else {c.data()&63};
+            self.vram.clean(&self.host,ge.clut_address(),blocks*32).err()
+                .unwrap_or_else(|| self.textures.load(ge,c.data(),mem))
         } else if c.opcode()==0xf7 {
             self.vertex_register(c.0, ge, mem).err().unwrap_or(0)
         } else if c.opcode()==0xcb {
@@ -759,7 +772,7 @@ impl Visitor<'_> {
         }
         Ok(())
     }
-    fn transfer(&self, mode: u32, ge: &GeState) -> Result<(), i32> {
+    fn transfer(&mut self, mode: u32, ge: &GeState) -> Result<(), i32> {
         let bpp = 2 << mode;
         let size = ge.used(0xee);
         let cols = (size & 1023) + 1;
@@ -791,6 +804,14 @@ impl Visitor<'_> {
         };
         let (src, dst) = (side(0xb2, 0xb3, 0xeb)?, side(0xb4, 0xb5, 0xec)?);
         let write = self.write.ok_or(-2)?;
+        // What a drawn buffer holds of the source goes back to memory first,
+        // and what the transfer writes is memory's from then on.
+        self.vram.clean(&self.host, src.at(0), (rows-1)*src.pitch + width)?;
+        if width != dst.pitch { self.vram.clean(&self.host, dst.at(0), (rows-1)*dst.pitch + width)?; }
+        for row in 0..rows {
+            let at = dst.at(row*dst.pitch);
+            self.vram.release(&self.host, at, width)?;
+        }
         let mut scratch = [0u8; 4096];
         let scratch = &mut scratch[..width as usize];
         for row in 0..rows {
@@ -925,12 +946,12 @@ impl Visitor<'_> {
         let target = Surface { address: ge.framebuffer_address(), stride: ge.framebuffer_stride(),
             format: ge.framebuffer_pixel_format(),
             width: ge.framebuffer_stride().min((region & 1023) + 1),
-            height: (region >> 10) + 1, depth: ge.depth_buffer().0 };
-        if target.stride == 0 || target.stride > 1024 || target.height > 1024 { return Err(-45) }
-        if !self.kept.drawn[..self.kept.drawn_count].contains(&target) {
-            *self.kept.drawn.get_mut(self.kept.drawn_count).ok_or(-46)? = target;
-            self.kept.drawn_count += 1;
-        }
+            height: (region >> 10) + 1, depth: ge.depth_buffer().0, depth_stride: ge.depth_buffer().1 };
+        if target.stride == 0 { return Err(-45) }
+        // Rows past the end of video memory are not followed around to its start.
+        let mut target = target;
+        let pitch = target.stride*if target.format==3 {4} else {2};
+        target.height = target.height.min((vram::VRAM-(target.address&(vram::VRAM-1)))/pitch).max(1);
         let (left, top, right, bottom) = ge.scissor();
         // A backend holds no pixels past the buffer's own edge.
         let (right, bottom) = (right.min(target.width as u16 - 1), bottom.min(target.height as u16 - 1));
@@ -1042,7 +1063,21 @@ impl Visitor<'_> {
         // The buffer this draw samples, if it samples one the list has drawn
         // into; its size is what the buffer holds rather than what the
         // texture declares, so the coordinates below are normalized by it.
-        let frame_source = if textured { frame_texture(ge, &self.kept.drawn[..self.kept.drawn_count]) } else { None };
+        let into = self.vram.target(&self.host, &target)?;
+        // Vertices and indices a list keeps in video memory.
+        if given.is_none() {
+            let size = ge.vertex_layout().size;
+            if f.index_format() == IndexFormat::None { self.vram.clean(&self.host, ge.vertex_address, count*size)?; }
+            else {
+                self.vram.clean(&self.host, ge.index_address, count*4)?;
+                self.vram.clean(&self.host, ge.vertex_address, vram::VRAM)?;
+            }
+        }
+        let frame_source = if textured { frame_texture(ge, self.vram) } else { None };
+        if let Some((source,_,row,column,w,h)) = frame_source {
+            self.vram.claim(&self.host, source, [column,row,column+w,row+h], false)?;
+        }
+        let frame_source = frame_source.map(|(_,buffer,row,column,w,h)| (buffer,row,column,w,h));
         let declared = {
             let size = ge.used(0xb8);
             (1u32 << (size & 15), 1u32 << (size >> 8))
@@ -1100,9 +1135,7 @@ impl Visitor<'_> {
             raster.pixel[16] = packed(ge.used(0xd9)&ge.used(0xda));
             raster.pixel[16][3]=if !clear && ge.used(0x27)!=0 {(ge.used(0xd8)+1) as f32} else {0.0};
             raster.pixel[17] = packed(ge.used(0xda));
-            raster.pixel[24]=match frame_format {
-                0 => [0.0,5.0,6.0,5.0], 1 => [1.0,5.0,5.0,5.0], 2 => [2.0,4.0,4.0,4.0], _ => [3.0,0.0,0.0,0.0],
-            };
+            raster.pixel[24]=frame_bits(frame_format);
             raster.pixel[18]=shader_stencil.map_or([0.0;4],|(_,reference,_,_,fail,_)|[fail as f32,reference as f32,alpha_mask as f32,0.0]);
             raster.depth_fail=shader_stencil.map_or(0,|(..,zfail)| zfail);
         }
@@ -1114,7 +1147,18 @@ impl Visitor<'_> {
         let level_mode=ge.used(0xc8)&3;
         let slope_base=if level_mode==2 { texture::slope_base(ge.used(0xd0),ge.used(0xc8)) } else { 0 };
         let level_offset=((ge.used(0xc8)>>16) & 0xff) as u8 as i8 as i32;
+        let (vram, host, textures) = (&mut *self.vram, self.host, &mut *self.textures);
         let mut submit = |v: &[Vertex], sprite: Option<([[f32;4];6],f32)>| -> Result<(), i32> {
+            // The part of the buffer these can reach takes memory's newest
+            // bytes first and is the buffer's own from then on.
+            let mut reach = [f32::MAX,f32::MAX,f32::MIN,f32::MIN];
+            for v in v {
+                reach = [reach[0].min(v.x),reach[1].min(v.y),reach[2].max(v.x),reach[3].max(v.y)];
+            }
+            let reach = [(reach[0] as i32).max(left as i32),(reach[1] as i32).max(top as i32),
+                ((ge_math::floor(reach[2]) as i32).saturating_add(1)).min(right as i32+1),((ge_math::floor(reach[3]) as i32).saturating_add(1)).min(bottom as i32+1)];
+            if reach[0]>=reach[2] || reach[1]>=reach[3] { return Ok(()) }
+            vram.claim(&host,into,reach.map(|v| v as u32),true)?;
             if textured {
                 stage.set(4);
                 match frame_source {
@@ -1129,9 +1173,9 @@ impl Visitor<'_> {
                     None => {
                         let levels;
                         (raster.texture_width,raster.texture_height,levels,raster.texture) =
-                            self.textures.decode(ge,self.read,self.user)?;
+                            textures.decode(ge,vram,&host)?;
                         raster.texture_levels=levels;
-                        raster.texture_serial=self.textures.serial;
+                        raster.texture_serial=textures.serial;
                     }
                 }
             }
@@ -1668,11 +1712,29 @@ pub unsafe extern "C" fn ge_run(ge: *mut Ge, stall: u32, budget: u32, read: Opti
 
 #[no_mangle]
 pub unsafe extern "C" fn ge_run_memory(ge: *mut Ge, stall: u32, budget: u32, read: Option<Read>, write: Option<Write>, draw: Option<Draw>, user: *mut c_void) -> i32 {
+    ge_run_buffers(ge, stall, budget, read, write, core::ptr::null(), draw, user)
+}
+
+/// Makes guest memory ready for something other than the list to read these
+/// bytes, or, with `writing`, to write them.
+#[no_mangle]
+pub unsafe extern "C" fn ge_sync(ge: *mut Ge, address: u32, bytes: u32, writing: i32, read: Option<Read>, write: Option<Write>, buffers: *const Buffers, user: *mut c_void) -> i32 {
+    let (Some(ge), Some(read)) = (ge.as_mut(), read) else { return -1 };
+    let host = Host { read, write, draw: None, buffers: buffers.as_ref().copied(), user };
+    let address = physical(address);
+    let done = if writing != 0 { ge.vram.release(&host, address, bytes) } else { ge.vram.clean(&host, address, bytes) };
+    done.err().unwrap_or(0)
+}
+
+/// As ge_run_memory, with the backend's side of keeping video memory whole.
+#[no_mangle]
+pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, read: Option<Read>, write: Option<Write>, buffers: *const Buffers, draw: Option<Draw>, user: *mut c_void) -> i32 {
     let (Some(ge), Some(read), Some(draw)) = (ge.as_mut(), read, draw) else { return -1 };
     if !ge.active || budget == 0 || stall & 3 != 0 { return -1; }
     let stopped = core::cell::Cell::new(false);
     let mut memory = Memory { read, user, stopped: &stopped };
-    let mut visitor = Visitor { draw, read, write, user, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept };
+    let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
+    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept };
     ge.list.set_stall(stall);
     let result = walk(&mut ge.list, &mut ge.state, &mut memory, &mut visitor, budget, &mut 0);
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }

@@ -14,8 +14,8 @@ static uint32_t ram[4096];
 static uint8_t probe_memory[JOB_MEMORY];
 static unsigned probe_size;
 /* Video memory, for a recorded job that holds the pixels a buffer had. */
+enum { VRAM_BASE = 0x04000000 };
 static uint8_t vram_memory[2*1024*1024];
-static unsigned vram_held;
 static uint32_t commands, cursor;
 static unsigned mismatches;
 static const unsigned other_logic[]={0,2,3,4,5,7,8,9,10,11,13,14,15};
@@ -593,12 +593,12 @@ static void fixture(unsigned mode) {
 
 static const uint8_t *guest(void *p, uint32_t address, uint32_t size) {
     (void)p;
+    /* Video memory answers to four mirrors of the same 2 MiB. */
+    if ((address>>24)==4) {
+        uint32_t offset=address&0x1fffffu;
+        return size<=sizeof(vram_memory)-offset ? vram_memory+offset : NULL;
+    }
     if (probe_size) {
-        /* Video memory answers to four mirrors of the same 2 MiB. */
-        if (vram_held && (address>>24)==4) {
-            uint32_t offset=address&0x1fffffu;
-            return size<=sizeof(vram_memory)-offset ? vram_memory+offset : NULL;
-        }
         uint32_t offset=address-RAM;
         return offset<=probe_size && size<=probe_size-offset ? probe_memory+offset : NULL;
     }
@@ -621,9 +621,19 @@ static int feed_load(void) {
     feed.loaded = 1;
     return 0;
 }
+static Ge *feeds;
 static int feed_write(const Write *w) {
     if (!w->rows || w->to > sizeof(vram_memory) ||
         (uint64_t)w->to + (uint64_t)(w->rows-1)*w->pitch + w->size > sizeof(vram_memory)) return -61;
+    if (w->size) {
+        /* What the GE drew beside the bytes written stays: rows with gaps
+         * have the whole span written back at once. */
+        int rc = w->rows > 1 && w->size != w->pitch ?
+            gpu_sync(feeds, VRAM_BASE + w->to, (w->rows-1)*w->pitch + w->size, 0, guest, guest_write, NULL) : 0;
+        for (unsigned y=0; y<w->rows && !rc; y++)
+            rc = gpu_sync(feeds, VRAM_BASE + w->to + y*w->pitch, w->size, 1, guest, guest_write, NULL);
+        if (rc) return rc;
+    }
     if (w->from >= 0xffffff00u) {
         for (unsigned y=0; y<w->rows; y++) memset(vram_memory + w->to + y*w->pitch, (int)(w->from & 255), w->size);
         return 0;
@@ -668,7 +678,6 @@ static int recorded_frame(Ge *ge, SceUID f, unsigned index, const Recorded *r) {
     if (r->memory > sizeof(probe_memory) || !r->memory || (r->memory & 3) || 4ull*r->words > r->memory || r->rows != 272) rc = -62;
     if (!rc && sceIoRead(f, probe_memory, r->memory) != (int)r->memory) rc = -60;
     probe_size = r->memory;
-    vram_held = 1;
     memset(vram_memory, 0, sizeof(vram_memory));
     memset(&feed, 0, sizeof(feed));
     feed.file = f; feed.table = start + r->memory; feed.blobs = feed.table + (SceOff)r->writes*sizeof(Write);
@@ -685,33 +694,33 @@ static int recorded_frame(Ge *ge, SceUID f, unsigned index, const Recorded *r) {
     }
     const uint32_t *pixels = NULL;
     uint32_t stride = 0, reached = ~0u;
-    GpuJob job = {.next=feed_next, .user=&reached, .address=r->address, .stride=r->display & 0xffff, .format=r->display >> 16};
-    ge_reset(ge);
+    GpuJob job = {.next=feed_next, .user=&reached};
+    feeds = ge;
+    gpu_reset(ge);
     if (!rc) rc = ge_start(ge, RAM);
     uint64_t began = sceKernelGetProcessTimeWide();
     if (!rc) rc = gpu_render(ge, 1, guest, guest_write, NULL, &job, &pixels, &stride);
     unsigned elapsed = (unsigned)(sceKernelGetProcessTimeWide() - began);
     if (!rc) rc = feed.error;
+    /* The display scans video memory out, like any other reader of it. */
+    if (!rc) rc = gpu_sync(ge, VRAM_BASE, sizeof(vram_memory), 0, guest, guest_write, NULL);
     char names[160];
     unsigned n = 0;
     for (unsigned op=0; op<256 && n+4<sizeof(names); op++)
         if (kinds[op>>5] >> (op&31) & 1) n += snprintf(names+n, sizeof(names)-n, "%s%02x", n ? "," : "", op);
     if (!n) memcpy(names, "-", 2);
     if (!rc) {
-        uint32_t header[4] = {0x46584950, index, 272, job.rows};
+        uint32_t header[4] = {0x46584950, index, 272, 0};
         SceUID out = sceIoOpen("ux0:data/gegpu0001.pixels", SCE_O_WRONLY|SCE_O_CREAT|SCE_O_APPEND, 0666);
         if (out < 0 || sceIoWrite(out, header, sizeof(header)) != (int)sizeof(header)) rc = -63;
         for (unsigned y=0; y<272 && !rc; y++) {
-            /* What no draw reached is still what video memory holds. */
-            for (unsigned x=0; x<480; x++)
-                line[x] = (y<job.rows && x<job.columns ? pixels[y*stride+x] & 0xffffffu : shown_pixel(r, x, y)) | 0xff000000u;
+            for (unsigned x=0; x<480; x++) line[x] = shown_pixel(r, x, y) | 0xff000000u;
             if (sceIoWrite(out, line, sizeof(line)) != (int)sizeof(line)) rc = -63;
         }
         if (out >= 0) sceIoClose(out);
     }
-    record("DUMP %u rc=%d fault=%08x stage=%u words=%u dropped=%u ops=%s rows=%u columns=%u lost=%u elapsed_us=%u\n",
-        index, rc, (unsigned)ge_fault(ge), (unsigned)ge_stage(ge), (unsigned)r->words, dropped, names,
-        job.rows, job.columns, job.lost, elapsed);
+    record("DUMP %u rc=%d fault=%08x stage=%u words=%u dropped=%u ops=%s elapsed_us=%u\n",
+        index, rc, (unsigned)ge_fault(ge), (unsigned)ge_stage(ge), (unsigned)r->words, dropped, names, elapsed);
     sceIoLseek(f, feed.blobs + r->blobs, SCE_SEEK_SET);
     return rc;
 }
@@ -742,8 +751,7 @@ static int external_probes(Ge *ge) {
             !header[1] || !header[2] || header[2]>272 ||
             sceIoRead(f,probe_memory,header[1])!=(int)header[1]) { failed++; break; }
         probe_size=header[1];
-        vram_held=0;
-        ge_reset(ge);
+        gpu_reset(ge);
         int rc=ge_start(ge,RAM);
         const uint32_t *pixels=NULL;
         uint32_t stride=0,crc=~0u;
@@ -767,14 +775,13 @@ static int external_probes(Ge *ge) {
     }
     sceIoClose(f);
     probe_size=0;
-    vram_held=0;
     record("PROBES count=%u failed=%u\n",count,failed);
     return failed || !count ? -9 : 0;
 }
 static uint8_t *guest_write(void *p, uint32_t address, uint32_t size) {
     /* A recorded job owns all the memory it holds; a fixture keeps its list
      * and vertices out of reach of a transfer. */
-    if (!probe_size && address < RAM + TRANSFER) return NULL;
+    if (!probe_size && address >= RAM && address < RAM + TRANSFER) return NULL;
     return (uint8_t *)guest(p, address, size);
 }
 
@@ -1029,7 +1036,7 @@ static int render(Ge *ge, unsigned mode, unsigned scale, unsigned repeats, const
         /* The list is built once and replayed: case 67's block transfer
          * overwrites the texels it starts from, so put them back. */
         if (mode == 67) for (unsigned j=0;j<64;j++) ram[TEXELS/4+j]=0xffff0000;
-        ge_reset(ge);
+        gpu_reset(ge);
         rc = ge_start(ge, RAM);
         if (!rc) rc = gpu_render(ge, scale, guest, guest_write, NULL, NULL, actual, stride);
         if (!rc && mode == 7 && memcmp((const uint8_t *)ram + TRANSFER, (const uint8_t *)ram + 0x818, 24)) rc = -8;

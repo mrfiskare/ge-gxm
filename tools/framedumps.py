@@ -105,8 +105,9 @@ def parse(log, pixels, names):
     done = {}
     for index, line in said.items():
         entry = dict(rc=int(line['rc']), fault=line['fault'], stage=int(line['stage']), dropped=int(line['dropped']),
-            ops=[] if line['ops'] == '-' else line['ops'].split(','), drawn_rows=int(line['rows']), drawn_columns=int(line['columns']),
-            lost=int(line['lost']), elapsed_us=int(line['elapsed_us']))
+            ops=[] if line['ops'] == '-' else line['ops'].split(','), elapsed_us=int(line['elapsed_us']))
+        # Older packages read one drawn buffer back instead of video memory.
+        entry.update({name: int(line[name]) for name in ('rows', 'columns', 'lost') if name in line})
         done[names[index]] = entry, pictures.get(index)
     unfinished = [names[i] for i in started if i not in said]
     return done, unfinished
@@ -133,6 +134,9 @@ class Run:
         (self.home/'pictures').mkdir(parents=True, exist_ok=True)
         (self.home/'run.json').write_text(json.dumps(self.about, indent=1))
         self.journal = self.home/'results.jsonl'
+        # What happened to dumps that took a whole run down, kept apart from
+        # what they gave when tried again alone.
+        self.lost = self.home/'batch-failures.jsonl'
         self.results = {}
         if self.journal.is_file():
             for line in self.journal.read_text(encoding='utf-8').splitlines():
@@ -177,6 +181,11 @@ class Run:
         log = (evidence/'guest.log').read_text(errors='replace') if (evidence/'guest.log').is_file() else ''
         done, unfinished = parse(log, pixels.read_bytes() if pixels.is_file() else b'', [name for name, _, _ in jobs])
         about = {name: what for name, _, what in jobs}
+        if unfinished:
+            ended = re.search(r'^Emulator shutdown: (.+)$', text, re.M)
+            with self.lost.open('a', encoding='utf-8') as f:
+                f.write(json.dumps(dict(name=unfinished[-1], alone=len(jobs) == 1, completed_before=len(done),
+                    previous=list(done)[-1] if done else None, shutdown=ended[1] if ended else None, evidence=evidence.name)) + '\n')
         for name, (entry, picture) in done.items():
             self.save(name, dict(entry, converted=about[name], evidence=evidence.name), picture)
         # The pictures are kept one by one; the raw file is large.
@@ -231,8 +240,13 @@ class Run:
                 verdict = verdicts.get(name, dict(outcome='no reference'))
             out.append({**entry, **verdict})
         totals = Counter(entry['outcome'] for entry in out)
+        failures = [json.loads(line) for line in self.lost.read_text(encoding='utf-8').splitlines()] if self.lost.is_file() else []
+        names = set(self.names)
+        in_batches = {f['name'] for f in failures if not f['alone'] and f['name'] in names}
+        alone = {f['name'] for f in failures if f['alone'] and f['name'] in names}
         summary = dict(self.about, vita3k=f'{vita3k.BUILD}-{vita3k.COMMIT}' if self.args.platform == 'Vita3K' else None, dumps=len(self.names),
-            totals={kind: totals[kind] for kind in ('exact', 'close', 'wrong', 'refused', 'crashed', 'no reference')})
+            totals={kind: totals[kind] for kind in ('exact', 'close', 'wrong', 'refused', 'crashed', 'no reference')},
+            batch_failures=dict(lost_in_a_batch=len(in_batches), recovered_alone=len(in_batches - alone), lost_alone=len(alone)))
         (self.home/'report.json').write_text(json.dumps(dict(summary, results=out), indent=1), encoding='utf-8')
         print(json.dumps(summary, indent=1))
         print(f'Report: {self.home/"report.json"}')

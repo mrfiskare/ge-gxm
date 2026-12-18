@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-#include "ge_gxm.h"
+#include "surfaces.h"
 #include "shader_bytes.h"
 #include <stdlib.h>
 #include <string.h>
 
-enum { INDEX_COUNT = 192, INDEX_BYTES = INDEX_COUNT * sizeof(uint16_t), LIMIT_BYTES = 16 };
+enum { INDEX_COUNT = 192, INDEX_BYTES = INDEX_COUNT * sizeof(uint16_t), LIMIT_BYTES = 16,
+    /* The parts of a pixel program's uniforms ge.rs fills. */
+    PIXEL = 25 };
 static const struct { const char *name; float value[4]; } blend_state[] = {
     {"uDither0", {0}}, {"uDither1", {0}}, {"uDither2", {0}}, {"uDither3", {0}},
     {"uSource", {0}}, {"uDestination", {0}}, {"uBlend", {0}}, {"uMinMax", {0}},
@@ -17,7 +19,7 @@ struct GeGxm {
     SceGxmShaderPatcherId ids[11];
     SceGxmVertexProgram *vs[4];
     SceGxmFragmentProgram *fs[8];
-    const SceGxmProgramParameter *pixel_params[25];
+    const SceGxmProgramParameter *pixel_params[PIXEL];
     const SceGxmProgramParameter *planes[5];
     unsigned scale;
     const SceGxmProgramParameter *wvp[4], *tint, *fog_scale[2], *tex_size[2], *fix[2], *alpha;
@@ -28,12 +30,18 @@ struct GeGxm {
     /* Which decoded texture the arena copy above holds. */
     const uint8_t *last_texture;
     uint32_t last_serial;
-    /* How the host gives a scene on a buffer the GE draws into, and finds
-     * the pixels of one it has already drawn. */
-    GeSceneSource scene;
-    void *scene_user;
-    /* The buffer the open scene draws into, zero before the first draw. */
-    GeSurface target;
+    Surfaces surfaces;
+    /* What pixels leave through: they are drawn into this surface, which
+     * nothing samples, and then copied to memory the CPU reads. Copying a
+     * surface that is sampled later stops Vita3K 4691. */
+    SceGxmColorSurface copy;
+    uint32_t *readback;
+    volatile uint32_t *completion;
+    uint32_t sequence;
+    /* Whether a scene is open, the buffer it draws into, and the one the
+     * frame drew into first. */
+    int open;
+    GeSurface target, first;
     /* What the context already holds, so a draw sets only what it changes.
      * `held` is 0 before the first draw of a scene: a scene starts with
      * nothing known, and a reserved uniform buffer has to be filled, so the
@@ -48,14 +56,14 @@ struct GeGxm {
         unsigned texture_width, texture_height, texture_wrap;
         uint32_t scissor[4];
         unsigned depth_func, depth_write, vs, fragment;
-        float pixel[25][4];
+        float pixel[PIXEL][4];
     } state;
 };
 
-int ge_gxm_scene_source(GeGxm *g, GeSceneSource scene, void *user) {
-    if (!g) return -1;
-    g->scene = scene; g->scene_user = user;
-    return 0;
+static void recycle(GeGxm *g) {
+    g->used = INDEX_BYTES + LIMIT_BYTES;
+    g->texture_bytes = 0;
+    g->last_texture = NULL;
 }
 
 void ge_gxm_destroy(GeGxm *g) {
@@ -64,16 +72,19 @@ void ge_gxm_destroy(GeGxm *g) {
         if (g->fs[i]) sceGxmShaderPatcherReleaseFragmentProgram(g->patch, g->fs[i]);
     for (unsigned i = 0; i < sizeof(g->vs)/sizeof(g->vs[0]); ++i)
         if (g->vs[i]) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->vs[i]);
+    surfaces_destroy(&g->surfaces);
     while (g->registered) sceGxmShaderPatcherUnregisterProgram(g->patch, g->ids[--g->registered]);
     free(g);
 }
 
-int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patch, void *arena, uint32_t bytes) {
-    if (!out || !context || !patch || !arena || (uintptr_t)arena % 16 || bytes < 4096) return -1;
+int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patch, const GeGxmMemory *memory) {
+    if (!out || !context || !patch || !memory || !memory->arena || (uintptr_t)memory->arena % 16 || memory->arena_bytes < 4096
+        || !memory->buffers || (uintptr_t)memory->buffers % 4096 || memory->buffer_bytes <= GE_GXM_READBACK || !memory->readback) return -1;
     *out = NULL;
     GeGxm *g = calloc(1, sizeof(*g));
     if (!g) return -1;
-    g->ctx = context; g->patch = patch; g->arena = arena; g->bytes = bytes;
+    g->ctx = context; g->patch = patch; g->arena = memory->arena; g->bytes = memory->arena_bytes;
+    g->readback = memory->readback;
     const SceGxmProgram *vp = (const SceGxmProgram *)nativeres_color_v;
     const SceGxmProgram *fp = (const SceGxmProgram *)nativeres_color_f;
     const SceGxmProgram *programs[] = {vp, fp, (const SceGxmProgram *)nativeres_texture_v,
@@ -82,6 +93,16 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         (const SceGxmProgram *)nativeres_textured_read_nodepth_f,(const SceGxmProgram *)planes_f,(const SceGxmProgram *)pixel_f,
         (const SceGxmProgram *)pixel_v};
     int rc;
+    /* A scene's notification has to lie in the region GXM sets aside for
+     * them: a console refuses to end the scene with any other address. */
+    g->completion = sceGxmGetNotificationRegion();
+    if (!g->completion) { rc = -5; goto fail; }
+    rc = sceGxmColorSurfaceInit(&g->copy, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
+        SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, GE_GXM_READBACK_STRIDE,
+        GE_GXM_READBACK_ROWS, GE_GXM_READBACK_STRIDE, memory->buffers);
+    if (rc) goto fail;
+    g->surfaces.memory = (uint8_t *)memory->buffers + GE_GXM_READBACK;
+    g->surfaces.bytes = memory->buffer_bytes - GE_GXM_READBACK;
     for (unsigned i = 0; i < 11; ++i) {
         if ((rc = sceGxmProgramCheck(programs[i])) ||
             (rc = sceGxmShaderPatcherRegisterProgram(patch, programs[i], &g->ids[i]))) goto fail;
@@ -148,7 +169,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     const char *pixel_names[]={"sizeInfo","texMode","env","fogColor","blendMode","fixA","fixB","writeMask",
         "d0","d1","d2","d3","state","test","stencil","alphaOp","colorRef","colorMask","failOp",
         "uvS0","uvS1","uvT0","uvT1","uvLod","frame"};
-    for (unsigned i=0;i<25;i++) {
+    for (unsigned i=0;i<PIXEL;i++) {
         g->pixel_params[i]=sceGxmProgramFindParameterByName(programs[9],pixel_names[i]);
         if (!g->pixel_params[i]) { rc=-5; goto fail; }
     }
@@ -164,15 +185,15 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
             programs[i>=6 ? 10 : i==4 || i==5 ? 5 : i == 2 ? 2 : 0], &g->fs[i]);
         if (rc) goto fail;
     }
-    for (unsigned i = 0; i < INDEX_COUNT; ++i) ((uint16_t *)arena)[i] = i;
+    for (unsigned i = 0; i < INDEX_COUNT; ++i) ((uint16_t *)g->arena)[i] = i;
     /* The textured vertex program's clip limits never change, so they live in
      * a fixed slot: a per-draw copy would make the emulator re-read the whole
      * mapped arena behind that buffer on every draw. */
     {
-        static const float limits[4]={0,0,480,272};
-        memcpy((char *)arena+INDEX_BYTES,limits,sizeof(limits));
+        static const float limits[4]={0,0,1024,1024};
+        memcpy(g->arena+INDEX_BYTES,limits,sizeof(limits));
     }
-    ge_gxm_recycle(g);
+    recycle(g);
     *out = g;
     return 0;
 fail:
@@ -180,36 +201,151 @@ fail:
     return rc;
 }
 
-void ge_gxm_recycle(GeGxm *g) {
-    g->used = INDEX_BYTES + LIMIT_BYTES;
-    g->texture_bytes = 0;
-    g->state.held = 0;
-    g->state.pixels = 0;
-    g->state.vertex_buffer = 0;
-    /* The frame starts with no buffer of its own, so its first draw asks the
-     * host for the scene on whichever buffer it draws into. */
-    memset(&g->target, 0, sizeof g->target);
-}
+/* Positions are in PSP pixels: the same for every draw. */
+static const float projection[] = {1.0f/512,0,0,0, 0,-1.0f/512,0,0, 0,0,1,0, -1,1,0,1};
 
-int ge_gxm_begin(GeGxm *g, unsigned s) {
-    if (!g || (s != 1 && s != 2)) return -1;
-    g->scale=s;
-    g->last_texture = NULL;
-    /* A scene starts with nothing known of the context. */
+/* What every draw of a scene starts from: nothing known of the context. */
+static void context(GeGxm *g, unsigned s) {
     g->state.held = 0;
     g->state.pixels = 0;
     g->state.vertex_buffer = 0;
     SceGxmContext *ctx = g->ctx;
-    /* A power-of-two viewport: screen = scale x (coordinate/256 - 1) + scale
+    /* A power-of-two viewport: screen = scale x (coordinate/512 - 1) + scale
      * is exact in float for every 1/16 subpixel the GE produces, so a pixel
      * centre never lands on the wrong side of an edge through rounding. */
-    sceGxmSetViewport(ctx, 256*s, 256*s, 256*s, -256.0f*s, 0, 1);
+    sceGxmSetViewport(ctx, 512*s, 512*s, 512*s, -512.0f*s, 0, 1);
     sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
-    sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, 480*s-1, 272*s-1);
+    sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, 1023, 1023);
     sceGxmSetTwoSidedEnable(ctx, SCE_GXM_TWO_SIDED_DISABLED);
     sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
         SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 255, 0);
-    return 0;
+}
+
+/* Ends the open scene and waits for it, after which the arena is free. */
+static int end(GeGxm *g) {
+    if (!g->open) return 0;
+    g->open = 0;
+    SceGxmNotification notify = {.address = g->completion, .value = ++g->sequence};
+    int rc = sceGxmEndScene(g->ctx, NULL, &notify);
+    if (!rc) rc = sceGxmNotificationWait(&notify);
+    sceGxmFinish(g->ctx);
+    recycle(g);
+    return rc;
+}
+
+/* Two triangles over this part of a surface, in PSP pixels. */
+static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
+    GeVertex *q = (GeVertex *)(g->arena + g->used);
+    static const uint8_t corner[6][2] = {{0,0}, {1,0}, {0,1}, {1,0}, {1,1}, {0,1}};
+    if (6*sizeof *q > g->bytes - g->used) return -6;
+    g->used += 6*sizeof *q;
+    for (unsigned i = 0; i < 6; ++i) {
+        float *f = (float *)&q[i];
+        f[0] = x*corner[i][0]; f[1] = y*corner[i][1]; f[2] = 0;
+        if (vs) { f[3] = 1; f[4] = u*corner[i][0]; f[5] = v*corner[i][1]; ((uint32_t *)f)[6] = ~0u; f[7] = 1; f[8] = 0; }
+        else { ((uint32_t *)f)[3] = ~0u; f[4] = f[5] = f[6] = f[7] = f[8] = 0; }
+    }
+    void *uniform;
+    int rc = sceGxmReserveVertexDefaultUniformBuffer(g->ctx, &uniform);
+    if (!rc) rc = sceGxmSetUniformDataF(uniform, g->wvp[vs], 0, 16, projection);
+    if (!rc) rc = sceGxmSetVertexStream(g->ctx, 0, q);
+    if (!rc) rc = sceGxmDraw(g->ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g->arena, 6);
+    return rc;
+}
+
+/* Opens a scene on a buffer the front end has reserved. */
+static int begin(GeGxm *g, const GeSurface *target) {
+    int rc = end(g);
+    if (rc) return rc;
+    Color *color = surfaces_color(&g->surfaces, target);
+    Depth *depth = surfaces_depth(&g->surfaces, target);
+    if (!color || !depth) return -25;
+    SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, color->is.stride*g->scale, color->is.height*g->scale);
+    if (!shape) return -25;
+    rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, &depth->surface);
+    if (rc) return rc;
+    g->open = 1;
+    g->target = *target;
+    if (!g->first.stride) g->first = *target;
+    context(g, g->scale);
+    if (depth->fresh) {
+        depth->fresh = 0;
+        sceGxmSetVertexProgram(g->ctx, g->vs[0]);
+        sceGxmSetFragmentProgram(g->ctx, g->fs[0]);
+        sceGxmSetFrontDepthFunc(g->ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+        sceGxmSetFrontDepthWriteEnable(g->ctx, SCE_GXM_DEPTH_WRITE_ENABLED);
+        rc = quad(g, 0, 1024, 1024, 0, 0);
+    }
+    return rc;
+}
+
+/* The pixels of a buffer, for the CPU: every `step`th one drawn, from this row
+ * on, in PSP pixels. */
+static int copy_out(GeGxm *g, const GeSurface *from, unsigned row, unsigned width, unsigned height, unsigned step) {
+    int rc = end(g);
+    if (rc) return rc;
+    const Color *color = surfaces_color(&g->surfaces, from);
+    if (!color || width > GE_GXM_READBACK_STRIDE || height > GE_GXM_READBACK_ROWS) return -25;
+    SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, GE_GXM_READBACK_STRIDE, GE_GXM_READBACK_ROWS);
+    if (!shape) return -25;
+    rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &g->copy, NULL);
+    if (rc) return rc;
+    g->open = 1;
+    memset(&g->target, 0, sizeof g->target);
+    context(g, 1);
+    /* ge.rs Raster::load: the texels as they are, every channel. */
+    float pixel[PIXEL][4] = {
+        [0] = {width, height, 6, 0}, [1] = {3, 1, 1, 0}, [12] = {0, 0.5f, -1, 0}, [13] = {-0.5f, 255.5f, 1, 255},
+        [14] = {-1, 256, 1, 0}, [15] = {-1, 0, 0, 0}, [24] = {3, 0, 0, 0}};
+    uint32_t pitch = color->is.stride*g->scale;
+    SceGxmTexture t;
+    void *f;
+    /* Sampling every second pixel takes the first of each two. */
+    rc = sceGxmTextureInitLinearStrided(&t, (uint32_t *)sceGxmColorSurfaceGetData(&color->surface) + (size_t)row*g->scale*pitch,
+        SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width*step, height*step, pitch*4);
+    if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
+    if (!rc) rc = sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    if (!rc) rc = sceGxmSetFragmentTexture(g->ctx, 0, &t);
+    sceGxmSetVertexProgram(g->ctx, g->vs[3]);
+    sceGxmSetFragmentProgram(g->ctx, g->fs[7]);
+    sceGxmSetFrontDepthFunc(g->ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(g->ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    if (!rc) rc = sceGxmSetVertexUniformBuffer(g->ctx, 1, g->arena + INDEX_BYTES);
+    if (!rc) rc = sceGxmReserveFragmentDefaultUniformBuffer(g->ctx, &f);
+    for (unsigned i = 0; i < PIXEL && !rc; ++i) rc = sceGxmSetUniformDataF(f, g->pixel_params[i], 0, 4, pixel[i]);
+    if (!rc) rc = quad(g, 3, width, height, 1, 1);
+    int ended = end(g);
+    if (!rc) rc = ended;
+    /* A copy from render to linear memory is also what makes the pixels
+     * visible to the CPU in an emulator that keeps them to itself. */
+    if (!rc) rc = sceGxmTransferCopy(width, height, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+        SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR, sceGxmColorSurfaceGetData(&g->copy), 0, 0,
+        GE_GXM_READBACK_STRIDE*4, SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR, g->readback, 0, 0,
+        GE_GXM_READBACK_STRIDE*4, NULL, 0, NULL);
+    if (!rc) rc = sceGxmTransferFinish();
+    return rc;
+}
+
+int ge_gxm_begin(GeGxm *g, unsigned s) {
+    if (!g || (s != 1 && s != 2)) return -1;
+    int rc = end(g);
+    if (g->scale != s) surfaces_forget_all(&g->surfaces);
+    g->scale = g->surfaces.scale = s;
+    memset(&g->first, 0, sizeof g->first);
+    return rc;
+}
+int ge_gxm_end(GeGxm *g) { return g ? end(g) : -1; }
+int ge_gxm_pixels(GeGxm *g, unsigned width, unsigned height, const uint32_t **pixels, uint32_t *pitch) {
+    if (!g || !pixels || !pitch || !g->first.stride) return -1;
+    *pixels = g->readback;
+    *pitch = GE_GXM_READBACK_STRIDE;
+    return copy_out(g, &g->first, 0, width, height, 1);
+}
+void ge_gxm_forget(GeGxm *g) {
+    if (!g) return;
+    end(g);
+    surfaces_forget_all(&g->surfaces);
 }
 
 typedef struct { GeGxm *g; GeRead read; GeWrite write; void *user; } Submission;
@@ -221,6 +357,25 @@ static uint8_t *write_guest(void *p, uint32_t addr, uint32_t bytes) {
     Submission *s = p;
     return s->write(s->user, addr, bytes);
 }
+static int reserve(void *p, const GeSurface *want) {
+    GeGxm *g = ((Submission *)p)->g;
+    return surfaces_reserve(&g->surfaces, want);
+}
+static int store(void *p, const GeSurface *from, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch) {
+    GeGxm *g = ((Submission *)p)->g;
+    *pixels = g->readback;
+    *pitch = GE_GXM_READBACK_STRIDE;
+    return copy_out(g, from, row, from->stride, rows, g->scale);
+}
+static void forget(void *p, const GeSurface *what) {
+    GeGxm *g = ((Submission *)p)->g;
+    /* A scene still drawing into it would be drawing into another's pixels. */
+    if (g->open && g->target.address == what->address && g->target.stride == what->stride
+        && g->target.format == what->format) end(g);
+    surfaces_forget(&g->surfaces, what);
+}
+static const GeBuffers buffer_calls = {reserve, store, forget};
+
 static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaster *r) {
     Submission *s = p;
     GeGxm *g = s->g;
@@ -230,7 +385,6 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         SCE_GXM_DEPTH_FUNC_NOT_EQUAL, SCE_GXM_DEPTH_FUNC_LESS, SCE_GXM_DEPTH_FUNC_LESS_EQUAL,
         SCE_GXM_DEPTH_FUNC_GREATER, SCE_GXM_DEPTH_FUNC_GREATER_EQUAL,
     };
-    static const float projection[] = {1.0f/256,0,0,0, 0,-1.0f/256,0,0, 0,0,1,0, -1,1,0,1};
     /* The stencil operation for a depth-rejected fragment, which never
      * reaches the fragment program: draw it first with the depth comparison
      * inverted, writing neither color nor depth, so exactly the fragments the
@@ -247,19 +401,10 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         int rc = draw(p, vertices, count, &first);
         if (rc) return rc;
     }
-    /* The scene follows the buffer the draw draws into: a list that moves
-     * between buffers has the host end the open scene, keeping what it
-     * holds, and give one on the buffer this draw wants. */
-    if (memcmp(&g->target, &r->target, sizeof g->target)) {
-        uint32_t pitch = 0;
-        if (!g->scene || !g->scene(g->scene_user, &r->target, 1, &pitch)) return -25;
-        g->target = r->target;
-        int began = ge_gxm_begin(g, g->scale);
-        if (began) return began;
-        /* The scene that ended has been waited for, so everything it drew
-         * from is free: the next scene starts with the whole arena. */
-        g->used = INDEX_BYTES + LIMIT_BYTES;
-        g->texture_bytes = 0;
+    /* The scene follows the buffer the draw draws into. */
+    if (!g->open || memcmp(&g->target, &r->target, sizeof g->target)) {
+        int rc = begin(g, &r->target);
+        if (rc) return rc;
     }
     uint32_t bytes = count * sizeof(*vertices);
     if (count > INDEX_COUNT) return -47;
@@ -276,14 +421,16 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (!r->source.address && (textured || advanced))
         wanted += (textured ? (r->texture_width < 8 ? 8 : r->texture_width)*r->texture_height : 8) * 4;
     if (wanted > g->bytes - g->used) {
-        uint32_t pitch = 0;
-        if (!g->scene || !g->scene(g->scene_user, &g->target, 1, &pitch)) return -48;
-        int began = ge_gxm_begin(g, g->scale);
-        if (began) return began;
-        g->used = INDEX_BYTES + LIMIT_BYTES;
-        g->texture_bytes = 0;
-        g->last_texture = NULL;
+        int rc = begin(g, &r->target);
+        if (rc) return rc;
         if (wanted > g->bytes - g->used) return -6;
+    }
+    /* What has been drawn into the open scene is not in memory to be sampled
+     * until the scene ends. */
+    if (r->source.address && r->source.address == r->target.address && r->source.stride == r->target.stride
+        && r->source.format == r->target.format) {
+        int rc = begin(g, &r->target);
+        if (rc) return rc;
     }
     void *start = g->arena + g->used;
     /* A draw that samples the buffer it draws into reads the pixels the
@@ -409,19 +556,12 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         int rc = 0;
         if (!bound) {
         if (feedback) {
-            /* The pixels drawn are in a buffer the host holds: the one this
-             * draw draws into, which it makes readable by ending the scene
-             * and beginning another on it, or one the list drew earlier,
-             * which it only locates. Either way they are read where they
-             * lie, at the row of the buffer the texture starts at. */
-            uint32_t pitch = 0;
-            unsigned same = r->source.address == g->target.address;
-            const uint32_t *drawn = g->scene ? g->scene(g->scene_user, &r->source, same, &pitch) : NULL;
-            if (!drawn || !pitch) return -25;
-            if (same) {
-                int began = ge_gxm_begin(g, g->scale);
-                if (began) return began;
-            }
+            /* The pixels are read where they lie, at the row and column of
+             * the buffer the texture starts at. */
+            const Color *color = surfaces_color(&g->surfaces, &r->source);
+            if (!color) return -25;
+            const uint32_t *drawn = sceGxmColorSurfaceGetData(&color->surface);
+            uint32_t pitch = color->is.stride*g->scale;
             rc = sceGxmTextureInitLinearStrided(&t,
                 (uint32_t *)drawn + (uint64_t)r->source_row*feedback*pitch + r->source_column*feedback,
                 SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width*feedback, height*feedback, pitch*4);
@@ -474,7 +614,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (!rc) rc = sceGxmSetUniformDataF(uniform, g->wvp[vs], 0, 16, projection);
     if (rc) return rc;
     if (fragment==7) {
-        float pixel[25][4];
+        float pixel[PIXEL][4];
         memcpy(pixel,r->pixel,sizeof(pixel));
         pixel[12][1]=1.0f/g->scale;
         unsigned factor=feedback?feedback:1;
@@ -484,7 +624,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
          * them: reserving a buffer means filling all of it again. */
         if (!g->state.pixels || memcmp(g->state.pixel,pixel,sizeof(pixel))) {
             int rc=f?0:sceGxmReserveFragmentDefaultUniformBuffer(ctx,&f);
-            for (unsigned i=0;i<25 && !rc;i++)
+            for (unsigned i=0;i<PIXEL && !rc;i++)
                 rc=sceGxmSetUniformDataF(f,g->pixel_params[i],0,4,pixel[i]);
             if (rc) return rc;
             memcpy(g->state.pixel,pixel,sizeof(pixel));
@@ -502,5 +642,10 @@ int ge_gxm_run(GeGxm *g, Ge *ge, uint32_t stall, uint32_t budget, GeRead read, v
 int ge_gxm_run_memory(GeGxm *g, Ge *ge, uint32_t stall, uint32_t budget, GeRead read, GeWrite write, void *user) {
     if (!g || !read) return -1;
     Submission s = {g, read, write, user};
-    return ge_run_memory(ge, stall, budget, read_guest, write ? write_guest : NULL, draw, &s);
+    return ge_run_buffers(ge, stall, budget, read_guest, write ? write_guest : NULL, write ? &buffer_calls : NULL, draw, &s);
+}
+int ge_gxm_sync(GeGxm *g, Ge *ge, uint32_t address, uint32_t bytes, int writing, GeRead read, GeWrite write, void *user) {
+    if (!g || !read || !write) return -1;
+    Submission s = {g, read, write, user};
+    return ge_sync(ge, address, bytes, writing, read_guest, write_guest, &buffer_calls, &s);
 }

@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* The GXM surfaces behind the buffers the GE draws into, and their memory. */
+#ifndef SURFACES_H
+#define SURFACES_H
+#include "ge_gxm.h"
+
+enum { COLORS = 32, DEPTHS = 16, SHAPES = 16 };
+/* Pixels of one buffer, at the resolution drawn. */
+typedef struct {
+    GeSurface is;
+    uint32_t at, bytes;
+    SceGxmColorSurface surface;
+} Color;
+/* A depth buffer, which the GE shares between every buffer that names its
+ * address. */
+typedef struct {
+    uint32_t address, stride, width, height, at, bytes, wanted;
+    /* Nothing has been drawn into it: its memory holds anything. */
+    int fresh;
+    SceGxmDepthStencilSurface surface;
+} Depth;
+/* GXM's render targets say only how large a scene is, so buffers of one size
+ * share one. */
+typedef struct { uint32_t width, height, wanted; SceGxmRenderTarget *target; } Shape;
+typedef struct {
+    uint8_t *memory;
+    uint32_t bytes, clock;
+    unsigned scale;
+    Color colors[COLORS];
+    Depth depths[DEPTHS];
+    Shape shapes[SHAPES];
+} Surfaces;
+
+/* Room for a buffer and its depth: 0, 1 if there is none, or an error. */
+int surfaces_reserve(Surfaces *, const GeSurface *);
+void surfaces_forget(Surfaces *, const GeSurface *);
+void surfaces_forget_all(Surfaces *);
+void surfaces_destroy(Surfaces *);
+Color *surfaces_color(Surfaces *, const GeSurface *);
+Depth *surfaces_depth(Surfaces *, const GeSurface *);
+SceGxmRenderTarget *surfaces_shape(Surfaces *, uint32_t width, uint32_t height);
+#endif

@@ -5,19 +5,46 @@
 #include <psp2/gxm.h>
 
 typedef struct GeGxm GeGxm;
-/* Caller owns the current scene, context, patcher and GPU-mapped arena. Keep
- * them alive until destruction. Target must be 480x272 or 960x544, ABGR8888.
- * Arena must be 16-byte aligned, >=4096 bytes and dedicated to this renderer. */
-int ge_gxm_create(GeGxm **out, SceGxmContext *, SceGxmShaderPatcher *, void *arena, uint32_t bytes);
-/* After the last scene ends and its GPU work completes. */
+/* The renderer opens and ends every scene it draws in, on surfaces of its own:
+ * one for each buffer the GE draws into. The caller owns the context, the
+ * patcher and the memory below, all of it mapped for the GPU, and keeps them
+ * until the renderer is destroyed. No scene of the caller's may be open while
+ * the renderer has one, which is from a run to ge_gxm_end. */
+typedef struct {
+    /* Vertices and textures of the scene being drawn. 16-byte aligned, at
+     * least 4096 bytes. */
+    void *arena;
+    uint32_t arena_bytes;
+    /* The surfaces, colour and depth. One of 512 by 272 pixels at twice the
+     * resolution takes 2.2 MiB and 2.6 MiB; the more there is, the fewer are
+     * written back to guest memory to make room. 4 KiB aligned. */
+    void *buffers;
+    uint32_t buffer_bytes;
+    /* Where pixels are read back to: GE_GXM_READBACK bytes, which the CPU
+     * reads. */
+    void *readback;
+} GeGxmMemory;
+enum { GE_GXM_READBACK_STRIDE = 1024, GE_GXM_READBACK_ROWS = 544,
+    GE_GXM_READBACK = GE_GXM_READBACK_STRIDE*GE_GXM_READBACK_ROWS*4 };
+
+/* Uses the first word of GXM's notification region. */
+int ge_gxm_create(GeGxm **out, SceGxmContext *, SceGxmShaderPatcher *, const GeGxmMemory *);
+/* After ge_gxm_end. */
 void ge_gxm_destroy(GeGxm *);
-/* Where the backend gets the pixels already drawn, for a draw that samples
- * the buffer it draws into. Without one, such a draw is refused. */
-int ge_gxm_scene_source(GeGxm *, GeSceneSource, void *);
-/* Call after sceGxmFinish to recycle the upload arena. */
-void ge_gxm_recycle(GeGxm *);
-/* Within an active scene; call once per scene before ge_gxm_run. */
+/* Starts a frame: 1 draws at the PSP's resolution, 2 at twice that. The buffers
+ * of the last frame are kept as long as the resolution is. */
 int ge_gxm_begin(GeGxm *, unsigned scale);
+/* Runs a list, or the part of it before `stall`; see ge_run. */
 int ge_gxm_run(GeGxm *, Ge *, uint32_t stall, uint32_t budget, GeRead, void *memory_user);
 int ge_gxm_run_memory(GeGxm *, Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, void *memory_user);
+/* Before the CPU reads or writes video memory; see ge_sync. */
+int ge_gxm_sync(GeGxm *, Ge *, uint32_t address, uint32_t bytes, int writing, GeRead, GeWrite, void *memory_user);
+/* Ends the open scene and waits for what has been drawn. */
+int ge_gxm_end(GeGxm *);
+/* After ge_gxm_end, the pixels of the buffer the frame drew into first, at the
+ * resolution drawn: `width` by `height` of them from its corner, at most
+ * GE_GXM_READBACK_STRIDE by GE_GXM_READBACK_ROWS. Valid until the next call. */
+int ge_gxm_pixels(GeGxm *, unsigned width, unsigned height, const uint32_t **pixels, uint32_t *pitch);
+/* Drops every buffer. Call it with ge_reset, which forgets them too. */
+void ge_gxm_forget(GeGxm *);
 #endif

@@ -12,7 +12,9 @@ typedef struct Ge Ge;
 typedef struct { float x, y, z; uint32_t rgba; float u, v, w, fog, q; } GeVertex;
 /* A buffer the GE draws into: its address and pixel format as the GE holds
  * them, the pixels one row is apart, and the size of the region drawn in, in
- * PSP pixels. `depth` is the depth buffer's address. */
+ * PSP pixels. `depth` is the depth buffer's address and `depth_stride` the
+ * pixels its rows are apart. Two with the same address, stride and format are
+ * the same buffer. */
 typedef struct {
     uint32_t address;
     uint32_t stride;
@@ -20,6 +22,7 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     uint32_t depth;
+    uint32_t depth_stride;
 } GeSurface;
 typedef struct {
     uint32_t clear, depth_test, depth_func, depth_write, color_write, blend;
@@ -45,14 +48,12 @@ typedef struct {
     uint32_t scissor[4];
     /* The buffer this draw draws into, as the GE holds it: where it starts,
      * how many pixels apart its rows lie, its pixel format (0 to 3), and how
-     * many of its pixels the region covers. A draw into another buffer than
-     * the one before it asks the caller for a scene on that buffer. */
+     * many of its pixels the region covers. */
     GeSurface target;
     /* When its address is set, the draw samples a buffer the list has drawn
      * into rather than `texture`, which is then null: that buffer, and the
-     * row and column of it the texture starts at. Sampling the buffer being
-     * drawn into needs the pixels drawn so far, which only the caller can
-     * give. */
+     * row and column of it the texture starts at. It may be the buffer being
+     * drawn into. */
     GeSurface source;
     uint32_t source_row;
     uint32_t source_column;
@@ -76,21 +77,36 @@ int ge_run(Ge *, uint32_t stall, uint32_t budget, GeRead, GeDraw, void *);
  * Read and write callbacks must expose a consistent, stable memory map during
  * a submission. Writable mappings need not be returned by read. */
 int ge_run_memory(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, GeDraw, void *);
+
+/* The backend's side of keeping video memory whole. The front end knows which
+ * buffer, or guest memory, holds the newest bytes of each part of video memory
+ * and has them moved when something else needs them (src/vram.rs). Without
+ * these, what the GE draws never reaches guest memory.
+ *
+ * `reserve` is called before a buffer is first drawn into, and again when its
+ * depth buffer changes: 0 when the backend has room for it, 1 when it has not
+ * until another is forgotten, negative for an error. What the surface then
+ * holds does not matter.
+ * `store` gives rows of a buffer as it is now, one ABGR8888 value per PSP
+ * pixel, with how many pixels apart the rows lie: valid until the next
+ * callback. At most 512 rows are asked for.
+ * `forget` says that a buffer's pixels are no longer needed. */
+typedef struct {
+    int (*reserve)(void *, const GeSurface *);
+    int (*store)(void *, const GeSurface *, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch);
+    void (*forget)(void *, const GeSurface *);
+} GeBuffers;
+int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
+/* Call before anything but the list touches video memory: the CPU, or a
+ * display that scans it out. Afterwards guest memory holds these bytes as the
+ * GE drew them; with `writing`, the caller may change them, and later draws
+ * see the change. */
+int ge_sync(Ge *, uint32_t address, uint32_t bytes, int writing, GeRead, GeWrite, const GeBuffers *, void *);
 uint32_t ge_fault(const Ge *); /* failing command word or bad address */
 uint32_t ge_stage(const Ge *); /* diagnostic stage, not an implementation status */
 /* Whether submission accepts this command word: for replaying a recorded
  * list that may hold commands outside the documented paths. */
 int ge_accepts(uint32_t command);
-
-/* Hands back the pixels of a buffer the GE draws into and how many pixels
- * apart their rows lie, or NULL if it cannot. They are the caller's own
- * resolution, so a scale of two makes each PSP pixel four. With `begin`, the
- * caller ends the scene it has open, keeping what it holds, and begins one on
- * that buffer, so that drawing goes there; a null `want` asks for the frame's
- * own buffer. Without `begin` the scene is left alone and the buffer is only
- * located, which a draw sampling another buffer needs. The backend takes one
- * in ge_gxm_scene_source (ge_gxm.h). */
-typedef const uint32_t *(*GeSceneSource)(void *, const GeSurface *want, int begin, uint32_t *pitch);
 #ifdef __cplusplus
 }
 #endif

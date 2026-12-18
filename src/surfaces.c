@@ -1,0 +1,153 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "surfaces.h"
+#include <string.h>
+
+enum { ALIGN = 4096 };
+
+/* The lowest place with this much room between what is already held. */
+static int place(const Surfaces *s, uint32_t bytes, uint32_t *at) {
+    uint32_t from = 0;
+    for (int moved = 1; moved;) {
+        moved = 0;
+        for (unsigned i = 0; i < COLORS + DEPTHS; ++i) {
+            uint32_t start = i < COLORS ? s->colors[i].at : s->depths[i - COLORS].at;
+            uint32_t size = i < COLORS ? s->colors[i].bytes : s->depths[i - COLORS].bytes;
+            if (size && from < start + size && start < from + bytes) { from = start + size; moved = 1; }
+        }
+    }
+    if (bytes > s->bytes || from > s->bytes - bytes) return 0;
+    *at = from;
+    return 1;
+}
+
+static int same(const GeSurface *a, const GeSurface *b) {
+    return a->address == b->address && a->stride == b->stride && a->format == b->format;
+}
+
+Color *surfaces_color(Surfaces *s, const GeSurface *want) {
+    for (unsigned i = 0; i < COLORS; ++i)
+        if (s->colors[i].bytes && same(&s->colors[i].is, want)) return &s->colors[i];
+    return NULL;
+}
+
+/* A depth surface at least as large as the buffer drawn into. */
+static int fits(const Depth *d, const Surfaces *s, const GeSurface *want) {
+    return d->width >= want->stride*s->scale && d->height >= want->height*s->scale;
+}
+Depth *surfaces_depth(Surfaces *s, const GeSurface *want) {
+    for (unsigned i = 0; i < DEPTHS; ++i) {
+        Depth *d = &s->depths[i];
+        if (d->bytes && d->address == want->depth && d->stride == want->depth_stride && fits(d, s, want)) {
+            d->wanted = ++s->clock;
+            return d;
+        }
+    }
+    return NULL;
+}
+
+/* Gives up the depth surface wanted longest ago. Its values are lost: only a
+ * list that uses more depth buffers than there is room for can tell. */
+static int drop_depth(Surfaces *s) {
+    Depth *oldest = NULL;
+    for (unsigned i = 0; i < DEPTHS; ++i) {
+        Depth *d = &s->depths[i];
+        if (d->bytes && (!oldest || d->wanted < oldest->wanted)) oldest = d;
+    }
+    if (!oldest) return 0;
+    oldest->bytes = 0;
+    return 1;
+}
+
+static int add_depth(Surfaces *s, const GeSurface *want) {
+    Depth *free_one = NULL;
+    for (unsigned i = 0; i < DEPTHS; ++i) {
+        Depth *d = &s->depths[i];
+        /* One that was too small gives way to a larger one. */
+        if (d->bytes && d->address == want->depth && d->stride == want->depth_stride) d->bytes = 0;
+        if (!d->bytes && !free_one) free_one = d;
+    }
+    if (!free_one) return 1;
+    uint32_t width = want->stride > want->depth_stride ? want->stride : want->depth_stride;
+    uint32_t height = want->height > 272 || want->stride < 480 ? want->height : 272;
+    width = (width*s->scale + 31) & ~31u;
+    height = (height*s->scale + 31) & ~31u;
+    uint32_t bytes = (width*height*5 + ALIGN-1) & ~(ALIGN-1u), at;
+    if (!place(s, bytes, &at)) return 1;
+    /* Not DF32M_S8: its mask bit would be loaded from whatever the memory
+     * holds, and a console then rejects every fragment. */
+    int rc = sceGxmDepthStencilSurfaceInit(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8,
+        SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, width, s->memory + at, s->memory + at + width*height*4);
+    if (rc) return rc;
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(&free_one->surface, 1.0f);
+    sceGxmDepthStencilSurfaceSetBackgroundStencil(&free_one->surface, 0);
+    /* Depth has to survive a frame's being split into several scenes. */
+    sceGxmDepthStencilSurfaceSetForceLoadMode(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
+    sceGxmDepthStencilSurfaceSetForceStoreMode(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+    free_one->address = want->depth; free_one->stride = want->depth_stride;
+    free_one->width = width; free_one->height = height;
+    free_one->at = at; free_one->bytes = bytes;
+    free_one->fresh = 1;
+    free_one->wanted = ++s->clock;
+    return 0;
+}
+
+static int add_color(Surfaces *s, const GeSurface *want) {
+    Color *c = NULL;
+    for (unsigned i = 0; i < COLORS && !c; ++i) if (!s->colors[i].bytes) c = &s->colors[i];
+    if (!c) return 1;
+    uint32_t width = want->stride*s->scale, height = want->height*s->scale, at;
+    uint32_t bytes = (width*height*4 + ALIGN-1) & ~(ALIGN-1u);
+    if (!place(s, bytes, &at)) return 1;
+    int rc = sceGxmColorSurfaceInit(&c->surface, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
+        SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, width, height, width, s->memory + at);
+    if (rc) return rc;
+    c->is = *want; c->at = at; c->bytes = bytes;
+    return 0;
+}
+
+int surfaces_reserve(Surfaces *s, const GeSurface *want) {
+    if (!want->stride || want->stride > 1024 || !want->height || want->height > 1024) return -45;
+    for (;;) {
+        Color *c = surfaces_color(s, want);
+        if (c && c->is.height < want->height) { c->bytes = 0; c = NULL; }
+        int rc = c ? 0 : add_color(s, want);
+        if (!rc && !surfaces_depth(s, want)) rc = add_depth(s, want);
+        if (rc != 1) return rc;
+        /* Depth that no draw wants now goes first; then it is up to the
+         * caller, whose pixels have to be kept. */
+        if (!drop_depth(s)) return 1;
+    }
+}
+
+void surfaces_forget(Surfaces *s, const GeSurface *what) {
+    Color *c = surfaces_color(s, what);
+    if (c) c->bytes = 0;
+}
+void surfaces_forget_all(Surfaces *s) {
+    for (unsigned i = 0; i < COLORS; ++i) s->colors[i].bytes = 0;
+    for (unsigned i = 0; i < DEPTHS; ++i) s->depths[i].bytes = 0;
+}
+
+SceGxmRenderTarget *surfaces_shape(Surfaces *s, uint32_t width, uint32_t height) {
+    Shape *oldest = &s->shapes[0];
+    for (unsigned i = 0; i < SHAPES; ++i) {
+        Shape *shape = &s->shapes[i];
+        if (shape->target && shape->width == width && shape->height == height) {
+            shape->wanted = ++s->clock;
+            return shape->target;
+        }
+        if (oldest->target && (!shape->target || shape->wanted < oldest->wanted)) oldest = shape;
+    }
+    if (oldest->target) sceGxmDestroyRenderTarget(oldest->target);
+    memset(oldest, 0, sizeof *oldest);
+    SceGxmRenderTargetParams params = {.width = width, .height = height, .scenesPerFrame = 1, .driverMemBlock = -1,
+        .multisampleMode = SCE_GXM_MULTISAMPLE_NONE};
+    if (sceGxmCreateRenderTarget(&params, &oldest->target)) { oldest->target = NULL; return NULL; }
+    oldest->width = width; oldest->height = height; oldest->wanted = ++s->clock;
+    return oldest->target;
+}
+
+void surfaces_destroy(Surfaces *s) {
+    for (unsigned i = 0; i < SHAPES; ++i) if (s->shapes[i].target) sceGxmDestroyRenderTarget(s->shapes[i].target);
+    memset(s, 0, sizeof *s);
+}

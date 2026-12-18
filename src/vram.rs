@@ -1,0 +1,583 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Where the newest bytes of video memory are.
+//!
+//! The GE draws into video memory, and everything else (textures, palettes,
+//! block transfers, the CPU, the display) reads and writes the same bytes. A
+//! GPU backend draws into surfaces of its own instead, so each 128-byte block
+//! of video memory is followed here: guest memory holds its newest bytes, or
+//! one drawn buffer does. Before anything reads a block from guest memory the
+//! buffer that holds it is written back, and before a draw touches a block of
+//! a buffer that does not hold it, the buffer takes the bytes from guest
+//! memory. Both go through the buffer's own pixel format, so a buffer read in
+//! another format, at another stride or through another buffer that overlaps
+//! it sees what a PSP has there.
+use crate::{Raster, Surface, Vertex, Read, Write, Draw};
+use core::ffi::c_void;
+use core::slice;
+
+pub(crate) const VRAM: u32 = 0x20_0000;
+const BLOCK: u32 = 128;
+const BLOCKS: usize = (VRAM/BLOCK) as usize;
+/// How many buffers are followed at once. One more gives up the place of the
+/// one wanted longest ago, whose pixels go back to guest memory.
+const MAX: usize = 32;
+/// Set on a block whose buffer is newer than guest memory.
+const NEWER: u8 = 0x80;
+/// The most rows asked of the backend at once.
+const STORE_ROWS: u32 = 512;
+
+/// What a backend does for this, as `GeBuffers` in the C interface.
+#[repr(C)]
+#[derive(Clone,Copy)]
+pub struct Buffers {
+    reserve: extern "C" fn(*mut c_void, *const Surface) -> i32,
+    store: extern "C" fn(*mut c_void, *const Surface, u32, u32, *mut *const u32, *mut u32) -> i32,
+    forget: extern "C" fn(*mut c_void, *const Surface),
+}
+
+/// The callbacks one submission came with.
+#[derive(Clone,Copy)]
+pub(crate) struct Host { pub read: Read, pub write: Option<Write>, pub draw: Option<Draw>, pub buffers: Option<Buffers>, pub user: *mut c_void }
+
+/// A part of a buffer, in its pixels: left, top, and one past the right and
+/// the bottom.
+pub(crate) type Rect = [u32;4];
+fn holds(outer: &Rect, inner: &Rect) -> bool {
+    inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
+}
+
+#[derive(Clone,Copy)]
+struct Held {
+    surface: Surface,
+    live: bool,
+    wanted: u32,
+    /// The part known to be this buffer's, drawn into (0) or sampled (1), for
+    /// as long as the map stays at that epoch.
+    known: [(u32,Rect);2],
+}
+impl Held {
+    const NONE: Self = Self { surface: Surface::NONE, live: false, wanted: 0, known: [(0,[0;4]);2] };
+}
+
+pub(crate) struct Vram {
+    /// 0 for guest memory, or one more than the index of the buffer.
+    owner: [u8;BLOCKS],
+    held: [Held;MAX],
+    clock: u32,
+    /// Counts the times a block was taken from a buffer.
+    epoch: u32,
+}
+
+impl Surface {
+    pub(crate) const NONE: Self = Self { address:0, stride:0, format:0, width:0, height:0, depth:0, depth_stride:0 };
+    fn bpp(&self) -> u32 { if self.format==3 {4} else {2} }
+    fn offset(&self) -> u32 { self.address & (VRAM-1) }
+    fn pitch(&self) -> u32 { self.stride*self.bpp() }
+    fn same(&self, other: &Surface) -> bool {
+        self.address==other.address && self.stride==other.stride && self.format==other.format
+    }
+}
+
+/// A pixel as the GE stores it in a buffer of this format.
+fn encode(format: u32, p: u32) -> u32 {
+    let (r,g,b,a) = (p&255, p>>8&255, p>>16&255, p>>24);
+    match format {
+        0 => r>>3 | (g>>2)<<5 | (b>>3)<<11,
+        1 => r>>3 | (g>>3)<<5 | (b>>3)<<10 | (a>>7)<<15,
+        2 => r>>4 | (g>>4)<<4 | (b>>4)<<8 | (a>>4)<<12,
+        _ => p,
+    }
+}
+/// And back, as the GE expands it.
+fn decode(format: u32, v: u32) -> u32 {
+    let five = |v: u32| (v&31)<<3 | (v&31)>>2;
+    match format {
+        0 => five(v) | ((v>>5&63)<<2 | (v>>5&63)>>4)<<8 | five(v>>11)<<16 | 0xff00_0000,
+        1 => five(v) | five(v>>5)<<8 | five(v>>10)<<16 | (if v&0x8000!=0 {0xff00_0000} else {0}),
+        2 => (v&15)*17 | (v>>4&15)*17<<8 | (v>>8&15)*17<<16 | (v>>12&15)*17<<24,
+        _ => v,
+    }
+}
+
+impl Vram {
+    pub(crate) const fn new() -> Self { Self { owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1 } }
+
+    /// The blocks these bytes touch, from an offset into video memory.
+    fn blocks(offset: u32, bytes: u32) -> core::ops::Range<usize> {
+        let end = (offset + bytes).min(VRAM);
+        (offset/BLOCK) as usize..end.div_ceil(BLOCK) as usize
+    }
+
+    fn find(&self, want: &Surface) -> Option<usize> {
+        self.held.iter().position(|h| h.live && h.surface.same(want))
+    }
+
+    /// The buffer a draw goes to, held from now on.
+    pub(crate) fn target(&mut self, host: &Host, want: &Surface) -> Result<usize,i32> {
+        self.clock = self.clock.wrapping_add(1);
+        let index = match self.find(want) {
+            // A region taller than the one before needs a taller surface.
+            Some(i) if self.held[i].surface.height >= want.height => {
+                // Another depth buffer needs a surface too.
+                let s = &mut self.held[i].surface;
+                let moved = (s.depth, s.depth_stride) != (want.depth, want.depth_stride);
+                (s.depth, s.depth_stride) = (want.depth, want.depth_stride);
+                let s = *s;
+                if moved {
+                    self.held[i].wanted = self.clock;
+                    self.reserve(host, &s, Some(i))?;
+                }
+                i
+            }
+            found => {
+                if let Some(i) = found { self.evict(host, i)?; }
+                let free = match self.held.iter().position(|h| !h.live) {
+                    Some(i) => i,
+                    None => self.evict_oldest(host)?,
+                };
+                self.reserve(host, want, None)?;
+                self.held[free] = Held { surface: *want, live: true, ..Held::NONE };
+                free
+            }
+        };
+        self.held[index].wanted = self.clock;
+        Ok(index)
+    }
+    /// Has the backend make room for a buffer, giving up others until it can.
+    fn reserve(&mut self, host: &Host, want: &Surface, keep: Option<usize>) -> Result<(),i32> {
+        let Some(b) = host.buffers else { return Ok(()) };
+        loop {
+            let code = (b.reserve)(host.user, want);
+            if code == 0 { return Ok(()) }
+            if code < 0 { return Err(code) }
+            if self.held.iter().enumerate().all(|(i,h)| !h.live || Some(i) == keep) { return Err(-25) }
+            self.evict_oldest(host)?;
+        }
+    }
+    pub(crate) fn surface(&self, index: usize) -> Surface { self.held[index].surface }
+
+    fn evict_oldest(&mut self, host: &Host) -> Result<usize,i32> {
+        let oldest = (0..MAX).filter(|&i| self.held[i].live)
+            .min_by_key(|&i| self.held[i].wanted.wrapping_sub(self.clock.wrapping_add(1))).ok_or(-25)?;
+        self.evict(host, oldest)?;
+        Ok(oldest)
+    }
+
+    /// Gives up a buffer, its pixels back in guest memory.
+    fn evict(&mut self, host: &Host, index: usize) -> Result<(),i32> {
+        let s = self.held[index].surface;
+        self.store(host, index, 0..BLOCKS)?;
+        let mine = index as u8+1;
+        for owner in &mut self.owner { if *owner & !NEWER == mine { *owner = 0; } }
+        self.held[index].live = false;
+        self.epoch = self.epoch.wrapping_add(1);
+        if let Some(b) = host.buffers { (b.forget)(host.user, &s); }
+        Ok(())
+    }
+
+    /// Writes back what this buffer has newer in these blocks.
+    fn store(&mut self, host: &Host, index: usize, range: core::ops::Range<usize>) -> Result<(),i32> {
+        let (Some(buffers), Some(write)) = (host.buffers, host.write) else { return Ok(()) };
+        let s = self.held[index].surface;
+        let mine = index as u8+1 | NEWER;
+        let (bpp, pitch, base) = (s.bpp(), s.pitch(), s.offset());
+        let size = (pitch*s.height).min(VRAM-base);
+        // A backend that has no such pixels leaves guest memory as it is.
+        let mut block = range.start.max((base/BLOCK) as usize);
+        let end = range.end.min((base+size).div_ceil(BLOCK) as usize);
+        while block < end {
+            if self.owner[block] != mine { block += 1; continue }
+            let inside = |block: usize| ((block as u32*BLOCK).max(base)-base, ((block as u32+1)*BLOCK).min(base+size)-base);
+            let top = inside(block).0/pitch;
+            let bottom = (top+STORE_ROWS).min(s.height);
+            // Only as many rows as hold something newer.
+            let mut last = block;
+            for b in block..end {
+                if inside(b).1 > bottom*pitch { break }
+                if self.owner[b] == mine { last = b; }
+            }
+            let rows = ((inside(last).1-1)/pitch+1).min(bottom)-top;
+            let (mut pixels, mut across) = (core::ptr::null::<u32>(), 0u32);
+            let code = (buffers.store)(host.user, &s, top, rows, &mut pixels, &mut across);
+            if code < 0 { return Err(code) }
+            if pixels.is_null() || across < s.stride { return Err(-25) }
+            let pixels = unsafe { slice::from_raw_parts(pixels, (across*rows) as usize) };
+            while block <= last {
+                if self.owner[block] != mine { block += 1; continue }
+                let (from, to) = inside(block);
+                let out = write(host.user, 0x0400_0000 + base + from, to-from);
+                if out.is_null() { return Err(-3) }
+                let out = unsafe { slice::from_raw_parts_mut(out, (to-from) as usize) };
+                let mut index = from/bpp;
+                for bytes in out.chunks_exact_mut(bpp as usize) {
+                    let (x, y) = (index%s.stride, index/s.stride);
+                    let value = encode(s.format, pixels[((y-top)*across + x) as usize]).to_le_bytes();
+                    bytes.copy_from_slice(&value[..bpp as usize]);
+                    index += 1;
+                }
+                self.owner[block] &= !NEWER;
+                block += 1;
+            }
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    /// Makes guest memory hold the newest of these bytes, for something that
+    /// reads them there. The address may be in any mirror and run past the
+    /// end of video memory.
+    pub(crate) fn clean(&mut self, host: &Host, address: u32, bytes: u32) -> Result<(),i32> {
+        self.each_part(address, bytes, |vram, range| {
+            let mut block = range.start;
+            while block < range.end {
+                let owner = vram.owner[block];
+                if owner & NEWER != 0 { vram.store(host, (owner & !NEWER) as usize-1, block..range.end)?; }
+                // A host that takes no pixels back leaves the block as it is.
+                block += 1;
+            }
+            Ok(())
+        })
+    }
+
+    /// Gives these bytes to guest memory, for something about to write them
+    /// there: what a block holds beside them is written back first.
+    pub(crate) fn release(&mut self, host: &Host, address: u32, bytes: u32) -> Result<(),i32> {
+        if bytes == 0 { return Ok(()) }
+        let (first, last) = (address & !(BLOCK-1), (address+bytes-1) & !(BLOCK-1));
+        if first != address || first == last && (address+bytes)%BLOCK != 0 { self.clean(host, first, BLOCK)?; }
+        if last != first && (address+bytes)%BLOCK != 0 { self.clean(host, last, BLOCK)?; }
+        self.each_part(address, bytes, |vram, range| {
+            let mut taken = false;
+            for owner in &mut vram.owner[range] { taken |= *owner != 0; *owner = 0; }
+            if taken { vram.epoch = vram.epoch.wrapping_add(1); }
+            Ok(())
+        })
+    }
+
+    fn each_part(&mut self, address: u32, bytes: u32,
+        mut f: impl FnMut(&mut Self, core::ops::Range<usize>) -> Result<(),i32>) -> Result<(),i32> {
+        // A read of anything else has nothing to do with video memory.
+        if address & 0x3f80_0000 != 0x0400_0000 || bytes == 0 { return Ok(()) }
+        let offset = address & (VRAM-1);
+        let bytes = bytes.min(VRAM);
+        f(self, Self::blocks(offset, bytes))?;
+        if offset+bytes > VRAM { f(self, Self::blocks(0, offset+bytes-VRAM))?; }
+        Ok(())
+    }
+
+    /// The buffer whose pixels are the texture starting here, if one has
+    /// them as they are: same format, same rows. Gives the buffer and the
+    /// row and column the texture starts at.
+    pub(crate) fn sampled(&self, address: u32, stride: u32, format: u32, width: u32, height: u32) -> Option<(usize,u32,u32)> {
+        let at = address & (VRAM-1);
+        self.held.iter().enumerate().filter(|(_,h)| h.live && h.surface.format==format && h.surface.stride==stride)
+            .filter_map(|(i,h)| {
+                let s = &h.surface;
+                let from = at.checked_sub(s.offset())?;
+                if from >= s.pitch()*s.height || from%s.bpp() != 0 { return None }
+                let (row, column) = (from/s.pitch(), from%s.pitch()/s.bpp());
+                let rect = [column, row, (column+width).min(s.stride), (row+height).min(s.height)];
+                // One that holds nothing of it any more is only in the way.
+                let mine = i as u8+1;
+                let known = h.known.iter().any(|(epoch,known)| *epoch==self.epoch && holds(known,&rect));
+                (known || self.spans(s, &rect).any(|r| self.owner[r].iter().any(|o| o & !NEWER == mine))).then_some((i,row,column))
+            })
+            .max_by_key(|&(i,..)| self.held[i].wanted.wrapping_sub(self.clock.wrapping_add(1)))
+    }
+
+    /// The runs of blocks a part of a buffer touches, row by row.
+    fn spans(&self, s: &Surface, rect: &Rect) -> impl Iterator<Item=core::ops::Range<usize>> {
+        let (base, pitch, bpp) = (s.offset(), s.pitch(), s.bpp());
+        let (x0, x1) = (rect[0]*bpp, rect[2]*bpp);
+        (rect[1]..rect[3]).map(move |y| base+y*pitch).take_while(|&at| at < VRAM)
+            .map(move |at| Self::blocks((at+x0).min(VRAM), x1-x0))
+    }
+
+    /// Makes a buffer hold the newest pixels of this part of it, before it is
+    /// drawn into (`drawn`) or sampled.
+    pub(crate) fn claim(&mut self, host: &Host, index: usize, rect: Rect, drawn: bool) -> Result<(),i32> {
+        let s = self.held[index].surface;
+        let rect = [rect[0].min(s.stride), rect[1].min(s.height), rect[2].min(s.stride), rect[3].min(s.height)];
+        if rect[0] >= rect[2] || rect[1] >= rect[3] { return Ok(()) }
+        let (epoch, known) = self.held[index].known[!drawn as usize];
+        if epoch == self.epoch && holds(&known, &rect) { return Ok(()) }
+        let mine = index as u8+1;
+        let mut missing = [0u32;BLOCKS/32];
+        let (mut first, mut last) = (usize::MAX, 0);
+        let end = Self::blocks(s.offset(), (s.pitch()*(rect[3]-1) + rect[2]*s.bpp()).min(VRAM-s.offset())).end;
+        for range in self.spans(&s, &rect) {
+            for block in range {
+                let owner = self.owner[block];
+                if owner & !NEWER != mine {
+                    if owner & NEWER != 0 { self.store(host, (owner & !NEWER) as usize-1, block..end)?; }
+                    if owner != 0 { self.epoch = self.epoch.wrapping_add(1); }
+                    self.owner[block] = mine;
+                    missing[block/32] |= 1<<(block%32);
+                    first = first.min(block);
+                    last = last.max(block);
+                }
+                if drawn { self.owner[block] |= NEWER; }
+            }
+        }
+        // Parts that grow into each other, as a list draws down the screen,
+        // are kept as one.
+        let known = if epoch != self.epoch { rect } else if known[0]==rect[0] && known[2]==rect[2]
+            && rect[1] <= known[3] && known[1] <= rect[3] { [rect[0], known[1].min(rect[1]), rect[2], known[3].max(rect[3])] } else { rect };
+        self.held[index].known[!drawn as usize] = (self.epoch, known);
+        if first != usize::MAX && host.buffers.is_some() { self.load(host, &s, &missing, first, last)?; }
+        Ok(())
+    }
+
+    /// Draws guest memory's bytes into these blocks of a buffer.
+    fn load(&mut self, host: &Host, s: &Surface, missing: &[u32;BLOCKS/32], first: usize, last: usize) -> Result<(),i32> {
+        let Some(draw) = host.draw else { return Err(-25) };
+        let (bpp, pitch, base) = (s.bpp(), s.pitch(), s.offset());
+        let size = (pitch*s.height).min(VRAM-base);
+        let top = ((first as u32*BLOCK).max(base)-base)/pitch;
+        let bottom = (((last as u32+1)*BLOCK).min(base+size)-base).div_ceil(pitch);
+        let rows = bottom-top;
+        // The rows as a texture of their own.
+        let count = (s.stride*rows) as usize;
+        let texels = unsafe { crate::malloc(count*4).cast::<u32>() };
+        if texels.is_null() { return Err(-6) }
+        let result = (|| {
+            let at = base + top*pitch;
+            let bytes = (rows*pitch).min(VRAM-at);
+            let guest = (host.read)(host.user, 0x0400_0000+at, bytes);
+            if guest.is_null() { return Err(-3) }
+            for i in 0..count {
+                let value = if (i as u32+1)*bpp <= bytes { unsafe {
+                    if bpp==4 { guest.cast::<u32>().add(i).read_unaligned() } else { guest.cast::<u16>().add(i).read_unaligned() as u32 }
+                } } else { 0 };
+                unsafe { texels.add(i).write(decode(s.format, value)); }
+            }
+            let raster = Raster::load(s, texels.cast(), rows);
+            let mut batch = [Vertex::default();192];
+            let mut n = 0;
+            let mut rect = |r: Rect| -> Result<(),i32> {
+                let corner = |x: u32, y: u32| Vertex { x: x as f32, y: y as f32, rgba: !0, w: 1.0,
+                    u: x as f32/s.stride as f32, v: (y-top) as f32/rows as f32, ..Vertex::default() };
+                batch[n..n+6].copy_from_slice(&[corner(r[0],r[1]), corner(r[2],r[1]), corner(r[0],r[3]),
+                    corner(r[2],r[1]), corner(r[2],r[3]), corner(r[0],r[3])]);
+                n += 6;
+                if n == batch.len() || r[1] == r[3] {
+                    let code = draw(host.user, batch.as_ptr(), n as u32, &raster);
+                    n = 0;
+                    if code != 0 { return Err(if code < 0 {code} else {-5}) }
+                }
+                Ok(())
+            };
+            // Runs of blocks, cut into rows, with equal ones below each other
+            // joined.
+            let mut open: [Rect;16] = [[0;4];16];
+            let mut opened = 0;
+            let mut y = top;
+            while y < bottom {
+                let mut runs: [(u32,u32);16] = [(0,0);16];
+                let mut found = 0;
+                let row = base + y*pitch;
+                for block in Self::blocks(row, pitch) {
+                    if missing[block/32]>>(block%32)&1 == 0 { continue }
+                    let from = ((block as u32*BLOCK).max(row)-row)/bpp;
+                    let to = ((block as u32+1)*BLOCK).min(row+pitch).saturating_sub(row)/bpp;
+                    if found > 0 && (runs[found-1].1 == from || found == runs.len()) { runs[found-1].1 = to; }
+                    else { runs[found] = (from,to); found += 1; }
+                }
+                let same = found == opened && (0..found).all(|i| (open[i][0],open[i][2]) == runs[i]);
+                if same { for r in &mut open[..opened] { r[3] = y+1; } } else {
+                    for r in &open[..opened] { rect(*r)?; }
+                    for i in 0..found { open[i] = [runs[i].0, y, runs[i].1, y+1]; }
+                    opened = found;
+                }
+                y += 1;
+            }
+            for r in &open[..opened] { rect(*r)?; }
+            // An empty one sends what is left.
+            rect([0,top,0,top])
+        })();
+        unsafe { crate::free(texels.cast()); }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ge_create, ge_destroy, ge_start, ge_run_buffers, ge_sync};
+
+    /// A backend that draws untextured and loaded rectangles one pixel at a
+    /// time, which is all these lists hold.
+    struct Screen { ram: Vec<u8>, vram: Vec<u8>, held: Vec<(Surface, Vec<u32>)>, room: usize, stores: usize, out: Vec<u32> }
+    impl Screen {
+        fn new() -> Self { Self { ram: vec![0;65536], vram: vec![0;VRAM as usize], held: vec![], room: 99, stores: 0, out: vec![] } }
+        fn at(&mut self, s: &Surface) -> &mut (Surface, Vec<u32>) { self.held.iter_mut().find(|h| h.0.same(s)).unwrap() }
+        fn user(&mut self) -> *mut c_void { (self as *mut Self).cast() }
+        fn half(&self, at: usize) -> u16 { u16::from_le_bytes([self.vram[at], self.vram[at+1]]) }
+        fn word(&self, at: usize) -> u32 { u32::from_le_bytes(self.vram[at..at+4].try_into().unwrap()) }
+    }
+    extern "C" fn read(p: *mut c_void, at: u32, n: u32) -> *const u8 { write(p, at, n) }
+    extern "C" fn write(p: *mut c_void, at: u32, n: u32) -> *mut u8 {
+        let s = unsafe { &mut *p.cast::<Screen>() };
+        let (memory, base) = if at >= 0x0800_0000 { (&mut s.ram, 0x0800_0000) } else { (&mut s.vram, 0x0400_0000) };
+        memory.get_mut((at-base) as usize..(at-base+n) as usize).map_or(core::ptr::null_mut(), |b| b.as_mut_ptr())
+    }
+    extern "C" fn reserve(p: *mut c_void, want: *const Surface) -> i32 {
+        let (s, want) = unsafe { (&mut *p.cast::<Screen>(), *want) };
+        if s.held.iter().any(|h| h.0.same(&want)) { return 0 }
+        if s.held.len() >= s.room { return 1 }
+        // What a new surface holds is no one's: it must never be seen.
+        s.held.push((want, vec![0xdead_beef; (want.stride*want.height) as usize]));
+        0
+    }
+    extern "C" fn store(p: *mut c_void, from: *const Surface, row: u32, rows: u32, pixels: *mut *const u32, pitch: *mut u32) -> i32 {
+        let (s, from) = unsafe { (&mut *p.cast::<Screen>(), *from) };
+        assert!(rows > 0 && rows <= STORE_ROWS);
+        s.stores += 1;
+        let first = (row*from.stride) as usize;
+        s.out = s.at(&from).1[first..first+(rows*from.stride) as usize].to_vec();
+        unsafe { *pixels = s.out.as_ptr(); *pitch = from.stride; }
+        0
+    }
+    extern "C" fn forget(p: *mut c_void, what: *const Surface) {
+        let (s, what) = unsafe { (&mut *p.cast::<Screen>(), *what) };
+        s.held.retain(|h| !h.0.same(&what));
+    }
+    extern "C" fn draw(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+        let (s, v, r) = unsafe { (&mut *p.cast::<Screen>(), slice::from_raw_parts(v, n as usize), &*r) };
+        let source = (r.source.address != 0).then(|| s.at(&r.source).1.clone());
+        let pixels = &mut s.at(&r.target).1;
+        for q in v.chunks_exact(6) {
+            let (a, b) = (q[0], q[4]);
+            for y in a.y as u32..b.y as u32 { for x in a.x as u32..b.x as u32 {
+                let across = |from: f32, to: f32, at: u32, p: f32, q: f32| from + (to-from)*(at as f32 + 0.5 - p)/(q-p);
+                let (u, w) = (across(a.u,b.u,x,a.x,b.x), across(a.v,b.v,y,a.y,b.y));
+                let (tx, ty) = ((u*r.texture_width as f32) as u32, (w*r.texture_height as f32) as u32);
+                pixels[(y*r.target.stride+x) as usize] = if let Some(source) = &source {
+                    source[((ty+r.source_row)*r.source.stride + tx + r.source_column) as usize]
+                } else if r.texture.is_null() { b.rgba } else {
+                    unsafe { r.texture.cast::<u32>().add((ty*r.texture_width+tx) as usize).read() }
+                };
+            } }
+        }
+        0
+    }
+    const CALLS: Buffers = Buffers { reserve, store, forget };
+
+    struct List { words: Vec<u32>, data: Vec<u32> }
+    impl List {
+        fn new() -> Self { Self { words: vec![0x10080000, 0xd4000000, 0xd5000000|271<<10|479, 0x16000000|271<<10|479, 0xd3000000], data: vec![] } }
+        fn buffer(&mut self, at: u32, stride: u32, format: u32) -> &mut Self {
+            self.words.extend([0x9c000000|at, 0x9d000000|stride, 0xd2000000|format]); self
+        }
+        fn rect(&mut self, r: [u32;4], color: u32) -> &mut Self {
+            let at = 0x8000 + self.data.len() as u32*4;
+            self.data.extend([color, r[0]|r[1]<<16, 0, color, r[2]|r[3]<<16, 0]);
+            self.words.extend([0x1e000000, 0x1280011c, 0x01000000|at, 0x04060002]); self
+        }
+        /// A through-mode sprite that shows a texture texel for pixel.
+        fn texture(&mut self, r: [u32;4], at: u32, stride: u32, format: u32, size: u32) -> &mut Self {
+            let data = 0x8000 + self.data.len() as u32*4;
+            self.data.extend([0, !0, r[0]|r[1]<<16, 0, (r[2]-r[0])|(r[3]-r[1])<<16, !0, r[2]|r[3]<<16, 0]);
+            self.words.extend([0x1e000001, 0x1280011e, 0x01000000|data, 0xcb000000, 0xa0000000|at&0xffffff, 0xa8000000|(at>>24)<<16|stride,
+                0xb8000000|size, 0xc3000000|format, 0xc2000000, 0xc6000000, 0xc7000101, 0xc9000103, 0x04060002]); self
+        }
+        fn run(&mut self, screen: &mut Screen, ge: *mut crate::Ge) {
+            self.words.extend([0x0f000000, 0x0c000000]);
+            assert!(self.words.len()*4 < 0x8000);
+            for (i, w) in self.words.iter().enumerate() { screen.ram[i*4..i*4+4].copy_from_slice(&w.to_le_bytes()); }
+            for (i, w) in self.data.iter().enumerate() { screen.ram[0x8000+i*4..0x8004+i*4].copy_from_slice(&w.to_le_bytes()); }
+            unsafe {
+                assert_eq!(ge_start(ge, 0x0800_0000), 0);
+                let code = ge_run_buffers(ge, 0, 1<<20, Some(read), Some(write), &CALLS, Some(draw), screen.user());
+                assert_eq!((code, crate::ge_fault(ge)), (0, 0));
+            }
+        }
+    }
+    /// Runs a list and leaves what it drew in video memory.
+    fn show(list: &mut List, screen: &mut Screen) {
+        let ge = ge_create();
+        list.run(screen, ge);
+        unsafe { assert_eq!(ge_sync(ge, 0x0400_0000, VRAM, 0, Some(read), Some(write), &CALLS, screen.user()), 0); ge_destroy(ge); }
+    }
+
+    #[test]
+    fn a_buffer_starts_with_what_memory_holds_and_goes_back_to_it() {
+        let mut screen = Screen::new();
+        for (i, b) in screen.vram.iter_mut().enumerate() { *b = (i*7 + i/512) as u8; }
+        let before = screen.vram.clone();
+        // An odd place in each format: what is beside the rectangle stays.
+        show(List::new().buffer(0x10010, 512, 0).rect([3,1,20,5], 0xff00ff00)
+            .buffer(0x80000, 64, 1).rect([1,0,3,2], 0xff0000ff).buffer(0xc0000, 512, 3).rect([100,3,101,4], 0x80112233), &mut screen);
+        for i in (0..VRAM as usize).step_by(2) {
+            let inside = |base: usize, pitch: usize, bytes: usize, r: [usize;4]| i >= base && {
+                let (x, y) = ((i-base)%pitch/bytes, (i-base)/pitch);
+                (r[0]..r[2]).contains(&x) && (r[1]..r[3]).contains(&y)
+            };
+            let want = if inside(0x10010,1024,2,[3,1,20,5]) { 0x07e0 } else if inside(0x80000,128,2,[1,0,3,2]) { 0x801f }
+                else if inside(0xc0000,2048,4,[100,3,101,4]) { if i%4==0 {0x2233} else {0x8011} }
+                else { u16::from_le_bytes([before[i], before[i+1]]) };
+            assert_eq!(screen.half(i), want, "at {i:x}");
+        }
+    }
+    #[test]
+    fn a_buffer_read_in_another_format_gives_the_bytes_the_ge_stored() {
+        let mut screen = Screen::new();
+        show(List::new().buffer(0x10000, 512, 3).rect([0,0,64,64], 0x8010_f808)
+            // As 565 pixels, twice as many to a row.
+            .buffer(0x100000, 512, 3).texture([0,0,64,64], 0x0401_0000, 1024, 0, 0x606), &mut screen);
+        // 0xf808 is red 8, green 0, blue 31 and 0x8010 red 16, green 0, blue 16.
+        assert_eq!((screen.word(0x100000), screen.word(0x100004)), (0xffff_0042, 0xff84_0084));
+    }
+    #[test]
+    fn a_buffer_read_as_it_is_never_goes_through_memory() {
+        let mut screen = Screen::new();
+        let ge = ge_create();
+        List::new().buffer(0x10000, 512, 1).rect([0,0,256,64], 0xff0000ff).buffer(0x100000, 512, 3)
+            .texture([0,0,64,64], 0x0401_0000 + 2*32, 512, 1, 0x606).run(&mut screen, ge);
+        assert_eq!(screen.stores, 0);
+        unsafe { ge_sync(ge, 0x0410_0000, 4, 0, Some(read), Some(write), &CALLS, screen.user()); ge_destroy(ge); }
+        assert_eq!(screen.word(0x100000), 0xff00_00ff);
+    }
+    #[test]
+    fn overlapping_buffers_share_their_bytes() {
+        let mut screen = Screen::new();
+        show(List::new().buffer(0x10000, 512, 3).rect([0,0,480,8], 0xff112233)
+            // The same memory as 4444, over the second row, then the first again.
+            .buffer(0x10800, 512, 2).rect([0,0,2,1], 0xf0f0f0f0)
+            .buffer(0x10000, 512, 3).rect([2,1,3,2], 0xffffffff), &mut screen);
+        assert_eq!([0x10000,0x10800,0x10804,0x10808,0x1080c].map(|at| screen.word(at)),
+            [0xff112233,0xffff_ffff,0xff112233,0xffff_ffff,0xff112233]);
+    }
+    #[test]
+    fn the_cpu_and_transfers_see_what_was_drawn_and_are_seen() {
+        let mut screen = Screen::new();
+        let ge = ge_create();
+        List::new().buffer(0x10000, 512, 3).rect([0,0,480,8], 0xff112233).run(&mut screen, ge);
+        // The CPU writes one pixel of it.
+        unsafe { assert_eq!(ge_sync(ge, 0x0401_0004, 4, 1, Some(read), Some(write), &CALLS, screen.user()), 0); }
+        screen.vram[0x10004..0x10008].copy_from_slice(&[9,9,9,9]);
+        let mut list = List::new();
+        // A transfer takes four pixels of the buffer to its second row.
+        list.words.extend([0xb2010000, 0xb3040200, 0xb4010800, 0xb5040200, 0xeb000000, 0xec000000, 0xee000003, 0xea000001]);
+        list.buffer(0x10000, 512, 3).rect([3,0,4,1], 0xffffffff).run(&mut screen, ge);
+        unsafe { ge_sync(ge, 0x0400_0000, VRAM, 0, Some(read), Some(write), &CALLS, screen.user()); ge_destroy(ge); }
+        assert_eq!([0,4,8,12,16].map(|at| screen.word(0x10000+at)), [0xff112233,0x09090909,0xff112233,0xffffffff,0xff112233]);
+        assert_eq!([0,4,8,12,16].map(|at| screen.word(0x10800+at)), [0xff112233,0x09090909,0xff112233,0xff112233,0xff112233]);
+    }
+    #[test]
+    fn any_number_of_buffers_keep_their_pixels() {
+        for room in [1, 3, 99] {
+            let mut screen = Screen::new();
+            screen.room = room;
+            let mut list = List::new();
+            for round in 0..2 { for i in 0..40 {
+                list.buffer(i*0x8000, 64, 3).rect([round,0,round+1,1], 0xff000000 | (i+1)<<(8*round));
+            } }
+            show(&mut list, &mut screen);
+            for i in 0..40u32 {
+                let at = (i*0x8000) as usize;
+                assert_eq!((screen.word(at), screen.word(at+4)), (0xff000000|(i+1), 0xff000000|(i+1)<<8), "room {room} buffer {i}");
+            }
+        }
+    }
+}
