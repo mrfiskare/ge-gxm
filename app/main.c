@@ -35,7 +35,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer", "textured colour test", "textured line", "textured point", "indexed patch", "skinned patch", "texture matrix uv", "shade mapped uv", "projective texture matrix",
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
-    "logic set", "mip interpolation"};
+    "logic set", "mip interpolation", "fog half", "fog whole"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -218,7 +218,7 @@ static void fixture(unsigned mode) {
         vertex(mode==31?75:320,220,0,GREEN); vertex(mode==31?320:75,220,0,GREEN);
         cmd(4, ((mode==31?4:5)<<16)|4);
     }
-    if (mode == 9 || (mode>=33 && mode<=36) || mode==66 || (mode>=92 && mode<=96)) {
+    if (mode == 9 || (mode>=33 && mode<=36) || mode==66 || (mode>=92 && mode<=96) || mode==111 || mode==112) {
         static const float world[] = {1,0,0, 0,1,0, 0,0,1, .125f,-.0625f,0};
         static const float view[] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
         static const float proj[] = {.5f,0,0,0, 0,.5f,0,0, 0,0,1,0, 0,0,0,1};
@@ -285,6 +285,19 @@ static void fixture(unsigned mode) {
             cmd(0x40, 0); for (unsigned i=0;i<12;i++) cmd_float(0x41, tgen[i]);
             static const unsigned char corner[] = {0,0, 1,0, 0,1, 1,0, 1,1, 0,1};
             for (unsigned i=0;i<6;i++) vertex_float(corner[2*i], corner[2*i+1], 0, 0xffffffff);
+            cmd(0x04, 3 << 16 | 6);
+        } else if (mode==111 || mode==112) {
+            /* Fog: the factor is (view z + FOG_END) * FOG_SCALE, cut to
+             * eight bits per vertex, and the GE mixes the fog colour in by
+             * it (ppsspp-ref TransformUnit.cpp GEFogFactor, DrawPixel.cpp,
+             * which rounds the mix up). The quad sits at view z zero, so
+             * the factor is the two registers alone: half of the way for one
+             * case, past the end for the other, which leaves the fog colour
+             * alone on the quad. */
+            cmd(0x1f,1); cmd(0xcf,0x204060);
+            cmd_float(0xcd,1); cmd_float(0xce,mode==111?.5f:0);
+            static const unsigned char fogged[] = {0,0, 1,0, 0,1, 1,0, 1,1, 0,1};
+            for (unsigned i=0;i<6;i++) vertex_float(fogged[2*i], fogged[2*i+1], 0, GREEN);
             cmd(0x04, 3 << 16 | 6);
         } else if (mode==33 || mode==34 || mode==92 || mode==93) {
             cmd(0x36,0x0808); cmd(0x37,0);
@@ -749,6 +762,12 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         unsigned col = x>=96 && x<160 ? 0 : x>=192 && x<256 ? 1 : 2;
         unsigned row = y>=81 && y<145 ? 0 : y>=177 && y<241 ? 1 : 2;
         return col<2 && row<2 ? tex_colors[col + 2*row] : BLUE;
+    }
+    if (mode==111 || mode==112) {
+        if (x < 96 || x >= 224 || y < 81 || y >= 209) return BLUE;
+        /* Half way: (colour*128 + fog*127 + 255) / 256 a channel. With no
+         * scale the factor is zero, which leaves the fog colour. */
+        return mode==111 ? 0x188048u : 0x204060u;
     }
     if (mode==94) {
         /* The unit square covers screen x 96.125 to 224.125 and y 81.125 to
