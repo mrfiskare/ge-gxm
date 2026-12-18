@@ -164,9 +164,15 @@ impl Textures {
     }
     fn decode_again(&mut self, ge: &GeState, vram: &mut Vram, host: &Host) -> Result<(u32,u32,u32,*const u8),i32> {
         self.serial = self.serial.wrapping_add(1);
-        let mut desc = texture::describe_current_texture(ge);
         let size = ge.used(0xb8);
         self.declared = (1<<(size&15), 1<<(size>>8));
+        // Past the last format every texel is zero, whatever is in memory
+        // (ppsspp-ref Software/Sampler.cpp, ReadTexelT).
+        if ge.used(0xc3) > 10 {
+            static NOTHING: [u32;64] = [0;64];
+            return Ok((8,8,1,NOTHING.as_ptr().cast()));
+        }
+        let mut desc = texture::describe_current_texture(ge);
         // nativeres_core keeps mip levels behind a menu option; here they are
         // always wanted, slope mode included, and without its native
         // resolution level bias (mode 2).
@@ -660,7 +666,7 @@ fn check(c: Command) -> bool {
         0xc0 => true,
         0xc1 => d & !0x303 == 0,
         0xc2 => d & !0x70101 == 0,
-        0xc3 => d <= 10,
+        0xc3 => true,
         0xc6 => d&7<=7,
         0xc8 | 0xd0 => true,
         // Vertices given as registers: screen coordinates, texture
@@ -713,7 +719,22 @@ impl Visitor<'_> {
             const WHEN: [usize;8] = [1,2,0,3,0,0,2,0];
             if *count == WHEN[*kind as usize] { self.flush_immediate(ge, mem)?; }
         }
-        if self.kept.immediate.1 >= self.kept.immediate.0.len() { return Err(-30); }
+        // The GE holds no more of a strip or fan than its next triangle needs.
+        // Here as many as fit are drawn together, and the corners the next
+        // one shares with them stay. (An even number goes, which keeps the
+        // way a strip's triangles face.)
+        if self.kept.immediate.1 == self.kept.immediate.0.len() {
+            let (_, count, kind, flags) = self.kept.immediate;
+            self.flush_immediate(ge, mem)?;
+            let (held, left, ..) = &mut self.kept.immediate;
+            match kind {
+                2 => { held[0] = held[count-1]; *left = 1; }
+                4 => { held.copy_within(count-2.., 0); *left = 2; }
+                5 => { held[1] = held[count-1]; *left = 2; }
+                _ => return Ok(()),
+            }
+            (self.kept.immediate.2, self.kept.immediate.3) = (kind, flags);
+        }
         Ok(())
     }
 
@@ -2151,6 +2172,76 @@ mod tests {
         assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
         assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(shaders), (&raw mut seen).cast()) }, 0);
         assert_eq!(seen.1, [0,0,3,3]);
+    }
+
+    /// Strips and fans of vertices given as registers go on for as long as
+    /// the list does, however few are held at a time.
+    #[test]
+    fn a_long_immediate_strip_is_drawn_whole() {
+        for kind in [2u32, 4, 5] {
+            let mut r = Rig::new();
+            let mut list = vec![0x1008_0000, 0x1280_011c, 0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0x1600_0000 | 271<<10 | 479, 0xd500_0000 | 271<<10 | 479];
+            for i in 0..100u32 {
+                let (x, y) = if kind == 5 && i == 0 { (0, 200) } else { (i*4, if kind == 5 { 0 } else { (i&1)*8 }) };
+                list.extend([0xf000_8000 + x*16, 0xf100_8000 + y*16, 0xf200_0064, 0xf600_ffff, 0xf700_00ff | if i == 0 { kind } else { 7 } << 8]);
+            }
+            list.extend([0x0f00_0000, 0x0c00_0000]);
+            play(&mut r, &list);
+            if kind == 2 {
+                // Every pixel column the line crosses, from its first end to its last.
+                for x in 0..396 { assert!(r.draws.iter().any(|v| v.x as i32 == x), "column {x}"); }
+                continue;
+            }
+            assert_eq!(r.draws.len(), 98*3, "kind {kind}");
+            for (i, t) in r.draws.chunks_exact(3).enumerate() {
+                let area = (t[1].x-t[0].x)*(t[2].y-t[0].y)-(t[1].y-t[0].y)*(t[2].x-t[0].x);
+                assert!(area != 0.0 && (area > 0.0) == (r.draws[..3].iter().map(|v| v.y).sum::<f32>() > 0.0 && {
+                    let t = &r.draws[..3];
+                    (t[1].x-t[0].x)*(t[2].y-t[0].y)-(t[1].y-t[0].y)*(t[2].x-t[0].x) > 0.0 }), "kind {kind} triangle {i}");
+            }
+        }
+    }
+
+    /// A texture format past the last the GE has samples as nothing at all.
+    #[test]
+    fn a_texture_format_past_the_last_is_empty() {
+        let mut seen = 0u32;
+        extern "C" fn texels(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+            let (seen, r) = unsafe { (&mut (*p.cast::<(Rig,&mut u32)>()).1, &*r) };
+            let texels = unsafe { slice::from_raw_parts(r.texture.cast::<u32>(), (r.texture_width*r.texture_height) as usize) };
+            assert!(texels.iter().all(|&t| t == 0));
+            **seen += 1;
+            0
+        }
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 {
+            write(unsafe { &raw mut (*p.cast::<(Rig,&mut u32)>()).0 }.cast(), address, n)
+        }
+        let mut rig = Rig::new();
+        rig.ram[0x800..0xc00].fill(0xff);
+        rig.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011e, 0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0x1600_0000 | 271<<10 | 479,
+            0xd500_0000 | 271<<10 | 479, 0xa000_0800, 0xa808_0008, 0xb800_0303, 0xc300_01ff, 0xc900_0103, 0x1e00_0001, 0x0406_0002, 0x0f00_0000, 0x0c00_0000]);
+        rig.words(0x1000, &[0, 0xffff_ffff, 10<<16 | 10, 100, 8<<16 | 8, 0xffff_ffff, 50<<16 | 50, 100]);
+        let mut ge = Ge::new();
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        let mut state = (rig, &mut seen);
+        assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(texels), (&raw mut state).cast()) }, 0);
+        assert_eq!(seen, 1);
+    }
+
+    /// No stencil state is refused: what GXM's own cannot do goes to the
+    /// shader that can.
+    #[test]
+    fn every_stencil_state_is_drawn() {
+        let mut r = Rig::new();
+        for mask in [0, 0x0f, 0xff] { for format in 0..4 { for depth in 0..2 { for test in 0..8 {
+            for ops in 0..6*6*6u32 {
+                let ops = ops%6 | (ops/6%6) << 8 | (ops/36) << 16;
+                r.draws.clear();
+                play(&mut r, &[0x1008_0000, 0x0100_1000, 0x1280_011c, 0x9c00_0000, 0x9d00_0200, 0xd200_0000 | format, 0x1600_0000 | 271<<10 | 479,
+                    0xd500_0000 | 271<<10 | 479, 0x2400_0001, 0x2300_0000 | depth, 0xde00_0004, 0xdcff_2000 | test, 0xdd00_0000 | ops, 0xe900_0000 | mask,
+                    0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+            }
+        } } } }
     }
 
     /// A morphed vertex is skinned after its targets have been summed.
