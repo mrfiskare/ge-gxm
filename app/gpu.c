@@ -357,7 +357,11 @@ int gpu_present(void) {
 int gpu_shutdown(void) {
     int rc = 0;
     if (initialized) CLEAN(sceGxmDisplayQueueFinish());
-    if (display[0]) CLEAN(sceDisplaySetFrameBuf(NULL, SCE_DISPLAY_SETBUF_IMMEDIATE));
+    /* A console refuses an immediate change here, so wait for the next frame. */
+    if (display[0]) {
+        CLEAN(sceDisplaySetFrameBuf(NULL, SCE_DISPLAY_SETBUF_NEXTFRAME));
+        CLEAN(sceDisplayWaitVblankStart());
+    }
     MARK("CLEAN context");
     if (ctx) { sceGxmFinish(ctx); CLEAN(sceGxmDestroyContext(ctx)); }
     MARK("CLEAN programs");
