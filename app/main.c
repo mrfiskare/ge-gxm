@@ -992,6 +992,9 @@ static int save_views(unsigned mode,unsigned scale,const uint32_t *pixels,uint32
 static int run_all(Ge *ge, const uint32_t **pixels, uint32_t *stride) {
     unsigned failed = 0;
     for (unsigned s=1; s<=2; ++s) for (unsigned c=0; c<CASES; ++c) {
+        /* The suite takes minutes without a button press. Without this an
+         * idle console stopped it partway, about 12 seconds in. */
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
         int rc = render(ge, c, s, REPEAT, pixels, stride);
         failed += rc != 0 || mismatches != 0;
     }
