@@ -1429,11 +1429,12 @@ impl Visitor<'_> {
                 // and drops the rest (ppsspp-ref Software/Rasterizer.cpp,
                 // minz and maxz). Depth is linear in screen space, as every
                 // value the GE interpolates is, so cutting the triangle at
-                // the two planes leaves exactly those fragments.
+                // the two planes leaves exactly those fragments. Through mode has
+                // no range (FuncId.cpp, applyDepthRange).
                 let mut polygon=[Vertex::default();8];
                 polygon[..3].copy_from_slice(tri);
                 let mut count=3usize;
-                if !clear {
+                if !clear && transform.is_some() {
                     for (depth,above) in [(low,true),(high,false)] {
                         let mut next=[Vertex::default();8];
                         count=cut_depth(&polygon[..count],depth,above,&mut next);
@@ -1740,6 +1741,23 @@ mod tests {
         let whole = outcome(&[]);
         assert_eq!(whole, [(6u32, 0u32), (6, 0x0400_0000)]);
         assert_eq!(outcome(&[11]), whole);
+    }
+
+    /// Games draw their displays in through mode at the depth that is
+    /// nearest, with the range their 3D scene left behind still set.
+    #[test]
+    fn the_depth_range_does_not_cut_through_mode_triangles() {
+        let mut r = Rig::new();
+        let mut ge = Ge::new();
+        r.words(0, &[0x1008_0000, 0x0100_0400, 0x1280_011c, 0x1600_0000 | (271<<10) | 479,
+            0x9d00_0200, 0xd200_0003, 0xe900_00ff, 0xd500_0000 | (271<<10) | 479,
+            0xd600_0000, 0xd700_7fff, 0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+        // Colour and position, the depth the farthest from the range.
+        r.words(1024, &[0xffff_ffff, 0, 0xffff, 0xffff_ffff, 16, 0xffff, 0xffff_ffff, 16<<16, 0xffff]);
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        assert_eq!(r.run(&mut ge, 0, 100), 0);
+        assert_eq!(r.draws.len(), 3);
+        assert!(r.draws.iter().all(|v| v.z == 1.0));
     }
 
     #[test]
