@@ -25,7 +25,7 @@ static int displayed;
 static uint32_t *readback;
 /* Memory for the buffers a list draws into besides the frame's own. */
 static uint8_t *pool;
-static unsigned pool_used, pool_size;
+static unsigned pool_size;
 static const uint32_t *scene(void *, const GeSurface *, int, uint32_t *);
 static unsigned back;
 static volatile uint32_t *completion;
@@ -123,9 +123,10 @@ int gpu_init(void) {
     unsigned arena_size = 16*1024*1024;
     void *arena = alloc("ge-upload", arena_size, 0, NULL);
     completion = alloc("ge-completion", 4096, 0, NULL);
-    /* Room for the buffers a list draws into besides the frame's own: three
-     * of 512 by 272 at twice the resolution, with depth and stencil. */
-    pool_size = 14*1024*1024;
+    /* Room for the buffers a list draws into besides the frame's own: a slot
+     * each for three of 512 by 272 at twice the resolution, with depth and
+     * stencil. */
+    pool_size = 18*1024*1024;
     pool = alloc("ge-buffers", pool_size, 4, NULL);
     readback = alloc("ge-readback", 960*544*4, 0, NULL);
     if (memory_error) return memory_error;
@@ -141,6 +142,9 @@ int gpu_init(void) {
  * a frame that draws into the same buffers as the last allocates nothing. */
 static struct Buffer {
     uint32_t address, stride, height, pitch;
+    /* Which part of the pool the buffer's pixels are in, and when a draw
+     * last wanted it. */
+    unsigned slot, wanted;
     SceGxmRenderTarget *target;
     SceGxmColorSurface color;
     SceGxmDepthStencilSurface depth;
@@ -149,34 +153,42 @@ static struct Buffer {
  * whether the frame's own buffer has been bound yet this frame. The buffers a
  * list draws into besides that one outlive the frame, so a frame that draws
  * into the same ones allocates nothing. */
-static unsigned buffer_count, open_buffer;
+static unsigned buffer_count, open_buffer, buffer_clock;
 static int own_bound;
 /* The resolution the held buffers were made for: they are surfaces of that
  * size, so a frame at another resolution starts again. */
 static unsigned buffer_scale;
 static unsigned scene_scale;
 
-static void *pool_alloc(unsigned bytes) {
-    bytes = (bytes + 255) & ~255u;
-    if (!pool || bytes > pool_size - pool_used) return NULL;
-    void *p = pool + pool_used;
-    pool_used += bytes;
-    return p;
-}
+/* Each buffer besides the frame's own has a slot of the pool to itself, so a
+ * slot can be given to another buffer when the list wants more of them than
+ * there are slots: the one whose buffer was wanted longest ago. */
+#define SLOTS (sizeof(buffers)/sizeof(buffers[0]) - 1)
 
-/* The buffer a draw wants, made if the pool has room for it. */
+/* The buffer a draw wants, made or remade if a slot can hold it. */
 static struct Buffer *buffer_for(const GeSurface *want, unsigned scale) {
     for (unsigned i = 0; i < buffer_count; ++i)
         if (buffers[i].address == want->address && buffers[i].stride == want->stride &&
-            buffers[i].height >= want->height) return &buffers[i];
-    if (buffer_count == sizeof(buffers)/sizeof(buffers[0])) return NULL;
-    struct Buffer *b = &buffers[buffer_count];
+            buffers[i].height >= want->height) { buffers[i].wanted = ++buffer_clock; return &buffers[i]; }
+    struct Buffer *b = NULL;
+    if (buffer_count < sizeof(buffers)/sizeof(buffers[0])) b = &buffers[buffer_count];
+    else {
+        /* Every slot is taken; the open scene's own buffer stays. */
+        for (unsigned i = 1; i < buffer_count; ++i)
+            if (i != open_buffer-1 && (!b || buffers[i].wanted < b->wanted)) b = &buffers[i];
+        if (!b) return NULL;
+        if (b->target) sceGxmDestroyRenderTarget(b->target);
+        unsigned slot = b->slot;
+        memset(b, 0, sizeof *b);
+        b->slot = slot;
+    }
     unsigned w = want->width*scale, h = want->height*scale, stride = want->stride*scale;
     if (!w || !h || !stride) return NULL;
-    void *color = pool_alloc(stride*h*4);
-    void *depth = pool_alloc(stride*h*4);
-    void *stencil = pool_alloc(stride*h);
-    if (!color || !depth || !stencil) return NULL;
+    if (!b->slot) b->slot = (unsigned)(b - buffers);
+    unsigned room = pool_size/SLOTS;
+    uint8_t *memory = pool ? pool + (b->slot - 1)*room : NULL;
+    if (!memory || (uint64_t)stride*h*9 > room) return NULL;
+    void *color = memory, *depth = memory + stride*h*4, *stencil = memory + stride*h*8;
     SceGxmRenderTargetParams rp = {.width=w, .height=h, .scenesPerFrame=1, .driverMemBlock=-1,
         .multisampleMode=SCE_GXM_MULTISAMPLE_NONE};
     if (sceGxmCreateRenderTarget(&rp, &b->target)) return NULL;
@@ -189,7 +201,8 @@ static struct Buffer *buffer_for(const GeSurface *want, unsigned scale) {
     sceGxmDepthStencilSurfaceSetForceLoadMode(&b->depth, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
     sceGxmDepthStencilSurfaceSetForceStoreMode(&b->depth, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
     b->address = want->address; b->stride = want->stride; b->height = want->height; b->pitch = stride;
-    buffer_count++;
+    b->wanted = ++buffer_clock;
+    if (b == &buffers[buffer_count]) buffer_count++;
     return b;
 }
 
@@ -242,7 +255,7 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, c
         for (unsigned b = 1; b < buffer_count; ++b)
             if (buffers[b].target) sceGxmDestroyRenderTarget(buffers[b].target);
         memset(buffers, 0, sizeof buffers);
-        buffer_count = 0; pool_used = 0; buffer_scale = scale;
+        buffer_count = 0; buffer_scale = scale;
     }
     ge_gxm_recycle(backend);
     CALL(sceGxmBeginScene(ctx, 0, targets[i].target, NULL, NULL, targets[i].sync, &targets[i].color, &targets[i].depth));

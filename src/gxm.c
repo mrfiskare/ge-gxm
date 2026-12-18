@@ -233,11 +233,33 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         g->target = r->target;
         int began = ge_gxm_begin(g, g->scale);
         if (began) return began;
+        /* The scene that ended has been waited for, so everything it drew
+         * from is free: the next scene starts with the whole arena. */
+        g->used = INDEX_BYTES + LIMIT_BYTES;
+        g->texture_bytes = 0;
     }
     uint32_t bytes = count * sizeof(*vertices);
-    if (count > INDEX_COUNT || bytes > g->bytes - g->used) return -6;
-    void *start = g->arena + g->used;
+    if (count > INDEX_COUNT) return -47;
     unsigned advanced=r->shader==1 || r->shader==3;
+    unsigned textured = (r->texture || r->source.address) && (r->color_write || advanced);
+    /* The arena holds a scene's vertices and textures until it is rendered.
+     * When it fills, the scene ends and another begins on the same buffer,
+     * which keeps what it holds, and the arena starts again: everything the
+     * ended scene drew from has been rendered, so none of it is needed. */
+    uint32_t wanted = bytes + 16;
+    if (!r->source.address && (textured || advanced))
+        wanted += (textured ? r->texture_width*r->texture_height : 8) * 4;
+    if (wanted > g->bytes - g->used) {
+        uint32_t pitch = 0;
+        if (!g->scene || !g->scene(g->scene_user, &g->target, 1, &pitch)) return -48;
+        int began = ge_gxm_begin(g, g->scale);
+        if (began) return began;
+        g->used = INDEX_BYTES + LIMIT_BYTES;
+        g->texture_bytes = 0;
+        g->last_texture = NULL;
+        if (wanted > g->bytes - g->used) return -6;
+    }
+    void *start = g->arena + g->used;
     /* A draw that samples the buffer it draws into reads the pixels the
      * backend has drawn, which are the target's own resolution rather than
      * the PSP's: the texture is that much bigger, and so is every size the
@@ -254,7 +276,6 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         }
     } else memcpy(start, vertices, bytes);
     g->used += bytes;
-    unsigned textured = (r->texture || r->source.address) && (r->color_write || advanced);
     unsigned vs = r->shader==3 ? 3 : advanced ? 2 : textured;
     unsigned fragment = advanced ? 4+r->frame_read : r->frame_read ? 3 : !r->color_write ? 0 : textured ? 2 : 1;
     if (r->shader==2 && r->color_write) fragment=6;

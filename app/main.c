@@ -420,6 +420,7 @@ static const uint8_t *guest(void *p, uint32_t address, uint32_t size) {
     return (const uint8_t *)ram + (address-RAM);
 }
 
+static uint8_t *guest_write(void *p, uint32_t address, uint32_t size);
 static int external_probes(Ge *ge) {
     SceUID f=sceIoOpen("ux0:data/gegpu0001.probes",SCE_O_RDONLY,0);
     if (f<0) return 0;
@@ -441,8 +442,10 @@ static int external_probes(Ge *ge) {
             !header[1] || !header[2] || header[2]>272 || count==512 ||
             sceIoRead(f,probe_memory,header[1])!=(int)header[1]) { failed++; break; }
         probe_size=header[1];
-        vram_held=0;
-        if (recorded && header[4]) {
+        /* A recorded job reads video memory whether or not the recording
+         * holds any of it, as PPSSPP's own replay does. */
+        vram_held=recorded;
+        if (recorded) {
             memset(vram_memory,0,sizeof(vram_memory));
             for (unsigned left=header[4]; left>=8; ) {
                 uint32_t chunk[2];
@@ -471,7 +474,7 @@ static int external_probes(Ge *ge) {
         int rc=ge_start(ge,RAM);
         const uint32_t *pixels=NULL;
         uint32_t stride=0,crc=~0u;
-        if (!rc) rc=gpu_render(ge,1,guest,NULL,NULL,&pixels,&stride);
+        if (!rc) rc=gpu_render(ge,1,guest,guest_write,NULL,&pixels,&stride);
         if (!rc) for (unsigned y=0;y<header[2];y++) {
             const uint8_t *src=(const uint8_t *)(pixels+y*stride);
             for (unsigned i=0;i<480*4;i++) crc=table[(crc^src[i])&255]^(crc>>8);
@@ -499,7 +502,9 @@ static int external_probes(Ge *ge) {
     return failed || !count ? -9 : 0;
 }
 static uint8_t *guest_write(void *p, uint32_t address, uint32_t size) {
-    if (address < RAM + TRANSFER) return NULL;
+    /* A recorded job owns all the memory it holds; a fixture keeps its list
+     * and vertices out of reach of a transfer. */
+    if (!probe_size && address < RAM + TRANSFER) return NULL;
     return (uint8_t *)guest(p, address, size);
 }
 
