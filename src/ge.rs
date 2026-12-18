@@ -295,7 +295,7 @@ impl Textures {
 impl Drop for Textures {
     fn drop(&mut self) { unsafe { free(self.pixels.cast()); free(self.raw.cast()); } }
 }
-pub struct Ge { state: GeState, list: DisplayList, active: bool, fault: u32, stage: u32, textures: Textures }
+pub struct Ge { state: GeState, list: DisplayList, active: bool, fault: u32, stage: u32, textures: Textures, kept: Kept }
 
 #[no_mangle]
 pub extern "C" fn ge_create() -> *mut Ge {
@@ -307,7 +307,7 @@ pub extern "C" fn ge_create() -> *mut Ge {
 }
 impl Ge {
     const fn new() -> Self {
-        Self { state: GeState::new(), list: DisplayList::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new() }
+        Self { state: GeState::new(), list: DisplayList::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE }
     }
 }
 #[no_mangle]
@@ -328,6 +328,7 @@ pub unsafe extern "C" fn ge_start(ge: *mut Ge, pc: u32) -> i32 {
     let Some(ge) = ge.as_mut() else { return -1 };
     if ge.active || physical(pc) == 0 || pc & 3 != 0 { return -1; }
     ge.list = DisplayList::new(0, pc, 0);
+    ge.kept = Kept::NONE;
     ge.active = true;
     ge.fault = 0;
     0
@@ -462,6 +463,11 @@ impl Side {
 }
 
 struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, stopped: &'a core::cell::Cell<bool>, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
+    kept: &'a mut Kept }
+
+/// What one draw of a list leaves for a later one, which a stall or a spent
+/// budget between them must not lose.
+struct Kept {
     /// The buffers the list has drawn into, for a draw that samples one.
     drawn: [Surface;8],
     drawn_count: usize,
@@ -470,7 +476,12 @@ struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_
     /// Vertices given as registers rather than read from memory, the kind of
     /// primitive they build and the state its first command asked for
     /// (ppsspp-ref GPUCommon.cpp Execute_ImmVertexAlphaPrim).
-    immediate: ([Vertex;128], usize, u32, u32) }
+    immediate: ([Vertex;128], usize, u32, u32),
+}
+impl Kept {
+    const NONE: Self = Self { drawn: [Surface { address:0, stride:0, format:0, width:0, height:0, depth:0 };8], drawn_count: 0, previous_prim: 0,
+        immediate: ([Vertex { x:0.0, y:0.0, z:0.0, rgba:0, u:0.0, v:0.0, w:0.0, fog:0.0, q:0.0 };128],0,8,0) };
+}
 
 // Unsupported opcodes are faults even if their payload is zero. The only
 // exception is known enable bits, for which disabling the feature is valid.
@@ -583,7 +594,7 @@ impl Visitor<'_> {
             fog: (ge.register(0xf8) & 0xff) as f32 / 255.0,
             q: 0.0,
         };
-        let (held, count, kind, flags) = &mut self.immediate;
+        let (held, count, kind, flags) = &mut self.kept.immediate;
         if *count < held.len() { held[*count] = vertex; }
         *count += 1;
         if prim != 7 { (*kind, *flags) = (prim, word & 0x00ff_f800); }
@@ -593,7 +604,7 @@ impl Visitor<'_> {
             const WHEN: [usize;8] = [1,2,0,3,0,0,2,0];
             if *count == WHEN[*kind as usize] { self.flush_immediate(ge, mem)?; }
         }
-        if self.immediate.1 >= self.immediate.0.len() { return Err(-30); }
+        if self.kept.immediate.1 >= self.kept.immediate.0.len() { return Err(-30); }
         Ok(())
     }
 
@@ -602,9 +613,9 @@ impl Visitor<'_> {
     /// the list is in: the GE draws with the command's own flags, which this
     /// does not override.
     fn flush_immediate(&mut self, ge: &GeState, mem: &mut impl PspMemory) -> Result<(),i32> {
-        let (held, count, kind, flags) = self.immediate;
-        self.immediate.1 = 0;
-        self.immediate.2 = 8;
+        let (held, count, kind, flags) = self.kept.immediate;
+        self.kept.immediate.1 = 0;
+        self.kept.immediate.2 = 8;
         if count == 0 || kind >= 8 { return Ok(()) }
         let needed = (flags & 0x0020_0000 != 0) == ge.is_texture_enabled()
             && (flags & 0x0004_0000 != 0) == (ge.register(0x50) != 0)
@@ -862,7 +873,7 @@ impl Visitor<'_> {
         // rest; the eighth value keeps the kind the list drew last, points
         // if it has drawn none (ppsspp-ref GPUCommon.cpp Execute_Prim,
         // DrawEngineCommon.cpp SubmitPrim).
-        let prim = match (data >> 16) & 7 { 7 => self.previous_prim, p => { self.previous_prim = p; p } };
+        let prim = match (data >> 16) & 7 { 7 => self.kept.previous_prim, p => { self.kept.previous_prim = p; p } };
         let (step, per) = match prim { 0|2 => (1,6), 1 => (2,6), 3 => (3, 3), 4|5 => (1,3), _ => (2, 6) };
         let groups = if matches!(prim,4|5) { count.saturating_sub(2) } else { count/step };
         let f = ge.vertex_format();
@@ -885,9 +896,9 @@ impl Visitor<'_> {
             width: ge.framebuffer_stride().min((region & 1023) + 1),
             height: (region >> 10) + 1, depth: ge.depth_buffer().0 };
         if target.stride == 0 || target.stride > 1024 || target.height > 1024 { return Err(-45) }
-        if !self.drawn[..self.drawn_count].contains(&target) {
-            *self.drawn.get_mut(self.drawn_count).ok_or(-46)? = target;
-            self.drawn_count += 1;
+        if !self.kept.drawn[..self.kept.drawn_count].contains(&target) {
+            *self.kept.drawn.get_mut(self.kept.drawn_count).ok_or(-46)? = target;
+            self.kept.drawn_count += 1;
         }
         let (left, top, right, bottom) = ge.scissor();
         if left > right || top > bottom { return Ok(0); }
@@ -998,7 +1009,7 @@ impl Visitor<'_> {
         // The buffer this draw samples, if it samples one the list has drawn
         // into; its size is what the buffer holds rather than what the
         // texture declares, so the coordinates below are normalized by it.
-        let frame_source = if textured { frame_texture(ge, &self.drawn[..self.drawn_count]) } else { None };
+        let frame_source = if textured { frame_texture(ge, &self.kept.drawn[..self.kept.drawn_count]) } else { None };
         let declared = {
             let size = ge.register(0xb8);
             (1u32 << (size & 15), 1u32 << (size >> 8))
@@ -1627,7 +1638,7 @@ pub unsafe extern "C" fn ge_run_memory(ge: *mut Ge, stall: u32, budget: u32, rea
     if !ge.active || budget == 0 || stall & 3 != 0 { return -1; }
     let stopped = core::cell::Cell::new(false);
     let mut memory = Memory { read, user, stopped: &stopped };
-    let mut visitor = Visitor { draw, read, write, user, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, drawn: [Surface::default();8], drawn_count: 0, previous_prim: 0, immediate: ([Vertex::default();128],0,8,0) };
+    let mut visitor = Visitor { draw, read, write, user, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept };
     ge.list.set_stall(stall);
     let result = walk(&mut ge.list, &mut ge.state, &mut memory, &mut visitor, budget, &mut 0);
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }
@@ -1692,6 +1703,43 @@ mod tests {
         assert_eq!(ge.state.register(0x55), 0);
         assert_eq!(r.run(&mut ge, 0, 100), 0);
         assert_eq!(ge.state.register(0x55), 0xabcdef);
+    }
+
+    /// A stall splits a list anywhere, so what one run leaves for the next
+    /// draw has to survive it: the buffers drawn so far, which a texture may
+    /// name, and the kind of primitive a later draw can continue.
+    #[test]
+    fn a_stall_keeps_the_drawn_buffers_and_the_last_primitive() {
+        extern "C" fn record(p: *mut c_void, _: *const Vertex, n: u32, r: *const Raster) -> i32 {
+            unsafe { (&mut *p.cast::<(Rig,Vec<(u32,u32)>)>()).1.push((n,(*r).source.address)); }
+            0
+        }
+        extern "C" fn read_pair(p: *mut c_void, addr: u32, n: u32) -> *const u8 {
+            read(unsafe { core::ptr::addr_of_mut!((*p.cast::<(Rig,Vec<(u32,u32)>)>()).0) }.cast(), addr, n)
+        }
+        let list = [0x1008_0000, 0x0100_0400, 0x1280_011e, 0x1600_0000 | (271<<10) | 479,
+            0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0xe900_00ff, 0xd400_0000, 0xd500_0000 | (271<<10) | 479,
+            0x0406_0002,
+            // Another buffer, textured with the first, through the kept kind.
+            0x9c08_8000, 0xa000_0000, 0xa804_0200, 0xa100_0003, 0xb800_0808, 0xc300_0003, 0x1e00_0001,
+            0x0100_0400, 0x0407_0002, 0x0f00_0000, 0x0c00_0000];
+        let outcome = |stalls: &[u32]| {
+            let mut pair = (Rig::new(), Vec::new());
+            let mut ge = Ge::new();
+            pair.0.words(0, &list);
+            // Texture coordinates, colour and position, sixteen bits each.
+            pair.0.words(1024, &[0, 0xffff_ffff, 0, 0, 0x0040_0040, 0xffff_ffff, 0x0040_0040, 0]);
+            assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+            let user = (&mut pair as *mut (Rig,Vec<(u32,u32)>)).cast();
+            for &stall in stalls {
+                assert_eq!(unsafe { ge_run(&mut ge, BASE + 4*stall, 100, Some(read_pair), Some(record), user) }, 1);
+            }
+            assert_eq!(unsafe { ge_run(&mut ge, 0, 100, Some(read_pair), Some(record), user) }, 0);
+            pair.1
+        };
+        let whole = outcome(&[]);
+        assert_eq!(whole, [(6u32, 0u32), (6, 0x0400_0000)]);
+        assert_eq!(outcome(&[11]), whole);
     }
 
     #[test]
