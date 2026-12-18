@@ -624,8 +624,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         memcpy(pixel,r->pixel,sizeof(pixel));
         pixel[12][1]=1.0f/g->scale;
         unsigned factor=feedback?feedback:1;
-        pixel[0][0]=(feedback?r->pixel[0][0]:textured?r->texture_width:8)*factor;
-        pixel[0][1]=(feedback?r->pixel[0][1]:textured?r->texture_height:1)*factor;
+        pixel[0][0]=(feedback||(textured&&r->texture_levels==1)?r->pixel[0][0]:textured?r->texture_width:8)*factor;
+        pixel[0][1]=(feedback||(textured&&r->texture_levels==1)?r->pixel[0][1]:textured?r->texture_height:1)*factor;
         /* A draw that wants exactly the uniforms the last one wanted keeps
          * them: reserving a buffer means filling all of it again. */
         if (!g->state.pixels || memcmp(g->state.pixel,pixel,sizeof(pixel))) {

@@ -35,7 +35,8 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer", "textured colour test", "textured line", "textured point", "indexed patch", "skinned patch", "texture matrix uv", "shade mapped uv", "projective texture matrix",
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
-    "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode"};
+    "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -218,7 +219,7 @@ static void fixture(unsigned mode) {
         vertex(mode==31?75:320,220,0,GREEN); vertex(mode==31?320:75,220,0,GREEN);
         cmd(4, ((mode==31?4:5)<<16)|4);
     }
-    if (mode == 9 || (mode>=33 && mode<=36) || mode==66 || (mode>=92 && mode<=96) || mode==111 || mode==112) {
+    if (mode == 9 || (mode>=33 && mode<=36) || mode==66 || (mode>=92 && mode<=96) || mode==111 || mode==112 || mode==115 || mode==116 || mode==119) {
         static const float world[] = {1,0,0, 0,1,0, 0,0,1, .125f,-.0625f,0};
         static const float view[] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
         static const float proj[] = {.5f,0,0,0, 0,.5f,0,0, 0,0,1,0, 0,0,0,1};
@@ -228,7 +229,47 @@ static void fixture(unsigned mode) {
         cmd(0x3e, 0); for (unsigned i=0; i<16; ++i) cmd_float(0x3f, proj[i]);
         cmd_float(0x42, 256); cmd_float(0x43, 256); cmd_float(0x44, 32767);
         cmd_float(0x45, 80.125f); cmd_float(0x46, 89.125f); cmd_float(0x47, 32768);
-        if (mode==96) {
+        if (mode==115) {
+            /* Separate specular lighting: the highlight is a second colour,
+             * which the GE adds once the texture has replaced the first
+             * (ppsspp-ref Software/Rasterizer.cpp). The light, the normal
+             * and the viewer are on one line, so it has its full strength. */
+            for (unsigned i=0; i<64; ++i) ram[TEXELS/4 + i] = 0xff0000ff;
+            cmd(0xa0, TEXELS); cmd(0xa8, 0x080008); cmd(0xb8, 0x0303);
+            cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
+            cmd(0x12, 0x1fc); cmd(0x17, 1); cmd(0x18, 1); cmd(0x5e, 1); cmd(0x5f, 1);
+            cmd_float(0x65, 1); cmd(0x91, 0xffffff); cmd(0x57, 0x00ff00); cmd_float(0x5b, 1);
+            static const unsigned char corner[] = {0,0, 1,0, 0,1, 1,0, 1,1, 0,1};
+            for (unsigned i=0;i<6;i++) {
+                float fields[] = {0, 0, 1, corner[2*i], corner[2*i+1], 0};
+                ram[cursor++] = 0xffffffff;
+                memcpy(ram + cursor, fields, sizeof(fields));
+                cursor += 6;
+            }
+            cmd(0x04, 3 << 16 | 6);
+        } else if (mode==116) {
+            /* Where the third coordinate a texture matrix gives is not
+             * positive the GE samples the last texel (ppsspp-ref
+             * Software/Rasterizer.cpp). Here it is minus one all over. */
+            for (unsigned ty=0; ty<4; ++ty) for (unsigned tx=0; tx<4; ++tx)
+                ram[TEXELS/4 + ty*4 + tx] = 0xff000000 | tex_colors[(tx>=2) + 2*(ty>=2)];
+            cmd(0xa0, TEXELS); cmd(0xa8, 0x080004); cmd(0xb8, 0x0202);
+            cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
+            cmd(0xc0, 1);
+            static const float tgen[] = {1,0,0, 0,1,0, 0,0,0, 0,0,-1};
+            cmd(0x40, 0); for (unsigned i=0;i<12;i++) cmd_float(0x41, tgen[i]);
+            static const unsigned char corner[] = {0,0, 1,0, 0,1, 1,0, 1,1, 0,1};
+            for (unsigned i=0;i<6;i++) vertex_float(corner[2*i], corner[2*i+1], 0, 0xffffffff);
+            cmd(0x04, 3 << 16 | 6);
+        } else if (mode==119) {
+            /* A clear whose vertices go through the matrices like any
+             * other draw's. */
+            static const unsigned char corner[] = {0,0, 1,0, 0,1, 1,0, 1,1, 0,1};
+            cmd(0xd3, 0x501);
+            for (unsigned i=0;i<6;i++) vertex_float(corner[2*i], corner[2*i+1], 0, GREEN);
+            cmd(0x04, 3 << 16 | 6);
+            cmd(0xd3, 0);
+        } else if (mode==96) {
             /* A projective texture matrix: the GE divides the coordinates it
              * generates by the third one, per pixel, so u walks the texture
              * unevenly across an evenly spaced quad (ppsspp-ref
@@ -418,6 +459,59 @@ static void fixture(unsigned mode) {
             cmd(0xf2, 10000); cmd(0xf6, GREEN & 0xffffff);
             cmd(0xf7, (i ? 7u : 3u) << 8 | 255);
         }
+    }
+    if (mode==117) {
+        /* A drawn buffer read as a texture that repeats twice each way. */
+        cmd(0x9c, 0x88000);
+        rect(0,0,64,64,10000,RED); rect(0,0,32,64,10000,GREEN);
+        cmd(0x9c, 0);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, 0x88000); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0606);
+        cmd(0xc3, 3); cmd(0xc7, 0); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        ram[cursor++] = 0; vertex(64, 64, 10000, 0xffffffff);
+        ram[cursor++] = 128<<16 | 128; vertex(320, 192, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
+    if (mode==118) {
+        /* A format without texture coordinates takes the last ones any draw
+         * read, here an untextured one's last vertex (ppsspp-ref
+         * TransformUnit::ReadVertex). */
+        for (unsigned y=0; y<8; ++y) for (unsigned x=0; x<8; ++x)
+            ram[TEXELS/4 + y*8 + x] = 0xff000000 | tex_colors[(x>=4) + 2*(y>=4)];
+        cmd(0xa0, TEXELS); cmd(0xa8, 0x080008); cmd(0xb8, 0x0303);
+        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103); cmd(0xcb, 0);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        ram[cursor++] = 1<<16 | 1; vertex(0, 0, 10000, BLUE);
+        ram[cursor++] = 6<<16 | 1; vertex(8, 8, 10000, BLUE);
+        cmd(0x04, 6 << 16 | 2);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4); cmd(0x1e, 1);
+        rect(64, 64, 320, 192, 10000, 0xffffffff);
+    }
+    if (mode==120) {
+        /* The GE addresses 512 texels along a side. A texture that says it
+         * is 1024 tall starts over there (ppsspp-ref Sampler.cpp). Four bits
+         * a texel and rows of sixteen bytes: the top half is one colour and
+         * the bottom the other. */
+        memset((uint8_t *)vram_memory + 0x100000, 0x00, 256*16);
+        memset((uint8_t *)vram_memory + 0x101000, 0x11, 256*16);
+        ram[CLUT/4] = 0xff000000 | RED; ram[CLUT/4+1] = 0xff000000 | GREEN;
+        cmd(0xb0, CLUT); cmd(0xb1, 0x080000); cmd(0xc5, 0xff03); cmd(0xc4, 1);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, 0x100000); cmd(0xa8, 0x040000 | 32); cmd(0xb8, 0x0a05);
+        cmd(0xc3, 4); cmd(0xc7, 0); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        ram[cursor++] = 0; vertex(64, 8, 10000, 0xffffffff);
+        ram[cursor++] = 1024<<16 | 32; vertex(320, 264, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
+    if (mode==121) {
+        /* A patch of points on the screen: its vertices are on the screen
+         * too, and take no matrix. */
+        cmd(0x12, 0x800000 | 0x180 | 0x1c); cmd(0x01, cursor*4);
+        cmd(0x36, 0x0808); cmd(0x37, 0);
+        for (unsigned j=0;j<4;j++) for (unsigned i=0;i<4;i++) vertex_float(96+i*64, 81+j*32, 10000, GREEN);
+        cmd(5, 0x404);
     }
     if (mode==85) {
         /* A rectangle whose depth runs across it, with a depth range that
@@ -973,6 +1067,15 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         unsigned cx = 2*px+1, cy = 2*py+1;
         return cx >= 200*scale && cy >= 120*scale && 4*cx + 7*cy <= 3880*scale ? GREEN : BLUE;
     }
+    if (mode==115 || mode==116 || mode==119) {
+        /* The unit square as the matrices and viewport above place it. */
+        unsigned inside = x>=96 && x<224 && y>=81 && y<209;
+        return !inside ? BLUE : mode==115 ? 0x00ffff : mode==116 ? tex_colors[3] : GREEN;
+    }
+    if (mode==117) return x>=64 && x<320 && y>=64 && y<192 ? ((x-64)/2 & 63) < 32 ? GREEN : RED : BLUE;
+    if (mode==118) return x>=64 && x<320 && y>=64 && y<192 ? tex_colors[2] : BLUE;
+    if (mode==120) return x>=64 && x<320 && y>=8 && y<264 ? ((y-8)*4 & 511) < 256 ? RED : GREEN : BLUE;
+    if (mode==121) return x>=96 && x<288 && y>=81 && y<177 ? GREEN : BLUE;
     if (mode==114) return x>=80 && x<336 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==85) return x>=144 && x<272 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==113 && x>=64 && x<320 && y>=64 && y<192) {

@@ -88,13 +88,16 @@ struct Textures {
     /// Counts decodes, so a backend can tell new texels at one address from
     /// the same ones it already holds.
     serial: u32,
+    /// The size the registers give what was decoded last. The GE reads only
+    /// its first 512 texels each way.
+    declared: (u32,u32),
 }
 #[derive(Clone,Copy)]
 struct TextureCacheLine { address:u32, stamp:u32, valid:[u8;16], bytes:[u8;128] }
 impl TextureCacheLine { const EMPTY:Self=Self{address:u32::MAX,stamp:0,valid:[0;16],bytes:[0;128]}; }
 impl Textures {
     const fn new() -> Self { Self { palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
-        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],tick:0,serial:0 } }
+        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],tick:0,serial:0,declared:(1,1) } }
 
     fn flush(&mut self) { self.cache.fill(TextureCacheLine::EMPTY); self.tick=0; }
     fn cache_read(&mut self,address:u32,bytes:&[u8],out:&mut [u8]) {
@@ -129,6 +132,8 @@ impl Textures {
     fn decode(&mut self, ge: &GeState, vram: &mut Vram, host: &Host) -> Result<(u32,u32,u32,*const u8),i32> {
         self.serial = self.serial.wrapping_add(1);
         let mut desc = texture::describe_current_texture(ge);
+        let size = ge.used(0xb8);
+        self.declared = (1<<(size&15), 1<<(size>>8));
         // nativeres_core keeps mip levels behind a menu option; here they are
         // always wanted, slope mode included, and without its native
         // resolution level bias (mode 2).
@@ -156,6 +161,8 @@ impl Textures {
                 if let Some(mip)=texture::describe_levels(ge,&desc) {
                     let level=(detail>>4) as usize;
                     if level+1 < mip.count as usize {
+                        let next=ge.used(0xb8+level as u8);
+                        self.declared=(1<<(next&15),1<<(next>>8));
                         return self.decode_blend(ge,&desc,&mip,level,(detail&15) as u32,vram,host);
                     }
                 }
@@ -169,8 +176,9 @@ impl Textures {
             let width=ge.used(0xa8+level);
             desc.address=(ge.used(0xa0+level)&0xfffff0)|(width&0xf0000)<<8;
             desc.buffer_width=width&0x7ff;
-            desc.width=1<<(size&15);
-            desc.height=1<<(size>>8);
+            self.declared=(1<<(size&15),1<<(size>>8));
+            desc.width=1<<(size&15).min(9);
+            desc.height=1<<(size>>8).min(9);
         }
         let (w,h) = (desc.width as u32,desc.height as u32);
         let len = source_extent(&desc, texture::data_size(&desc).ok_or(-28)?);
@@ -323,7 +331,7 @@ impl Textures {
 impl Drop for Textures {
     fn drop(&mut self) { unsafe { free(self.pixels.cast()); free(self.raw.cast()); } }
 }
-pub struct Ge { state: GeState, list: DisplayList, active: bool, fault: u32, stage: u32, textures: Textures, kept: Kept, vram: Vram }
+pub struct Ge { state: GeState, list: DisplayList, active: bool, fault: u32, stage: u32, textures: Textures, kept: Kept, vram: Vram, carried: Carried }
 
 #[no_mangle]
 pub extern "C" fn ge_create() -> *mut Ge {
@@ -335,7 +343,7 @@ pub extern "C" fn ge_create() -> *mut Ge {
 }
 impl Ge {
     const fn new() -> Self {
-        Self { state: GeState::new(), list: DisplayList::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new() }
+        Self { state: GeState::new(), list: DisplayList::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE }
     }
 }
 #[no_mangle]
@@ -347,7 +355,7 @@ pub unsafe extern "C" fn ge_destroy(ge: *mut Ge) {
 pub unsafe extern "C" fn ge_reset(ge: *mut Ge) {
     if let Some(g) = ge.as_mut() {
         g.state = GeState::new(); g.list = DisplayList::EMPTY; g.active = false; g.fault = 0; g.stage = 0;
-        g.textures.palette.fill(0); g.textures.flush(); g.kept = Kept::NONE; g.vram = Vram::new();
+        g.textures.palette.fill(0); g.textures.flush(); g.kept = Kept::NONE; g.vram = Vram::new(); g.carried = Carried::NONE;
     }
 }
 
@@ -403,6 +411,11 @@ fn frame_texture(ge: &GeState, vram: &Vram) -> Option<(usize,Surface,u32,u32,u32
     if address & 0x3f80_0000 != 0x0400_0000 { return None }
     let size = ge.used(0xb8);
     let (w,h) = (1u32<<(size&15), 1u32<<(size>>8));
+    // The GE reads no texel past the 512th of a row or a column: a larger
+    // texture is its first 512, which it repeats.
+    let wrap = ge.used(0xc7);
+    if w>512 && wrap&1==0 || h>512 && wrap&0x100==0 { return None }
+    let (w,h) = (w.min(512),h.min(512));
     let (index,row,column) = vram.sampled(address, ge.used(0xa8)&0x7ff, ge.used(0xc3), w, h)?;
     let buffer = vram.surface(index);
     // A texture reaching past the buffer is drawn from what the buffer
@@ -473,7 +486,9 @@ impl Side {
 }
 
 struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, host: Host, vram: &'a mut Vram, stopped: &'a core::cell::Cell<bool>, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
-    kept: &'a mut Kept }
+    kept: &'a mut Kept, carried: &'a mut Carried,
+    /// Whether the normals drawn now are a patch's own.
+    generated_normals: bool }
 
 /// What one draw of a list leaves for a later one, which a stall or a spent
 /// budget between them must not lose.
@@ -522,7 +537,21 @@ fn used_bits(opcode: u8) -> u32 {
 /// A register as the GE reads it: the bits it has a use for.
 pub(crate) trait UsedBits { fn used(&self, opcode: u8) -> u32; }
 impl UsedBits for GeState {
-    fn used(&self, opcode: u8) -> u32 { self.register(opcode) & used_bits(opcode) }
+    fn used(&self, opcode: u8) -> u32 {
+        let v = self.register(opcode) & used_bits(opcode);
+        // Values past the last the GE defines act as another (ppsspp-ref
+        // Software/DrawPixel.cpp, Sampler.cpp, GPUState.h).
+        match opcode {
+            // A factor past the fixed colour is the fixed colour.
+            0xdf => v & 0x700 | (v & 15).min(10) | (v >> 4 & 15).min(10) << 4,
+            // A stencil operation past the last keeps.
+            0xdd => [0,8,16].into_iter().fold(0, |out, at| out | if v >> at & 7 > 5 { 0 } else { v & 7 << at }),
+            0xc8 if v & 3 == 3 => v & !2,
+            0xc0 if v & 3 == 3 => v & !3,
+            0x37 if v == 3 => 0,
+            _ => v,
+        }
+    }
 }
 
 // Unsupported opcodes are faults even if their payload is zero. The only
@@ -536,18 +565,16 @@ fn check(c: Command) -> bool {
         op::VERTEX_TYPE => d & !0x9d_dfff == 0 && !matches!((d >> 2) & 7, 1..=3),
         op::BEZIER | op::SPLINE => true,
         0x36 => d & !0x7f7f == 0,
-        0x37 => d<=2,
+        0x37 => true,
         0x38 | 0x51 | 0x17..=0x1b => d <= 1,
         // The number may lie past a matrix's end: what is written there is
         // ignored, and a saved context holds the number just past it.
         0x2a | 0x3a | 0x3c | 0x3e | 0x40 => true,
-        0x2c..=0x33 => nativeres_core::ge_state::float24(d).is_finite(),
-        0x2b | 0x5b | 0x63..=0x8e => nativeres_core::ge_state::float24(d).is_finite(),
+        0x2b..=0x33 | 0x5b | 0x63..=0x8e => true,
         0x53 => d <= 7,
         0x54 | 0x56 | 0x57 | 0x5c | 0x8f..=0x9a => true,
         0x5d => d <= 255,
-        0x5e => d == 0,
-        0x5f..=0x62 => d & !0x303 == 0 && d>>8 <= 2 && d&3 <= 2,
+        0x5e..=0x62 => true,
         // The region a list draws in starts at its buffer's own corner; the
         // GE's scissor, not the region, moves the part that is drawn.
         0x15 => d == 0,
@@ -557,7 +584,10 @@ fn check(c: Command) -> bool {
         0x1c => d<=1,
         0x25 => d<=1,
         0x20 | 0x28 => d<=1,
-        0x26 => d == 0,
+        // Patch culling shows no effect on a PSP: PPSSPP ignores it, and the
+        // recorded frames that set it match a PSP's pixels without it. 0xfe
+        // is a command the GE has no use for.
+        0x26 | 0xfe => true,
         0xe6 => d <= 15,
         0x1f => d<=1,
         0xcd..=0xcf => true,
@@ -567,39 +597,38 @@ fn check(c: Command) -> bool {
         0xdb => d&0xf8==0,
         0x1e | 0x21 | 0x23 | 0x24 | 0xe7 => d <= 1,
         0x50 => d <= 1,
-        0x3b | 0x3d | 0x3f | 0x41..=0x4b => nativeres_core::ge_state::float24(d).is_finite(),
+        0x3b | 0x3d | 0x3f | 0x41..=0x4b => true,
         0x4c | 0x4d => d <= 0xffff,
         0x55 => true,
         0x58 => d <= 255,
         // The draw and depth buffers are the caller's surfaces wherever a
         // list puts them, however many it moves between.
         0x9c | 0x9e => true,
-        0x9d | 0x9f => d & 0x7ff <= 1024 && d & 0x7ff != 0 && d & 7 == 0,
+        0x9d | 0x9f => true,
         0xd2 => d <= 3,
         0xd3 => true,
         0xdc => d & 0xf8 == 0,
-        0xdd => (0..3).all(|i| (d >> (8*i)) & 255 <= 5),
+        0xdd => true,
         0xde => d <= 7,
-        0xdf => d & 15 <= 10 && (d>>4)&15 <= 10 && d>>8 <= 5,
+        0xdf => true,
         0xe0..=0xe5 => true,
         0xe8 => true,
         0xe9 => d <= 255,
         0xa0..=0xa7 | 0xb0 | 0xb1 | 0xc4 | 0xc5 => true,
         0xa8..=0xaf => d & !0xff07ff == 0,
-        0xb8..=0xbf => d & !0x0f0f == 0 && d & 15 <= 9 && d >> 8 <= 9,
+        0xb8..=0xbf => true,
         // Texture coordinate generation: the modes the GE has, with the
         // source of mode 1 or the lights of mode 2.
-        0xc0 => d & !0x303 == 0 && d & 3 != 3,
+        0xc0 => true,
         0xc1 => d & !0x303 == 0,
         0xc2 => d & !0x70101 == 0,
         0xc3 => d <= 10,
         0xc6 => d&7<=7,
-        0xc8 => d & 0xffff <= 2,
-        0xd0 => nativeres_core::ge_state::float24(d).is_finite(),
+        0xc8 | 0xd0 => true,
         // Vertices given as registers: screen coordinates, texture
         // coordinates, colour, fog and the draw itself.
         0xf0..=0xf2 | 0xf6 | 0xf7 | 0xf8 | 0xf9 => true,
-        0xf3..=0xf5 => nativeres_core::ge_state::float24(d).is_finite(),
+        0xf3..=0xf5 => true,
         0xc7 => d & !0x101 == 0,
         0xc9 => d & !0x10107 == 0,
         0xca => true,
@@ -651,9 +680,8 @@ impl Visitor<'_> {
     }
 
     /// Draws the immediate vertices gathered so far, if they make a
-    /// primitive. The state its first command asked for has to be the state
-    /// the list is in: the GE draws with the command's own flags, which this
-    /// does not override.
+    /// primitive, with the state its first command asked for (ppsspp-ref
+    /// GPUCommon::FlushImm).
     fn flush_immediate(&mut self, ge: &GeState, mem: &mut impl PspMemory) -> Result<(),i32> {
         let (held, count, kind, flags) = self.kept.immediate;
         self.kept.immediate.1 = 0;
@@ -664,8 +692,17 @@ impl Visitor<'_> {
             && (flags & 0x0008_0000 != 0) == (ge.used(0x1d) != 0)
             && (flags & 0x0010_0000 != 0) == (ge.used(0x9b) != 0)
             && (flags & 0x0080_0000 != 0) == (ge.used(0x20) != 0)
-            && (flags & 0x0800 != 0) == (ge.used(0x21) != 0);
-        if !needed { return Err(-31) }
+            && (flags & 0x0800 != 0) == (ge.used(0x25) != 0)
+            && (flags & 0x0040_0000 != 0) == (ge.used(0x1f) != 0);
+        let mut own;
+        let ge = if needed { ge } else {
+            own = ge.clone();
+            for (opcode,bit) in [(0x25,0x0800),(0x50,0x4_0000),(0x1d,0x8_0000),(0x1e,0x20_0000),(0x1f,0x40_0000),(0x20,0x80_0000)] {
+                own.set_register(Command(opcode<<24 | (flags&bit!=0) as u32));
+            }
+            own.set_register(Command(0x9b00_0000 | (flags&0x10_0000!=0) as u32));
+            &own
+        };
         let vertices = &held[..count.min(held.len())];
         self.draw(kind << 16 | vertices.len() as u32, ge, mem, Some(vertices)).map(|_| ())
     }
@@ -696,12 +733,111 @@ impl CommandVisitor for Visitor<'_> {
     }
 }
 
+/// What a draw leaves for one whose vertex format has no texture coordinates
+/// or no normal: the ones its last vertex had.
+#[derive(Clone,Copy)]
+struct Carried { texcoord: [f32;2], normal: [f32;3],
+    /// What each component of a zero normal is taken as. The last Bezier
+    /// patch says which way it points (ppsspp-ref
+    /// TransformUnit::NoteBezierPatch).
+    zero_normal: f32 }
+impl Carried { const NONE: Self = Self { texcoord: [0.0;2], normal: [0.0;3], zero_normal: 1.0 }; }
+
+/// A vertex or a control point as the rest of a draw takes it: scaled, morphed
+/// and skinned.
+struct Fetched { position: [f32;3], normal: Option<[f32;3]>, color: Option<u32>, texcoord: [f32;2] }
+
+/// The weights of a format's morph targets.
+fn morph_weights(ge: &GeState, f: nativeres_core::vertex::VertexFormat) -> [f32;8] {
+    let count = f.morph_count() as usize;
+    core::array::from_fn(|i| if i<count { nativeres_core::ge_state::float24(ge.used(0x2c+i as u8)) } else { 0.0 })
+}
+
+/// Vertex `i` of a draw, through its index list if it has one (ppsspp-ref
+/// VertexDecoderCommon.cpp).
+fn fetch(ge: &GeState, mem: &mut impl PspMemory, f: nativeres_core::vertex::VertexFormat, i: u32,
+    weights: &[f32;8], weight_count: usize) -> Result<Fetched, i32> {
+    let idx = match f.index_format() {
+        IndexFormat::None => i,
+        IndexFormat::U8 => u32::from(PspMemory::read_u8(mem, ge.index_address + i).ok_or(-3)?),
+        IndexFormat::U16 => u32::from(PspMemory::read_u16(mem, ge.index_address + 2*i).ok_or(-3)?),
+        IndexFormat::U32 => {
+            let at = ge.index_address + 4*i;
+            u32::from(PspMemory::read_u16(mem, at).ok_or(-3)?) |
+                u32::from(PspMemory::read_u16(mem, at+2).ok_or(-3)?) << 16
+        }
+    };
+    let layout = ge.vertex_layout();
+    let address = idx.checked_mul(layout.size).and_then(|n| ge.vertex_address.checked_add(n)).ok_or(-3)?;
+    let through = f.is_through();
+    let targets = f.morph_count();
+    let mut target = |k: u32| {
+        let at = address.checked_add(k*(layout.size/targets)).ok_or(-3)?;
+        let skew = at&3;
+        let mut words = [0;64];
+        let words = words.get_mut(..((f.bytes_used(layout)+skew+3)/4) as usize).ok_or(-26)?;
+        PspMemory::read_words(mem, at&!3, words).ok_or(-3)?;
+        let bytes = VertexBytes::new(words, skew);
+        Ok::<_,i32>((f.decode_3d(&bytes,layout).ok_or(-3)?, f.decode_normal(&bytes,layout),
+            if through { f.decode(&bytes,layout).map(|v| v.z) } else { None }))
+    };
+    let (mut raw, mut normal, z) = target(0)?;
+    if targets>1 {
+        // The targets' values are summed by weight; a colour is cut to whole
+        // numbers. On the screen only the colour has targets.
+        let mut sum = [0.0f32;12];
+        for k in 0..targets {
+            let (v,n,_) = if k==0 { (raw,normal,None) } else { target(k)? };
+            let n = n.unwrap_or([0.0;3]);
+            let c = v.color.unwrap_or(0).to_le_bytes().map(f32::from);
+            let values = [v.position[0],v.position[1],v.position[2],n[0],n[1],n[2],v.texcoord[0],v.texcoord[1],c[0],c[1],c[2],c[3]];
+            for (sum,v) in sum.iter_mut().zip(values) { *sum += v*weights[k as usize]; }
+        }
+        raw.color = raw.color.map(|_| u32::from_le_bytes([8,9,10,11].map(|i| sum[i] as u8)));
+        if !through {
+            raw.position = [sum[0],sum[1],sum[2]];
+            normal = normal.map(|_| [sum[3],sum[4],sum[5]]);
+            raw.texcoord = [sum[6],sum[7]];
+        }
+    }
+    if through {
+        // A depth is a whole number of 16 bits, and bytes hold no position.
+        let z = z.unwrap_or(0.0);
+        raw.position[2] = if z>0.0 { z.min(65535.0) } else { 0.0 };
+        if f.0>>7 & 3 == 1 { raw.position = [0.0;3]; }
+    } else {
+        raw.position = raw.position.map(|v| v*f.position_scale());
+        raw.texcoord = raw.texcoord.map(|v| v*f.texcoord_scale());
+        if weight_count!=0 {
+            let skin = gelight::skin_matrix(ge,&raw.weights,weight_count);
+            raw.position = gelight::apply43(&skin,raw.position,true);
+            normal = normal.map(|n| gelight::apply43(&skin,n,false));
+        }
+    }
+    Ok(Fetched { position: raw.position, normal, color: raw.color, texcoord: raw.texcoord })
+}
+
+/// Control points past the ones a patch usually has.
+struct Points(*mut patch::ControlPoint);
+impl Points {
+    fn allocate(&mut self, count: usize) -> Option<&mut [patch::ControlPoint]> {
+        let p = unsafe { malloc(count*core::mem::size_of::<patch::ControlPoint>()) }.cast::<patch::ControlPoint>();
+        if p.is_null() { return None }
+        self.0 = p;
+        for i in 0..count { unsafe { p.add(i).write(patch::ControlPoint::ZERO); } }
+        Some(unsafe { slice::from_raw_parts_mut(p,count) })
+    }
+}
+impl Drop for Points { fn drop(&mut self) { unsafe { free(self.0.cast()) } } }
+
 impl Visitor<'_> {
     fn curve(&mut self, command: Command, ge: &GeState, mem: &mut impl PspMemory) -> Result<(),i32> {
-        let surface = patch::Surface::of(command.opcode()==op::SPLINE,command.data(),ge.used(0x36)).ok_or(-37)?;
+        // Fewer than four points along either side draw nothing.
+        let Some(surface) = patch::Surface::of(command.opcode()==op::SPLINE,command.data(),ge.used(0x36)) else { return Ok(()) };
         let count = patch::Surface::point_count(command.data()) as usize;
         let f = ge.vertex_format();
-        if count>patch::MAX_POINTS || f.is_through() || f.morph_count()!=1 { return Err(-38); }
+        if f.0 & 0x180 == 0 { return Ok(()) }
+        let weights = morph_weights(ge, f);
         // A skinned patch is skinned at its control points, which the
         // tessellator then interpolates (ppsspp-ref the vertex decoder,
         // which skins before SubmitCurve sees a point).
@@ -710,39 +846,29 @@ impl Visitor<'_> {
         // points, which the tessellator interpolates like everything else.
         let textured = ge.is_texture_enabled() && f.has_texcoords();
         let sampled = patch::Sampled { normals:ge.used(0x17)!=0,colors:f.has_color(),texcoords:textured,facing:ge.used(0x38)!=0 };
-        let mut points = [patch::ControlPoint::ZERO;patch::MAX_POINTS];
-        for (i,p) in points[..count].iter_mut().enumerate() {
-            // A patch reads its control points through the index list like
-            // any other draw (ppsspp-ref DrawEngineCommon::SubmitCurve,
-            // which converts each point's index).
-            let which = match f.index_format() {
-                IndexFormat::None => i as u32,
-                IndexFormat::U8 => u32::from(PspMemory::read_u8(mem, ge.index_address + i as u32).ok_or(-3)?),
-                IndexFormat::U16 => u32::from(PspMemory::read_u16(mem, ge.index_address + 2*i as u32).ok_or(-3)?),
-                IndexFormat::U32 => {
-                    let at = ge.index_address + 4*i as u32;
-                    u32::from(PspMemory::read_u16(mem, at).ok_or(-3)?) |
-                        u32::from(PspMemory::read_u16(mem, at+2).ok_or(-3)?) << 16
-                }
-            };
-            let addr = ge.vertex_address.checked_add(which*ge.vertex_layout().size).ok_or(-3)?;
-            let v = f.read(mem,addr,ge.vertex_layout()).ok_or(-3)?;
-            let scaled = [v.x,v.y,v.z].map(|a| a*f.position_scale());
-            p.position = if weight_count==0 { scaled } else {
-                gelight::apply43(&gelight::skin_matrix(ge,&v.weights,weight_count),scaled,true)
-            };
-            p.texcoord = [v.u,v.v].map(|a| a*f.texcoord_scale());
-            if !p.position.iter().chain(p.texcoord.iter()).all(|a| a.is_finite()) { return Err(-39); }
+        let mut few = [patch::ControlPoint::ZERO;patch::MAX_POINTS];
+        let mut many = Points(core::ptr::null_mut());
+        let points = if count<=few.len() { &mut few[..count] } else { many.allocate(count).ok_or(-6)? };
+        for (i,p) in points.iter_mut().enumerate() {
+            // A patch reads its control points like a draw its vertices:
+            // through the index list, morphed and skinned (ppsspp-ref
+            // DrawEngineCommon::SubmitCurve).
+            let v = fetch(ge, mem, f, i as u32, &weights, weight_count)?;
+            p.position = v.position;
+            p.texcoord = v.texcoord;
             p.color = v.color.unwrap_or(ge.material_color()).to_le_bytes();
         }
         let mut vertices = [0;patch::TILE_VERTICES*patch::MAX_VERTEX_WORDS];
         let mut indices = [0;patch::TILE_INDICES/2];
         let mut state = ge.clone();
-        state.set_register(Command(0x12000000|patch::curve_format(sampled).0));
+        // The vertices it makes are on the screen if its points were.
+        let format = patch::curve_format(sampled).0 | f.0 & 0x80_0000;
+        state.set_register(Command(0x12000000|format));
         state.vertex_address = patch::VERTEX_BASE;
         state.index_address = patch::INDEX_BASE;
+        self.generated_normals = !f.has_normals();
         for tile in patch::tiles(&surface) {
-            let (n,m) = patch::evaluate(&surface,&points[..count],sampled,&tile,&mut vertices,patch::halves(&mut indices));
+            let (n,m) = patch::evaluate(&surface,points,sampled,&tile,&mut vertices,patch::halves(&mut indices));
             if n!=tile.vertex_count() || m!=tile.index_count() { return Err(-40); }
             let mut elements=m;
             if ge.used(0x37)==1 {
@@ -763,12 +889,23 @@ impl Visitor<'_> {
             }
             let mut view = patch::CurveMemory { inner:mem, vertices:&vertices,indices:&indices };
             if ge.used(0x37)==2 {
-                state.set_register(Command(0x12000000|(patch::curve_format(sampled).0 & !0x1800)));
+                state.set_register(Command(0x12000000|(format & !0x1800)));
                 self.primitive(n as u32,&state,&mut view)?;
             } else {
                 let kind=if ge.used(0x37)==1 {1} else {3};
                 self.primitive(kind<<16|elements as u32,&state,&mut view)?;
             }
+        }
+        self.generated_normals = false;
+        if command.opcode()==op::BEZIER {
+            // Which way its last corner faces is the way zero normals point
+            // from here on.
+            let (across,down) = (surface.points_u as usize, surface.points_v as usize);
+            let at = |u: usize, v: usize| points[v*across+u].position;
+            let (corner, left, up) = (at(across-1,down-1), at(across-2,down-1), at(across-1,down-2));
+            let z = (corner[0]-left[0])*(corner[1]-up[1]) - (corner[1]-left[1])*(corner[0]-up[0]);
+            let z = if ge.used(0x38)!=0 { -z } else { z };
+            self.carried.zero_normal = if z>0.0 { 1.0 } else if z<0.0 { -1.0 } else { 0.0 };
         }
         Ok(())
     }
@@ -955,13 +1092,13 @@ impl Visitor<'_> {
         let (left, top, right, bottom) = ge.scissor();
         // A backend holds no pixels past the buffer's own edge.
         let (right, bottom) = (right.min(target.width as u16 - 1), bottom.min(target.height as u16 - 1));
-        if left > right || top > bottom { return Ok(0); }
+        let hidden = left > right || top > bottom;
+        if hidden && !(f.has_texcoords() || f.has_normals()) { return Ok(0); }
         let clear = ge.is_clear_mode();
         let textured = !clear && ge.is_texture_enabled();
-        let morph_count=f.morph_count();
-        if morph_count>1 && through { return Err(-27); }
-        let morph_weights: [f32;8]=core::array::from_fn(|i| nativeres_core::ge_state::float24(ge.used(0x2c+i as u8)));
-        let blend = !clear && ge.is_blend_enabled();
+        let morph_weights = morph_weights(ge, f);
+        // An equation past the last leaves the source as it is.
+        let blend = !clear && ge.is_blend_enabled() && ge.used(0xdf)>>8 < 6;
         let alpha_test = !clear && ge.used(0x22)!=0;
         let tests = !clear && ((!textured && alpha_test) || ge.used(0x27)!=0);
         use nativeres_core::blend::{stencil,stencil_uniforms,Stencil};
@@ -1034,7 +1171,6 @@ impl Visitor<'_> {
         let second = !clear && ge.used(0x17)!=0 && lighting.as_ref().is_some_and(|l| l.separate_specular);
         let generic = generic || second;
         let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
-        let position_scale = f.position_scale();
         let matrix=transform.as_ref().map(|_| {
             let m=&ge.matrices;
             let rows=|a:&[f32;12]| core::array::from_fn(|r| core::array::from_fn(|c|a[c*3+r]));
@@ -1046,16 +1182,17 @@ impl Visitor<'_> {
             } else {None};
             (combined,view_z)
         });
-        let screen=|c:&ClipVertex| -> Result<Vertex,i32> {
+        let screen=|c:&ClipVertex| -> Vertex {
             let component=|coord,axis:u8| ge_math::viewport(coord,c.w,
                 nativeres_core::ge_state::float24(ge.used(0x42+axis)),
-                nativeres_core::ge_state::float24(ge.used(0x45+axis))).ok_or(-2);
-            let xy=|coord,axis| -> Result<f32,i32> {
-                Ok((ge_math::floor(component(coord,axis)?*16.0)-ge.used(0x4c+axis) as f32)/16.0)
+                nativeres_core::ge_state::float24(ge.used(0x45+axis))).filter(|v| v.is_finite());
+            let xy=|coord,axis| component(coord,axis).map(|v| (ge_math::floor(v*16.0)-ge.used(0x4c+axis) as f32)/16.0);
+            // Where the viewport gives no number the vertex is on no screen.
+            let (Some(x),Some(y),Some(z))=(xy(c.x,0),xy(c.y,1),component(c.z,2)) else {
+                return Vertex { z:-1.0, ..Vertex::default() };
             };
-            let z=component(c.z,2)?;
-            Ok(Vertex {x:xy(c.x,0)?,y:xy(c.y,1)?,z:if ge.used(0x1c)==0 && !(0.0..65536.0).contains(&z) {-1.0} else {z.clamp(0.0,65535.0) as u32 as f32/65535.0},
-                rgba:c.color,u:c.u,v:c.v,w:c.w,fog:c.fog,q:1.0,specular:0})
+            Vertex {x,y,z:if ge.used(0x1c)==0 && !(0.0..65536.0).contains(&z) {-1.0} else {z.clamp(0.0,65535.0) as u32 as f32/65535.0},
+                rgba:c.color,u:c.u,v:c.v,w:c.w,fog:c.fog,q:1.0,specular:0}
         };
         // The buffer this draw samples, if it samples one the list has drawn
         // into; its size is what the buffer holds rather than what the
@@ -1168,6 +1305,10 @@ impl Visitor<'_> {
                             textures.decode(ge,vram,&host)?;
                         raster.texture_levels=levels;
                         raster.texture_serial=textures.serial;
+                        if levels==1 {
+                            raster.pixel[0][0]=textures.declared.0 as f32;
+                            raster.pixel[0][1]=textures.declared.1 as f32;
+                        }
                     }
                 }
             }
@@ -1187,6 +1328,8 @@ impl Visitor<'_> {
                 // the shader has to repeat it.
                 let whole=match frame_source {
                     Some((_,_,_,w,h)) => [tw as f32/w as f32,th as f32/h as f32,0.0,1.0],
+                    None if levels==1 => [textures.declared.0 as f32/raster.texture_width as f32,
+                        textures.declared.1 as f32/raster.texture_height as f32,0.0,0.0],
                     None => [1.0,1.0,0.0,0.0],
                 };
                 let lod=|parts:&[[f32;4];6],gradient:f32| {
@@ -1237,8 +1380,10 @@ impl Visitor<'_> {
             let code = (self.draw)(self.user, v.as_ptr(), v.len() as u32, &raster);
             if code == 0 { Ok(()) } else { Err(if code < 0 { code } else { -5 }) }
         };
-        let layout = ge.vertex_layout();
         stage.set(2);
+        let carried = *self.carried;
+        let latest = core::cell::Cell::new(carried);
+        let generated_normals = self.generated_normals;
         let get = |mem: &mut _, i: u32| -> Result<(Vertex,geclip::Corner), i32> {
             if let Some(vertices) = given {
                 let v = *vertices.get(i as usize).ok_or(-3)?;
@@ -1246,85 +1391,36 @@ impl Visitor<'_> {
                     u: if textured { v.u/tw as f32 } else { v.u },
                     v: if textured { v.v/th as f32 } else { v.v }, q:1.0, ..v }, geclip::Corner::default()));
             }
-            let idx = match f.index_format() {
-                IndexFormat::None => i,
-                IndexFormat::U8 => u32::from(PspMemory::read_u8(mem, ge.index_address + i).ok_or(-3)?),
-                IndexFormat::U16 => u32::from(PspMemory::read_u16(mem, ge.index_address + 2*i).ok_or(-3)?),
-                // The GE reads 32-bit indices too, little endian like the
-                // rest (ppsspp-ref GPU/Common/VertexDecoderCommon.cpp).
-                IndexFormat::U32 => {
-                    let at = ge.index_address + 4*i;
-                    u32::from(PspMemory::read_u16(mem, at).ok_or(-3)?) |
-                        u32::from(PspMemory::read_u16(mem, at+2).ok_or(-3)?) << 16
-                }
-            };
-            let address = idx.checked_mul(layout.size).and_then(|n| ge.vertex_address.checked_add(n)).ok_or(-3)?;
-            let skew = address&3;
-            let n = ((f.bytes_used(layout)+skew+3)/4) as usize;
-            let mut words = [0;64];
-            let raw = words.get_mut(..n).ok_or(-26)?;
-            PspMemory::read_words(mem,address&!3,raw).ok_or(-3)?;
-            let bytes = VertexBytes::new(raw,skew);
-             let mut v = f.decode(&bytes,layout).ok_or(-3)?;
+            let raw = fetch(ge, mem, f, i, &morph_weights, weight_count)?;
+            let color = raw.color.unwrap_or(ge.material_color());
+            // A format without texture coordinates or a normal takes the last
+            // ones any draw read (ppsspp-ref TransformUnit::ReadVertex).
+            let texcoord = if f.has_texcoords() { raw.texcoord } else { carried.texcoord };
+            let normal = raw.normal.unwrap_or(carried.normal);
+            latest.set(Carried { texcoord, normal, ..carried });
             let mut clip = ClipVertex::default();
             let mut texgen_q = 1.0f32;
-            if let (Some(t),Some((matrix,view_z))) = (&transform,&matrix) {
-                let mut raw=f.decode_3d(&bytes,layout).ok_or(-3)?;
-                let mut normal=f.decode_normal(&bytes,layout);
-                if morph_count>1 {
-                    // PPSSPP VertexDecoderCommon position/color morph kernels:
-                    // accumulate target attributes, then truncate/saturate color.
-                    let mut pos=[0.0;3];
-                    let mut norm=[0.0;3];
-                    let mut color=[0.0;4];
-                    let mut uv=[0.0;2];
-                    for target in 0..morph_count {
-                        let at=address.checked_add(target*(layout.size/morph_count)).ok_or(-3)?;
-                        let skew=at&3;
-                        let n=((f.bytes_used(layout)+skew+3)/4) as usize;
-                        let mut words=[0;64];
-                        let words=words.get_mut(..n).ok_or(-26)?;
-                        PspMemory::read_words(mem,at&!3,words).ok_or(-3)?;
-                        let bytes=VertexBytes::new(words,skew);
-                        let vertex=f.decode_3d(&bytes,layout).ok_or(-3)?;
-                        let weight=morph_weights[target as usize];
-                        for i in 0..3 { pos[i]+=vertex.position[i]*weight; }
-                        if let Some(n)=f.decode_normal(&bytes,layout) {
-                            for i in 0..3 { norm[i]+=n[i]*weight; }
-                        }
-                        if let Some(c)=vertex.color {
-                            for (acc,chan) in color.iter_mut().zip(c.to_le_bytes()) { *acc+=chan as f32*weight; }
-                        }
-                        for i in 0..2 { uv[i]+=vertex.texcoord[i]*weight; }
-                    }
-                    if !pos.iter().chain(norm.iter()).chain(color.iter()).chain(uv.iter()).all(|v| v.is_finite()) { return Err(-35); }
-                    raw.position=pos;
-                    raw.texcoord=uv;
-                    [v.u,v.v]=uv;
-                    raw.color=raw.color.map(|_| u32::from_le_bytes(color.map(|c| c as u8)));
-                    normal=normal.map(|_|norm);
-                    [v.x,v.y,v.z]=pos;
-                    v.color=raw.color;
-                }
-                // The decoder scales the position, then skins it with the
-                // bone matrices summed by their weights (PPSSPP
-                // ComputeSkinMatrix), which is what lighting and the
-                // combined matrix both take.
-                let scaled = raw.position.map(|value| value*position_scale);
-                let model = if weight_count==0 { scaled } else {
-                    gelight::apply43(&gelight::skin_matrix(ge,&raw.weights,weight_count),scaled,true)
-                };
-                let skinned_normal = || {
-                    let normal = normal.unwrap_or([0.0;3]);
-                    if weight_count==0 { normal } else {
-                        gelight::apply43(&gelight::skin_matrix(ge,&raw.weights,weight_count),normal,false)
-                    }
-                };
+            if let Some((matrix,view_z)) = &matrix {
+                let model = raw.position;
+                // A zero normal is no direction: the GE lights it as one
+                // along all three axes. Those a patch generates stay zero.
+                let normal = if normal==[0.0;3] && !generated_normals { [carried.zero_normal;3] } else { normal };
                 let (color, specular) = if ge.used(0x17)!=0 {
                     let light = lighting.as_ref().ok_or(-2)?;
-                    light.color(raw.color,model,skinned_normal())
-                } else { (v.color.unwrap_or(ge.material_color()), 0) };
-                clip = t.to_clip(&v,color);
+                    light.color(raw.color,model,normal)
+                } else { (color, 0) };
+                clip.color = color;
+                clip.fog = 1.0;
+                [clip.u,clip.v] = texcoord;
+                // The GE scales and offsets coordinates in its own 24-bit
+                // arithmetic, and only the ones it reads.
+                if textured && texgen==0 {
+                    let float24 = nativeres_core::ge_state::float24;
+                    let scaled = |v: f32, axis: u8| ge_math::truncate24(ge_math::add(
+                        ge_math::product_to_f24(ge_math::truncate24(v) as f64*float24(ge.used(0x48+axis)) as f64),
+                        float24(ge.used(0x4a+axis))));
+                    [clip.u,clip.v] = [scaled(texcoord[0],0),scaled(texcoord[1],1)];
+                }
                 if texgen!=0 {
                     // The generated coordinates replace the ones the format
                     // carries, and the texture scale and offset do not apply
@@ -1333,9 +1429,9 @@ impl Visitor<'_> {
                         let m = &ge.matrices.texgen;
                         let source = match (ge.used(0xc0)>>8)&3 {
                             0 => model,
-                            1 => [raw.texcoord[0]*f.texcoord_scale(),raw.texcoord[1]*f.texcoord_scale(),0.0],
-                            2 => gelight::normalized(skinned_normal()),
-                            _ => skinned_normal(),
+                            1 => [texcoord[0],texcoord[1],0.0],
+                            2 => gelight::normalized(normal),
+                            _ => normal,
                         };
                         let row=|i:usize| source[0]*m[i]+source[1]*m[3+i]+source[2]*m[6+i]+m[9+i];
                         // The third row is the q the raster divides by.
@@ -1343,9 +1439,8 @@ impl Visitor<'_> {
                         [row(0),row(1)]
                     } else {
                         let which=ge.used(0xc1);
-                        lighting.as_ref().ok_or(-2)?.shade_map([which&3,(which>>8)&3],model,skinned_normal())
+                        lighting.as_ref().ok_or(-2)?.shade_map([which&3,(which>>8)&3],model,normal)
                     };
-                    if !generated.iter().all(|a| a.is_finite()) { return Err(-34) }
                     [clip.u,clip.v]=generated;
                 }
                 [clip.x,clip.y,clip.z,clip.w]=[0,1,2,3].map(|i| ge_math::clip_component(model,matrix,i));
@@ -1357,24 +1452,35 @@ impl Visitor<'_> {
                     clip.fog=nativeres_core::transform::ge_fog_factor(ge_math::product_to_f24(sum as f64*slope as f64));
                 }
                 let corner = geclip::Corner { v: clip, q: texgen_q, specular };
-                if clip.w>0.0 { return Ok((Vertex{q:texgen_q,specular,..screen(&clip)?},corner)); }
+                if clip.w>0.0 { return Ok((Vertex{q:texgen_q,specular,..screen(&clip)},corner)); }
                 return Ok((Vertex{rgba:color,..Vertex::default()},corner));
             }
-            if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() { return Err(-33); }
-            if textured && (!v.u.is_finite() || !v.v.is_finite()) { return Err(-34); }
+            let [x,y,z] = raw.position;
+            // A position that is no number is on no screen, and a depth below
+            // zero says so.
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return Ok((Vertex { z: -1.0, ..Vertex::default() }, geclip::Corner::default()));
+            }
+            let [u,v] = texcoord.map(|a| if a.is_finite() { a } else { 0.0 });
             // Through mode: the GE keeps 1/16 of a pixel, truncated toward
             // zero (PPSSPP TransformUnit::ReadVertex without a transform).
             let subpixel = |value: f32| ((value*16.0) as i32) as f32/16.0;
             // A through-mode depth is the low sixteen bits of the number
             // the vertex holds, which is what the GE keeps of it
             // (ppsspp-ref TransformUnit::ReadVertex, (u16)pos[2]).
-            Ok((Vertex { x: subpixel(v.x), y: subpixel(v.y),
-                z: ((v.z as i64 as u32) & 0xffff) as f32 / 65535.0,
-                        rgba: v.color.unwrap_or(ge.material_color()), w:1.0,fog:1.0,q:1.0,specular:0,
-                        u: if !textured { v.u } else if through { v.u/tw as f32 } else { v.u },
-                        v: if !textured { v.v } else if through { v.v/th as f32 } else { v.v } },
+            Ok((Vertex { x: subpixel(x), y: subpixel(y),
+                z: ((z as i64 as u32) & 0xffff) as f32 / 65535.0,
+                        rgba: color, w:1.0,fog:1.0,q:1.0,specular:0,
+                        u: if textured { u/tw as f32 } else { u },
+                        v: if textured { v/th as f32 } else { v } },
                         geclip::Corner { v: clip, q: 1.0, specular: 0 }))
         };
+        // What the next draw carries is this one's last vertex's.
+        if given.is_none() && (f.has_texcoords() || f.has_normals()) {
+            get(mem, count-1)?;
+            *self.carried = latest.get();
+        }
+        if hidden { return Ok(0); }
         let mut batch = [Vertex::default(); 192];
         let mut n = 0;
         let z_range=|z:f32| {
@@ -1463,7 +1569,7 @@ impl Visitor<'_> {
                 let y0 = a.y.min(b.y).max(f32::from(top));
                 let y1 = a.y.max(b.y).min(f32::from(bottom) + 1.0);
                 if x0 >= x1 || y0 >= y1 { continue; }
-                if transform.is_some() && (ca.v.w<=0.0 || cb.v.w<=0.0 || a.z<0.0 || b.z<0.0 ||
+                if a.z<0.0 || b.z<0.0 || transform.is_some() && (ca.v.w<=0.0 || cb.v.w<=0.0 ||
                     !viewport.in_range(&ca.v) || !viewport.in_range(&cb.v)) { continue; }
                 let uv=|x,y| if textured { (a.u+(b.u-a.u)*((x-a.x)/(b.x-a.x)),a.v+(b.v-a.v)*((y-a.y)/(b.y-a.y))) } else { (0.,0.) };
                 let (u0,v0)=uv(x0,y0);
@@ -1484,15 +1590,15 @@ impl Visitor<'_> {
                 let flat = ge.used(0x50) == 0 || clear;
                 let mut pieces=[a,b,c,a,b,c];
                 let mut used=3;
+                if a.z<0.0 || b.z<0.0 || c.z<0.0 { continue; }
                 if transform.is_some() {
-                    if a.z<0.0 || b.z<0.0 || c.z<0.0 { continue; }
                     let corners=[ca,cb,cc];
                     if corners.iter().all(|c|c.v.z>c.v.w) || corners.iter().all(|c|c.v.z < -c.v.w) { continue; }
                     if ge.used(0x1c)!=0 {
                         let mut cut=[ca;6];
                         used=geclip::cut(&corners,&viewport,&mut cut);
                         for k in 0..used {
-                            pieces[k]=Vertex{q:cut[k].q,specular:cut[k].specular,..screen(&cut[k].v)?};
+                            pieces[k]=Vertex{q:cut[k].q,specular:cut[k].specular,..screen(&cut[k].v)};
                         }
                     } else if corners.iter().any(|c|c.v.w<=0.0 || !viewport.in_range(&c.v)) { continue; }
                 }
@@ -1719,7 +1825,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     let stopped = core::cell::Cell::new(false);
     let mut memory = Memory { read, user, stopped: &stopped };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
-    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept };
+    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, generated_normals: false };
     ge.list.set_stall(stall);
     let result = walk(&mut ge.list, &mut ge.state, &mut memory, &mut visitor, budget, &mut 0);
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }
@@ -1784,6 +1890,64 @@ mod tests {
         assert_eq!(ge.state.register(0x55), 0);
         assert_eq!(r.run(&mut ge, 0, 100), 0);
         assert_eq!(ge.state.register(0x55), 0xabcdef);
+    }
+
+    /// The identity matrices, a viewport of 256 a side and the register words
+    /// before them, for a list that draws transformed vertices.
+    fn transformed(list: &mut Vec<u32>) {
+        let one = |list: &mut Vec<u32>, start: u32, number: u32, columns: usize, rows: usize| {
+            list.push(number<<24);
+            for r in 0..rows { for c in 0..columns {
+                list.push(start<<24 | if r==c { 0x3f8000 } else { 0 });
+            } }
+        };
+        one(list,0x3b,0x3a,3,4); one(list,0x3d,0x3c,3,4); one(list,0x3f,0x3e,4,4);
+        for (register,value) in [(0x42,256.0f32),(0x43,256.0),(0x44,1.0),(0x45,0.0),(0x46,0.0),(0x47,0.0)] {
+            list.push(register<<24 | value.to_bits()>>8);
+        }
+        list.extend([0x1600_0000 | (271<<10) | 479, 0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0xe900_00ff,
+            0xd400_0000, 0xd500_0000 | (271<<10) | 479, 0xd600_0000, 0xd700_ffff]);
+    }
+    fn play(r: &mut Rig, list: &[u32]) -> Ge {
+        let mut ge = Ge::new();
+        r.words(0, list);
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        assert_eq!(r.run(&mut ge, 0, 10000), 0, "fault {:08x}", ge.fault);
+        ge
+    }
+
+    #[test]
+    fn separate_specular_lighting_gives_a_second_colour() {
+        let mut r = Rig::new();
+        let mut list = vec![0x1008_0000];
+        transformed(&mut list);
+        list.extend([0x0100_1000, 0x1200_01fc, 0x1700_0001, 0x1800_0001, 0x5e00_0001, 0x5f00_0001,
+            0x653f_8000, 0x91ff_ffff, 0x5700_ff00, 0x5b3f_8000, 0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+        for (i,(x,y)) in [(0.1f32,0.1f32),(0.5,0.1),(0.1,0.5)].into_iter().enumerate() {
+            r.words(4096+28*i, &[!0, 0, 0, 1.0f32.to_bits(), x.to_bits(), y.to_bits(), 0]);
+        }
+        play(&mut r, &list);
+        assert_eq!(r.draws.iter().map(|v| (v.rgba & 0xff_ffff, v.specular)).collect::<Vec<_>>(), [(0,0xff00);3]);
+    }
+
+    /// A morphed vertex is skinned after its targets have been summed.
+    #[test]
+    fn a_morphed_vertex_is_skinned() {
+        let mut r = Rig::new();
+        let mut list = vec![0x1008_0000];
+        transformed(&mut list);
+        // Two targets of half each and one bone that moves by a quarter.
+        list.extend([0x0100_1000, 0x1204_0780, 0x2c3f_0000, 0x2d3f_0000, 0x2a00_0000]);
+        for i in 0..12 { list.push(0x2b00_0000 | match i { 0|4|8 => 0x3f8000, 9 => 0x3e8000, _ => 0 }); }
+        list.extend([0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+        for (i,(x,y)) in [(0.0f32,0.25f32),(0.5,0.25),(0.0,0.5)].into_iter().enumerate() {
+            for target in 0..2 {
+                let x = x + if target==0 { 0.0 } else { 0.25 };
+                r.words(4096+32*i+16*target, &[1.0f32.to_bits(), x.to_bits(), y.to_bits(), 0]);
+            }
+        }
+        play(&mut r, &list);
+        assert_eq!(r.draws.iter().map(|v| (v.x,v.y)).collect::<Vec<_>>(), [(96.0,64.0),(224.0,64.0),(96.0,128.0)]);
     }
 
     /// A stall splits a list anywhere, so what one run leaves for the next
