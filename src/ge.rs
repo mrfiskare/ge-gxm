@@ -1874,18 +1874,15 @@ mod tests {
         }
         for h in [512,256,128,64,4,1] { probe(512,1024,h,0); }
         probe(512,1,1,0);
-        // The recorded PSP results come from a pspautotests clone, which
-        // PSP_TRANSFER_EXPECTED names outright. Without it the file is
-        // looked for beside the repository and above it, directly or under
-        // a _reference directory, so no checkout layout is assumed.
-        let tail = "pspautotests/tests/gpu/commands/blocktransfer.expected";
-        let reference = match std::env::var("PSP_TRANSFER_EXPECTED") {
-            Ok(path) => std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("PSP_TRANSFER_EXPECTED ({path}): {e}")),
-            Err(_) => (1..=4).flat_map(|up| ["","_reference/"].map(move |dir| std::format!("{}{dir}{tail}","../".repeat(up))))
-                .find_map(|path| std::fs::read_to_string(path).ok())
-                .expect("set PSP_TRANSFER_EXPECTED to pspautotests blocktransfer.expected"),
-        };
-        let expected: Vec<usize> = reference.lines().filter_map(|s| s.rsplit_once(": ").map(|(_,n)| n.parse().unwrap())).collect();
+        // What a PSP did with the same transfers, as pspautotests recorded it
+        // (tests/gpu/commands/blocktransfer.expected, at the revision
+        // docs/coverage.md names): bytes reached per stride with 16-bit and
+        // then 32-bit elements, and per size.
+        let expected = [
+            2048,3584,8144,8192,8192,2048,2048,8192,
+            4096,7168,16288,16384,16384,4096,4096,16384,
+            525312,263168,132096,66560,5120,2048,2,
+        ];
         assert_eq!(observations, expected);
     }
 
