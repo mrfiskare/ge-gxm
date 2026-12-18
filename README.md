@@ -76,9 +76,9 @@ measurements in [docs/validation.md](docs/validation.md):
 
 | To reproduce the measurements | Why | Where it comes from |
 |---|---|---|
-| Vita3K and a disposable profile | running the VPK and the probe jobs without hardware | `tools/replay_vita3k.py --exe --config --profile` |
+| [Vita3K](https://github.com/Vita3K/Vita3K/releases), an official build | running the VPK and the probe jobs without hardware; no firmware needed | `tools/replay_vita3k.py --exe`, or `GE_VITA3K_EXE` |
 | `ur0:data/libshacccg.suprx` in that profile | recompiling `shaders/*.cg`; the compiled `.gxp` are committed, so only a shader change needs it | extracted from a PS Vita you own, and not redistributable; `tools/compile_gxp.py --exe --profile`, or `GE_VITA3K_EXE` and `GE_VITA3K_PROFILE` |
-| A [pspautotests](https://github.com/hrydgard/pspautotests) clone | the recorded PSP results the host transfer oracle compares against, and the jobs `tools/geprobe.py` builds | found beside this repository or above it, or named by `PSP_TRANSFER_EXPECTED` |
+| A [pspautotests](https://github.com/hrydgard/pspautotests) clone | the jobs `tools/geprobe.py` builds | passed as its first argument |
 | A [PPSSPP](https://github.com/hrydgard/ppsspp) checkout | `tools/coverage.py`, which rebuilds `docs/coverage.csv` from the opcode tables | passed as its first argument |
 | `cramjam` | `tools/ppdmp.py` and `tools/ppplay.py`, which read PPSSPP GE recordings | `python -m pip install cramjam==2.15.0` |
 | Probe snapshots in `build/jobs` and frame recordings in `build/dumps` | the external PSP probes and the recorded-frame corpus | recorded from hardware and games of your own; none are distributed here |
@@ -105,10 +105,24 @@ The app runs every case at both resolutions at startup, and its panel lists 113 
 Results and end-to-end render-and-readback timings go to `ux0:data/gegpu0001.log`. The timings include
 synchronization and transfer, so they are not GPU timestamps.
 
-For Vita3K pixel diagnostics on an installed build, use `python tools/replay_vita3k.py --cold
---exe <Vita3K.exe> --config <profile-config.yml> --profile <VitaFS>`. Point it only at a dedicated,
-disposable emulator profile. It snapshots the configuration and saves per-run evidence under `build/`.
-`tests/vita3k-request.json` describes the automated install-and-observe run.
+### Vita3K
+
+Download an official [Vita3K](https://github.com/Vita3K/Vita3K/releases) build, then:
+
+```sh
+python tools/replay_vita3k.py --exe <path to Vita3K>
+```
+
+It installs the VPK, runs the suite, prints `PASS` or `FAIL` and saves the logs under `build/`. Nothing else has
+to be set up: no firmware, no Vita3K configuration and no GPU, as a software Vulkan driver will do. It uses a
+profile of its own in `build/vita3k-profile`, so your Vita3K settings, apps and saves stay as they are.
+
+- **Windows:** build in WSL, and run this command in Windows with `Vita3K.exe`.
+- **Linux:** use the AppImage, which brings its own Qt. Without FUSE, set `APPIMAGE_EXTRACT_AND_RUN=1`.
+- **macOS:** not tested.
+
+Vita3K may crash or hang while it closes, after the results are saved. The script reports that separately.
+`tests/vita3k-request.json` describes the same run for an external automation tool.
 
 ### Physical Vita
 
@@ -136,7 +150,8 @@ In summary:
 
 - **Vita3K (Vulkan):** the built-in suite passes 226/226 cold (113 fixtures at both resolutions), and
   external PSP exact-colour probes match 103 of 107 CRCs. The four that differ are characterized in
-  [docs/validation.md](docs/validation.md).
+  [docs/validation.md](docs/validation.md). In official build 4691 the suite also passes 226/226, on Windows and
+  Linux, but eight more probes differ.
 - **Host:** the GE tests pass 12/12.
 - **Recorded PPSSPP frames:** 35 of 39 recorded frames render through this front end and the GXM backend
   in Vita3K. Two want a palette and one a texture that the recording does not contain, and one generates

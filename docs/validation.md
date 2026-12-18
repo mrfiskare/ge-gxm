@@ -25,11 +25,28 @@ change from build to build, so the same sources do not hash the same twice. Vita
 executable SHA-256:
 `12ba947bc4b889a9386b1ea5ca20f39bdc1b45270caa3ceb548ffdc9692c5ab4`.
 
-In Vita3K the app does not get past destroying the GXM context when it exits,
-so those logs end at `CLEAN context` without a `DONE` line, and
-`tools/replay_vita3k.py` reports `FAIL` although every suite case passes. This
-was already so before the changes below. The same package shuts down cleanly
-on a console.
+Vita3K does not survive the app's shutdown: the build above hangs while it
+destroys the GXM context, and official build 4691 crashes a little later. The
+results are written before that, so `tools/replay_vita3k.py` reports it apart
+from them. The same package shuts down cleanly on a console.
+
+### Other Vita3K builds
+
+The runs above used a local Vita3K build, 4229. The same package in other
+builds, each with an empty profile and no firmware:
+
+| Vita3K | Suite | PSP probes |
+|---|---|---|
+| Official 4691 (`8041ef142`), Windows | 226/226 | 95/107 |
+| Official 4691, Linux AppImage, llvmpipe software Vulkan | 226/226 | Not run |
+| Unmodified upstream 4224 (`dbde5491`), Windows | Not run | 103/107 |
+
+So the suite does not depend on a special build. Eight more probes differ in
+4691 than in 4224: `planes` jobs 12 to 15 and `transform` jobs 1 to 4. Upstream
+changed something between the two; what, and which is closer to a console, has
+not been established. Four of the 39 recorded frames also give other pixels in
+4691, with the same 35 rendering. Compare probe results only between runs of
+the same Vita3K build.
 
 ### Physical Vita
 
@@ -96,11 +113,11 @@ Reproduce the external checks on Windows after building. `<reference-root>` is a
 
 ```powershell
 python tools/geprobe.py <reference-root>/pspautotests/tests/gpu/exact --export build/jobs
-python tools/replay_vita3k.py --cold --probes build/jobs --exe <Vita3K.exe> --config <profile-config.yml> --profile <VitaFS>
+python tools/replay_vita3k.py --cold --probes build/jobs --exe <Vita3K.exe>
 python -m pip install cramjam==2.15.0
 python tools/coverage.py <reference-root>/PPSSPP docs/coverage.csv
 python tools/ppplay.py <recordings> --export build/dumps --limit 6291456 --frames 2 --report build/dump-replay.json
-python tools/replay_vita3k.py --cold --probes build/dumps --probes-only --exe <Vita3K.exe> --config <profile-config.yml> --profile <VitaFS>
+python tools/replay_vita3k.py --cold --probes build/dumps --probes-only --exe <Vita3K.exe>
 ```
 
 
