@@ -600,15 +600,20 @@ static int external_probes(Ge *ge) {
         int rc=ge_start(ge,RAM);
         const uint32_t *pixels=NULL;
         uint32_t stride=0,crc=~0u;
+        /* How long the frame took to translate and draw, which is the one
+         * workload here with a frame's worth of draws in it. It is guest
+         * time on an emulator, not a Vita's. */
+        uint64_t start=sceKernelGetProcessTimeWide();
         if (!rc) rc=gpu_render(ge,1,guest,guest_write,NULL,&pixels,&stride);
+        unsigned elapsed=(unsigned)(sceKernelGetProcessTimeWide()-start);
         if (!rc) for (unsigned y=0;y<header[2];y++) {
             const uint8_t *src=(const uint8_t *)(pixels+y*stride);
             for (unsigned i=0;i<480*4;i++) crc=table[(crc^src[i])&255]^(crc>>8);
         }
         crc=~crc;
         if (recorded)
-            record("DUMP %u rc=%d fault=%08x crc=%08x words=%u dropped=%u stage=%u\n",
-                count,rc,(unsigned)ge_fault(ge),(unsigned)crc,(unsigned)header[3],dropped,(unsigned)ge_stage(ge));
+            record("DUMP %u rc=%d fault=%08x crc=%08x words=%u dropped=%u stage=%u elapsed_us=%u\n",
+                count,rc,(unsigned)ge_fault(ge),(unsigned)crc,(unsigned)header[3],dropped,(unsigned)ge_stage(ge),elapsed);
         else
             record("PROBE %u rc=%d fault=%08x crc=%08x expected=%08x stage=%u\n",count,rc,(unsigned)ge_fault(ge),(unsigned)crc,(unsigned)header[3],(unsigned)ge_stage(ge));
         if (!rc && crc!=header[3] && pixels) {

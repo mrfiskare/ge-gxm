@@ -34,6 +34,22 @@ struct GeGxm {
     void *scene_user;
     /* The buffer the open scene draws into, zero before the first draw. */
     GeSurface target;
+    /* What the context already holds, so a draw sets only what it changes.
+     * `held` is 0 before the first draw of a scene: a scene starts with
+     * nothing known, and a reserved uniform buffer has to be filled, so the
+     * pixel uniforms are only skipped while the draws keep asking for the
+     * same ones. */
+    struct {
+        unsigned held, pixels, vertex_buffer;
+        /* The texture the context has bound, which a draw asking for the
+         * same arena texels, size and wrapping keeps. A buffer read back as
+         * a texture is never kept: it is bound to live pixels. */
+        const void *texels;
+        unsigned texture_width, texture_height, texture_wrap;
+        uint32_t scissor[4];
+        unsigned depth_func, depth_write, vs, fragment;
+        float pixel[25][4];
+    } state;
 };
 
 int ge_gxm_scene_source(GeGxm *g, GeSceneSource scene, void *user) {
@@ -167,6 +183,9 @@ fail:
 void ge_gxm_recycle(GeGxm *g) {
     g->used = INDEX_BYTES + LIMIT_BYTES;
     g->texture_bytes = 0;
+    g->state.held = 0;
+    g->state.pixels = 0;
+    g->state.vertex_buffer = 0;
     /* The frame starts with no buffer of its own, so its first draw asks the
      * host for the scene on whichever buffer it draws into. */
     memset(&g->target, 0, sizeof g->target);
@@ -176,6 +195,10 @@ int ge_gxm_begin(GeGxm *g, unsigned s) {
     if (!g || (s != 1 && s != 2)) return -1;
     g->scale=s;
     g->last_texture = NULL;
+    /* A scene starts with nothing known of the context. */
+    g->state.held = 0;
+    g->state.pixels = 0;
+    g->state.vertex_buffer = 0;
     SceGxmContext *ctx = g->ctx;
     /* A power-of-two viewport: screen = scale x (coordinate/256 - 1) + scale
      * is exact in float for every 1/16 subpixel the GE produces, so a pixel
@@ -283,16 +306,36 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     void *f = NULL;
     /* The GE's scissor, which it applies to every primitive: inclusive, in
      * PSP pixels, so each end scales with the target. */
-    sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, r->scissor[0]*g->scale, r->scissor[1]*g->scale,
-        (r->scissor[2]+1)*g->scale - 1, (r->scissor[3]+1)*g->scale - 1);
-    sceGxmSetFrontDepthFunc(ctx, r->depth_test ? depth[r->depth_func] : SCE_GXM_DEPTH_FUNC_ALWAYS);
-    sceGxmSetFrontDepthWriteEnable(ctx, r->depth_write ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
-    sceGxmSetVertexProgram(ctx, g->vs[vs]);
-    sceGxmSetFragmentProgram(ctx, g->fs[fragment]);
+    unsigned held = g->state.held;
+    unsigned depth_func = r->depth_test ? depth[r->depth_func] : SCE_GXM_DEPTH_FUNC_ALWAYS;
+    unsigned depth_write = r->depth_write ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
+    if (!held || memcmp(g->state.scissor, r->scissor, sizeof g->state.scissor)) {
+        sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, r->scissor[0]*g->scale, r->scissor[1]*g->scale,
+            (r->scissor[2]+1)*g->scale - 1, (r->scissor[3]+1)*g->scale - 1);
+        memcpy(g->state.scissor, r->scissor, sizeof g->state.scissor);
+    }
+    if (!held || g->state.depth_func != depth_func) {
+        sceGxmSetFrontDepthFunc(ctx, depth_func);
+        g->state.depth_func = depth_func;
+    }
+    if (!held || g->state.depth_write != depth_write) {
+        sceGxmSetFrontDepthWriteEnable(ctx, depth_write);
+        g->state.depth_write = depth_write;
+    }
+    if (!held || g->state.vs != vs) {
+        sceGxmSetVertexProgram(ctx, g->vs[vs]);
+        g->state.vs = vs;
+    }
+    if (!held || g->state.fragment != fragment) {
+        sceGxmSetFragmentProgram(ctx, g->fs[fragment]);
+        g->state.fragment = fragment;
+    }
+    g->state.held = 1;
     if (fragment==6) {
         float origin[]={r->planes[3][0],r->planes[3][1],16.0f/g->scale,r->planes[3][3]};
         float fog[]={r->fog_color&255,(r->fog_color>>8)&255,(r->fog_color>>16)&255,0};
         int rc=sceGxmReserveFragmentDefaultUniformBuffer(ctx,&f);
+        g->state.pixels=0;
         for (unsigned i=0;i<5 && !rc;i++)
             rc=sceGxmSetUniformDataF(f,g->planes[i],0,4,i==4?fog:i==3?origin:r->planes[i]);
         if (rc) return rc;
@@ -311,6 +354,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         const float *dynamic[] = {coeff[0],coeff[1],factors,minmax,path};
         int rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
         if (rc) return rc;
+        g->state.pixels=0;
         for (unsigned i = 0; i < sizeof(blend_state)/sizeof(blend_state[0]); ++i) if (g->blend_params[advanced][i]) {
             const float *value = i>=4 && i<=8 ? dynamic[i-4] : i==12 ? r->write :
                 i>=13 ? r->stencil[i-13] : blend_state[i].value;
@@ -344,8 +388,12 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         }
         if (textured && !feedback) { g->last_texture = r->texture; g->last_serial = r->texture_serial; }
         void *texels = g->arena + offset;
+        unsigned bound = !feedback && held && g->state.texels == texels
+            && g->state.texture_width == width && g->state.texture_height == height
+            && g->state.texture_wrap == r->texture_wrap;
         SceGxmTexture t;
-        int rc;
+        int rc = 0;
+        if (!bound) {
         if (feedback) {
             /* The pixels drawn are in a buffer the host holds: the one this
              * draw draws into, which it makes readable by ending the scene
@@ -379,14 +427,29 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         if (!rc) rc = sceGxmTextureSetUAddrMode(&t, r->texture_wrap & 1 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
         if (!rc) rc = sceGxmTextureSetVAddrMode(&t, r->texture_wrap & 0x100 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
         if (!rc) rc = sceGxmSetFragmentTexture(ctx, 0, &t);
+        if (!rc) {
+            g->state.texels = feedback ? NULL : texels;
+            g->state.texture_width = width;
+            g->state.texture_height = height;
+            g->state.texture_wrap = r->texture_wrap;
+            }
+        }
         static const float white[] = {1,1,1,1};
-        if (!rc && !f) rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
+        /* The GE integer path's uniforms are the only ones its draws write,
+         * and they are compared below: nothing is reserved for them here. */
+        if (!rc && !f && fragment != 7) {
+            rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
+            g->state.pixels = 0;
+        }
         if (advanced) {
             float fog[]={r->fog_color&255,(r->fog_color>>8)&255,(r->fog_color>>16)&255,r->texture_func&65536?2:1};
             float bilinear=(r->filter&1);
             float scaled=feedback?(float)feedback:1.0f;
             float size_info[]={width*scaled,height*scaled,bilinear?8.0f:0.0f,bilinear};
-            if (!rc) rc=sceGxmSetVertexUniformBuffer(ctx,1,g->arena+INDEX_BYTES);
+            if (!rc && !g->state.vertex_buffer) {
+                rc=sceGxmSetVertexUniformBuffer(ctx,1,g->arena+INDEX_BYTES);
+                if (!rc) g->state.vertex_buffer=1;
+            }
             unsigned j=r->frame_read;
             if (fragment!=7) {
                 if (!rc) rc=sceGxmSetUniformDataF(f,g->fog_scale[j],0,4,fog);
@@ -403,17 +466,22 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (!rc) rc = sceGxmSetUniformDataF(uniform, g->wvp[vs], 0, 16, projection);
     if (rc) return rc;
     if (fragment==7) {
-        float state[4], size[4];
-        memcpy(state,r->pixel[12],sizeof(state));
-        state[1]=1.0f/g->scale;
-        memcpy(size,r->pixel[0],sizeof(size));
+        float pixel[25][4];
+        memcpy(pixel,r->pixel,sizeof(pixel));
+        pixel[12][1]=1.0f/g->scale;
         unsigned factor=feedback?feedback:1;
-        size[0]=(textured?r->texture_width:8)*factor;
-        size[1]=(textured?r->texture_height:1)*factor;
-        int rc=f?0:sceGxmReserveFragmentDefaultUniformBuffer(ctx,&f);
-        for (unsigned i=0;i<25 && !rc;i++)
-            rc=sceGxmSetUniformDataF(f,g->pixel_params[i],0,4,i==12?state:i==0?size:r->pixel[i]);
-        if (rc) return rc;
+        pixel[0][0]=(textured?r->texture_width:8)*factor;
+        pixel[0][1]=(textured?r->texture_height:1)*factor;
+        /* A draw that wants exactly the uniforms the last one wanted keeps
+         * them: reserving a buffer means filling all of it again. */
+        if (!g->state.pixels || memcmp(g->state.pixel,pixel,sizeof(pixel))) {
+            int rc=f?0:sceGxmReserveFragmentDefaultUniformBuffer(ctx,&f);
+            for (unsigned i=0;i<25 && !rc;i++)
+                rc=sceGxmSetUniformDataF(f,g->pixel_params[i],0,4,pixel[i]);
+            if (rc) return rc;
+            memcpy(g->state.pixel,pixel,sizeof(pixel));
+            g->state.pixels=1;
+        }
     }
     rc = sceGxmSetVertexStream(ctx, 0, start);
     if (rc) return rc;
