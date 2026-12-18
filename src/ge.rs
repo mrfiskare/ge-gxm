@@ -1063,7 +1063,7 @@ impl Visitor<'_> {
         // if it has drawn none (ppsspp-ref GPUCommon.cpp Execute_Prim,
         // DrawEngineCommon.cpp SubmitPrim).
         let prim = match (data >> 16) & 7 { 7 => self.kept.previous_prim, p => { self.kept.previous_prim = p; p } };
-        let (step, per) = match prim { 0|2 => (1,6), 1 => (2,6), 3 => (3, 3), 4|5 => (1,3), _ => (2, 6) };
+        let step = match prim { 0|2|4|5 => 1, 3 => 3, _ => 2 };
         let groups = if matches!(prim,4|5) { count.saturating_sub(2) } else { count/step };
         let f = ge.vertex_format();
         // Vertices the list gave as registers are screen coordinates with
@@ -1504,18 +1504,32 @@ impl Visitor<'_> {
                 n+=6;
                 if n==batch.len() { result=submit(&batch,None); n=0; }
             };
-            let visible=|c:&geclip::Corner| transform.is_none() ||
-                (c.v.w>0.0 && c.v.visible() && c.v.z<=c.v.w && viewport.in_range(&c.v));
+            let clip=transform.is_some() && ge.used(0x1c)!=0;
+            let drawn=|v:&Vertex,c:&geclip::Corner| v.z>=0.0 &&
+                (transform.is_none() || c.v.w>0.0 && viewport.in_range(&c.v));
             for i in 0..if prim==2 { count-1 } else { groups } {
                 let (a,ca)=get(mem,i*step)?;
-                if !visible(&ca) || a.z<0.0 { continue; }
-                let (x,y)=(line::subpixel(a.x),line::subpixel(a.y));
                 if prim==0 {
+                    if transform.is_some() && ca.outside()!=0 || !drawn(&a,&ca) { continue; }
+                    let (x,y)=(line::subpixel(a.x),line::subpixel(a.y));
                     let (px,py)=line::point_pixel(x,y);
                     if px>=sc.0 && px<=sc.2 && py>=sc.1 && py<=sc.3 { quad(px,py,px+1,py+1,a); }
                 } else {
                     let (b,cb)=get(mem,i*step+1)?;
-                    if !visible(&cb) || b.z<0.0 { continue; }
+                    if transform.is_some() && ca.outside()&cb.outside()!=0 { continue; }
+                    // With depth clip on, the part past the near plane is cut
+                    // off before anything else is asked of the ends.
+                    let (a,b)=if clip && !(ca.v.visible() && cb.v.visible()) {
+                        let Some((p,q))=geclip::cut_line(&ca,&cb) else { continue };
+                        let end=|c:&geclip::Corner| Vertex{q:c.q,specular:c.specular,..screen(&c.v)};
+                        let ends=(end(&p),end(&q));
+                        if !drawn(&ends.0,&p) || !drawn(&ends.1,&q) { continue; }
+                        ends
+                    } else {
+                        if !drawn(&a,&ca) || !drawn(&b,&cb) { continue; }
+                        (a,b)
+                    };
+                    let (x,y)=(line::subpixel(a.x),line::subpixel(a.y));
                     let (u,v)=(line::subpixel(b.x),line::subpixel(b.y));
                     let smooth=ge.used(0x50)!=0 && a.rgba!=b.rgba;
                     let aa=ge.used(0x25)!=0;
@@ -1564,13 +1578,39 @@ impl Visitor<'_> {
             let (b,cb) = get(mem, i*step+(!odd) as u32)?;
             if prim == 6 {
                 if !z_range(b.z) { continue; }
+                if a.z<0.0 || b.z<0.0 || transform.is_some() && (ca.v.w<=0.0 || cb.v.w<=0.0 ||
+                    ca.outside()&cb.outside()!=0 ||
+                    !viewport.in_range(&ca.v) || !viewport.in_range(&cb.v)) { continue; }
+                // Where its corners differ in fog a sprite is two halves,
+                // and each has the fog of the corner farther from it
+                // (ppsspp-ref Clipper.cpp ProcessRect).
+                let split = transform.is_some() && (a.fog-b.fog).abs()>0.5/255.0;
+                let halves = if split {
+                    let (from,to)=(line::subpixel(a.x),line::subpixel(b.x));
+                    let x=(from+(to-from)/2) as f32/16.0;
+                    let u=a.u+(b.u-a.u)/2.0;
+                    [(a,Vertex{x,u,..b}),(Vertex{x,y:a.y,u,v:a.v,..b},Vertex{fog:a.fog,..b})]
+                } else { [(a,b);2] };
+                for (a,b) in &halves[..1+split as usize] {
+                let (a,b)=(*a,*b);
+                if projective {
+                    // Drawn as triangles, whose q belongs to the corners: the
+                    // one a corner shares its x with, and the other way round
+                    // when the sprite is turned (AddTriangleRect).
+                    let turned=(a.x<b.x)!=(a.y<b.y);
+                    let (p,q)=if turned { (b,a) } else { (a,b) };
+                    let p=Vertex{x:a.x,y:a.y,u:p.u,v:p.v,q:p.q,..b};
+                    let q=Vertex{x:b.x,y:b.y,u:q.u,v:q.v,q:q.q,..b};
+                    let low=Vertex{x:a.x,y:b.y,u:a.u,v:b.v,q:a.q,..b};
+                    let high=Vertex{x:b.x,y:a.y,u:b.u,v:a.v,q:b.q,..b};
+                    submit(&[p,high,low,high,q,low],None)?;
+                    continue;
+                }
                 let x0 = a.x.min(b.x).max(f32::from(left));
                 let x1 = a.x.max(b.x).min(f32::from(right) + 1.0);
                 let y0 = a.y.min(b.y).max(f32::from(top));
                 let y1 = a.y.max(b.y).min(f32::from(bottom) + 1.0);
                 if x0 >= x1 || y0 >= y1 { continue; }
-                if a.z<0.0 || b.z<0.0 || transform.is_some() && (ca.v.w<=0.0 || cb.v.w<=0.0 ||
-                    !viewport.in_range(&ca.v) || !viewport.in_range(&cb.v)) { continue; }
                 let uv=|x,y| if textured { (a.u+(b.u-a.u)*((x-a.x)/(b.x-a.x)),a.v+(b.v-a.v)*((y-a.y)/(b.y-a.y))) } else { (0.,0.) };
                 let (u0,v0)=uv(x0,y0);
                 let (u1,v1)=uv(x1,y1);
@@ -1585,16 +1625,21 @@ impl Visitor<'_> {
                     continue;
                 }
                 batch[n..n+6].copy_from_slice(&[tl, tr, bl, tr, br, bl]);
+                n += 6;
+                if n == batch.len() { submit(&batch,None)?; n = 0; }
+                }
             } else {
                 let (c,cc) = get(mem, i*step+2)?;
                 let flat = ge.used(0x50) == 0 || clear;
                 let mut pieces=[a,b,c,a,b,c];
                 let mut used=3;
-                if a.z<0.0 || b.z<0.0 || c.z<0.0 { continue; }
+                // (One past the near plane may be cut off below.)
+                let clip=transform.is_some() && ge.used(0x1c)!=0;
+                if [(&a,&ca),(&b,&cb),(&c,&cc)].iter().any(|(v,c)| v.z<0.0 && !(clip && !c.v.visible())) { continue; }
                 if transform.is_some() {
                     let corners=[ca,cb,cc];
-                    if corners.iter().all(|c|c.v.z>c.v.w) || corners.iter().all(|c|c.v.z < -c.v.w) { continue; }
-                    if ge.used(0x1c)!=0 {
+                    if corners.iter().fold(63,|mask,c| mask & c.outside())!=0 { continue; }
+                    if clip {
                         let mut cut=[ca;6];
                         used=geclip::cut(&corners,&viewport,&mut cut);
                         for k in 0..used {
@@ -1603,6 +1648,7 @@ impl Visitor<'_> {
                     } else if corners.iter().any(|c|c.v.w<=0.0 || !viewport.in_range(&c.v)) { continue; }
                 }
                 for tri in pieces[..used].chunks_exact(3) {
+                if tri.iter().any(|v| v.z<0.0) { continue; }
                 // The GE keeps the fragments whose depth lies in its range
                 // and drops the rest (ppsspp-ref Software/Rasterizer.cpp,
                 // minz and maxz). Depth is linear in screen space, as every
@@ -1634,12 +1680,6 @@ impl Visitor<'_> {
                 if n==batch.len() { submit(&batch,None)?; n=0; }
                 }
                 }
-                continue;
-            }
-            n += per;
-            if n == batch.len() {
-                submit(&batch[..n],None)?;
-                n = 0;
             }
         }
         if n != 0 {
@@ -1928,6 +1968,39 @@ mod tests {
         }
         play(&mut r, &list);
         assert_eq!(r.draws.iter().map(|v| (v.rgba & 0xff_ffff, v.specular)).collect::<Vec<_>>(), [(0,0xff00);3]);
+    }
+
+    /// A line with an end past the near plane loses that part of it, and a
+    /// point there is not drawn.
+    #[test]
+    fn a_line_is_cut_at_the_near_plane() {
+        let mut r = Rig::new();
+        let mut list = vec![0x1008_0000];
+        transformed(&mut list);
+        list.extend([0x1c00_0001, 0x0100_1000, 0x1200_0180, 0x0401_0002, 0x0100_1000, 0x0400_0002,
+            0x0f00_0000, 0x0c00_0000]);
+        // From z -3 to 1 with w 1: the plane is half of the way.
+        r.words(4096, &[0.0f32.to_bits(), 0.25f32.to_bits(), (-3.0f32).to_bits(),
+            0.5f32.to_bits(), 0.25f32.to_bits(), 1.0f32.to_bits()]);
+        play(&mut r, &list);
+        let xs: Vec<_> = r.draws.iter().map(|v| v.x).collect();
+        let (left,right) = (xs.iter().cloned().fold(f32::MAX,f32::min), xs.iter().cloned().fold(0.0,f32::max));
+        assert_eq!((left,right), (64.0,129.0));
+    }
+
+    /// The GE draws a sprite whose corners differ in fog as two halves, each
+    /// with the other corner's.
+    #[test]
+    fn a_fogged_sprite_is_two_halves() {
+        let mut r = Rig::new();
+        let mut list = vec![0x1008_0000];
+        transformed(&mut list);
+        list.extend([0x1f00_0001, 0xcd00_0000, 0xce3f_8000, 0x0100_1000, 0x1200_0180, 0x0406_0002,
+            0x0f00_0000, 0x0c00_0000]);
+        r.words(4096, &[0.0f32,0.0,0.25,0.5,0.5,0.75].map(f32::to_bits));
+        play(&mut r, &list);
+        let half = |v: &[Vertex]| (v[0].x, v[1].x, v[0].fog);
+        assert_eq!((half(&r.draws[..6]), half(&r.draws[6..])), ((0.0,64.0,0.75),(64.0,128.0,0.25)));
     }
 
     /// A morphed vertex is skinned after its targets have been summed.

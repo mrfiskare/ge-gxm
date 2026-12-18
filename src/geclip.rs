@@ -19,6 +19,28 @@ use nativeres_core::transform::ClipVertex;
 #[derive(Clone,Copy,Default)]
 pub struct Corner { pub v: ClipVertex, pub q: f32, pub specular: u32 }
 
+impl Corner {
+    /// The planes the corner is past, a bit each: the GE compares the
+    /// coordinates with w as they are (`OutsideMask`), and draws nothing of
+    /// a primitive whose corners are all past the same one.
+    pub fn outside(&self) -> u32 {
+        let ClipVertex { x, y, z, w, .. } = self.v;
+        [x > w, -x > w, y > w, -y > w, z > w, -z > w].into_iter().enumerate()
+            .fold(0, |mask, (i, past)| mask | (past as u32) << i)
+    }
+}
+
+/// The part of a line before the near plane, if it has one
+/// (`ProcessLine`).
+pub fn cut_line(a: &Corner, b: &Corner) -> Option<(Corner, Corner)> {
+    match (a.v.visible(), b.v.visible()) {
+        (true, true) => Some((*a, *b)),
+        (true, false) => Some((*a, near_point(a, b))),
+        (false, true) => Some((near_point(b, a), *b)),
+        (false, false) => None,
+    }
+}
+
 /// Where the edge from `inside` to `outside` crosses the near plane
 /// (`TransformUnit::NearPlaneT`).
 fn near_t(inside: &ClipVertex, outside: &ClipVertex) -> f32 {
