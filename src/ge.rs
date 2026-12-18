@@ -133,7 +133,8 @@ impl Textures {
         let address = desc.address;
         let end = match address {
             0x08000000..=0x0bffffff => 0x0c000000,
-            0x04000000..=0x041fffff => 0x04200000,
+            // Video memory answers to four mirrors of the same 2 MiB.
+            0x04000000..=0x047fffff => (address & !0x1f_ffff) + 0x20_0000,
             _ => return Err(-29),
         };
         if len > end-address { return Err(-3); }
@@ -768,7 +769,11 @@ impl Visitor<'_> {
         let through = f.is_through() || given.is_some();
         // Every draw buffer format is drawn: the narrow ones keep their own
         // precision in the native-color shader.
-        if !check(Command((u32::from(op::VERTEX_TYPE) << 24) | f.0)) { return Err(-21); }
+        // Vertices with no position draw nothing: the GE ignores them
+        // (ppsspp-ref VertexDecoderCommon.cpp, "vertices without position
+        // found (and ignored)").
+        if f.0 & 0x180 == 0 { return Ok(0) }
+        if !check(Command((u32::from(op::VERTEX_TYPE) << 24) | f.0)) { return Err(-21) }
         // The buffer this draw draws into. Its region says how much of it is
         // drawn in; the GE's own buffers are at most a thousand pixels
         // across, and a backend has to hold every one a list draws into.
@@ -777,9 +782,9 @@ impl Visitor<'_> {
             format: ge.framebuffer_pixel_format(),
             width: ge.framebuffer_stride().min((region & 1023) + 1),
             height: (region >> 10) + 1, depth: ge.depth_buffer().0 };
-        if target.stride == 0 || target.stride > 1024 || target.height > 1024 { return Err(-21) }
+        if target.stride == 0 || target.stride > 1024 || target.height > 1024 { return Err(-45) }
         if !self.drawn[..self.drawn_count].contains(&target) {
-            *self.drawn.get_mut(self.drawn_count).ok_or(-21)? = target;
+            *self.drawn.get_mut(self.drawn_count).ok_or(-46)? = target;
             self.drawn_count += 1;
         }
         let (left, top, right, bottom) = ge.scissor();
@@ -787,7 +792,7 @@ impl Visitor<'_> {
         let clear = ge.is_clear_mode();
         let textured = !clear && ge.is_texture_enabled();
         let morph_count=f.morph_count();
-        if morph_count>1 && (through || f.has_weights() || textured || !matches!((f.0>>2)&7,0|7)) { return Err(-27); }
+        if morph_count>1 && (through || f.has_weights()) { return Err(-27); }
         let morph_weights: [f32;8]=core::array::from_fn(|i| nativeres_core::ge_state::float24(ge.register(0x2c+i as u8)));
         let blend = !clear && ge.is_blend_enabled();
         let alpha_test = !clear && ge.register(0x22)!=0;
@@ -1067,6 +1072,7 @@ impl Visitor<'_> {
                     let mut pos=[0.0;3];
                     let mut norm=[0.0;3];
                     let mut color=[0.0;4];
+                    let mut uv=[0.0;2];
                     for target in 0..morph_count {
                         let at=address.checked_add(target*(layout.size/morph_count)).ok_or(-3)?;
                         let skew=at&3;
@@ -1084,9 +1090,12 @@ impl Visitor<'_> {
                         if let Some(c)=vertex.color {
                             for (acc,chan) in color.iter_mut().zip(c.to_le_bytes()) { *acc+=chan as f32*weight; }
                         }
+                        for i in 0..2 { uv[i]+=vertex.texcoord[i]*weight; }
                     }
-                    if !pos.iter().chain(norm.iter()).chain(color.iter()).all(|v| v.is_finite()) { return Err(-35); }
+                    if !pos.iter().chain(norm.iter()).chain(color.iter()).chain(uv.iter()).all(|v| v.is_finite()) { return Err(-35); }
                     raw.position=pos;
+                    raw.texcoord=uv;
+                    [v.u,v.v]=uv;
                     raw.color=raw.color.map(|_| u32::from_le_bytes(color.map(|c| c as u8)));
                     normal=normal.map(|_|norm);
                     [v.x,v.y,v.z]=pos;
@@ -1119,14 +1128,16 @@ impl Visitor<'_> {
                 if clip.w>0.0 { return Ok((screen(&clip)?,clip)); }
                 return Ok((Vertex{rgba:color,..Vertex::default()},clip));
             }
-            if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() || v.z < 0.0 || v.z > 65535.0 {
-                return Err(-33);
-            }
+            if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() { return Err(-33); }
             if textured && (!v.u.is_finite() || !v.v.is_finite()) { return Err(-34); }
             // Through mode: the GE keeps 1/16 of a pixel, truncated toward
             // zero (PPSSPP TransformUnit::ReadVertex without a transform).
             let subpixel = |value: f32| ((value*16.0) as i32) as f32/16.0;
-            Ok((Vertex { x: subpixel(v.x), y: subpixel(v.y), z: (v.z as u32) as f32 / 65535.0,
+            // A through-mode depth is the low sixteen bits of the number
+            // the vertex holds, which is what the GE keeps of it
+            // (ppsspp-ref TransformUnit::ReadVertex, (u16)pos[2]).
+            Ok((Vertex { x: subpixel(v.x), y: subpixel(v.y),
+                z: ((v.z as i64 as u32) & 0xffff) as f32 / 65535.0,
                         rgba: v.color.unwrap_or(ge.material_color()), w:1.0,fog:1.0,
                         u: if !textured { v.u } else if through { v.u/tw as f32 } else { v.u*uscale },
                         v: if !textured { v.v } else if through { v.v/th as f32 } else { v.v*vscale } },clip))
@@ -1703,10 +1714,9 @@ mod tests {
     struct Probe { memory: Vec<u8>, vram: Vec<u8>, draws: Vec<(Vec<Vertex>, u32, u32, [[f32;4];4], [f32;4], [f32;4], u32, u32, [f32;4], u32)> }
     extern "C" fn probe_read(p: *mut c_void, addr: u32, n: u32) -> *const u8 {
         let r = unsafe { &mut *p.cast::<Probe>() };
-        if let Some(start) = addr.checked_sub(0x0400_0000).map(|a| a as usize) {
-            if start < r.vram.len() {
-                return r.vram.get(start..start + n as usize).map_or(core::ptr::null(), |s| s.as_ptr());
-            }
+        if !r.vram.is_empty() && addr >> 24 == 4 {
+            let start = (addr & 0x1f_ffff) as usize;
+            return r.vram.get(start..start + n as usize).map_or(core::ptr::null(), |s| s.as_ptr());
         }
         let Some(start) = addr.checked_sub(BASE).map(|a| a as usize) else { return core::ptr::null() };
         r.memory.get(start..start + n as usize).map_or_else(|| {
@@ -1787,8 +1797,11 @@ mod tests {
             while at + 8 <= end {
                 let address = u32::from_le_bytes(bytes[at..at+4].try_into().unwrap()) as usize;
                 let length = u32::from_le_bytes(bytes[at+4..at+8].try_into().unwrap()) as usize;
-                let offset = address - 0x0400_0000;
-                probe.vram[offset..offset+length].copy_from_slice(&bytes[at+8..at+8+length]);
+                // Video memory answers to four mirrors of the same 2 MiB.
+                let offset = address & 0x1f_ffff;
+                let room = probe.vram.len() - offset;
+                probe.vram[offset..offset+length.min(room)]
+                    .copy_from_slice(&bytes[at+8..at+8+length.min(room)]);
                 at += 8 + (length + 3)/4*4;
             }
         }

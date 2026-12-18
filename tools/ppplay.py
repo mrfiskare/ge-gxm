@@ -196,6 +196,9 @@ def main():
             entry = dict(recording=name, frame=index, counts=counts, skipped=why)
             if image is not None:
                 job = f'dump-{short}-{index}'
+                # Two recordings of the same report share a short name.
+                while (args.export/f'{job}.gep').exists():
+                    job += '_'
                 # 'GEPD': like a probe job, but the fourth word counts the
                 # list's words instead of an expected checksum, and a fifth
                 # says how many bytes of video memory follow the list's own.

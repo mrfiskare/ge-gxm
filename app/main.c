@@ -408,8 +408,9 @@ static void fixture(unsigned mode) {
 static const uint8_t *guest(void *p, uint32_t address, uint32_t size) {
     (void)p;
     if (probe_size) {
-        if (vram_held && address-0x04000000u < sizeof(vram_memory)) {
-            uint32_t offset=address-0x04000000u;
+        /* Video memory answers to four mirrors of the same 2 MiB. */
+        if (vram_held && (address>>24)==4) {
+            uint32_t offset=address&0x1fffffu;
             return size<=sizeof(vram_memory)-offset ? vram_memory+offset : NULL;
         }
         uint32_t offset=address-RAM;
@@ -447,9 +448,11 @@ static int external_probes(Ge *ge) {
                 uint32_t chunk[2];
                 if (sceIoRead(f,chunk,sizeof(chunk))!=(int)sizeof(chunk)) { failed++; break; }
                 left-=8;
-                unsigned bytes=(chunk[1]+3)&~3u, offset=chunk[0]-0x04000000u;
-                if (bytes>left || offset>=sizeof(vram_memory) || bytes>sizeof(vram_memory)-offset) { failed++; break; }
-                if (sceIoRead(f,vram_memory+offset,bytes)!=(int)bytes) { failed++; break; }
+                unsigned bytes=(chunk[1]+3)&~3u, offset=chunk[0]&0x1fffffu;
+                if (bytes>left) { failed++; break; }
+                unsigned room=bytes<sizeof(vram_memory)-offset ? bytes : sizeof(vram_memory)-offset;
+                if (sceIoRead(f,vram_memory+offset,room)!=(int)room ||
+                    (bytes>room && sceIoLseek(f,bytes-room,SCE_SEEK_CUR)<0)) { failed++; break; }
                 left-=bytes;
                 vram_held=1;
             }
