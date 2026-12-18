@@ -12,17 +12,52 @@ profile with a cold shader cache, at a 1x emulator resolution multiplier.
 | Host GE tests | 12/12, including 23 hardware-derived transfer stride/size observations |
 | Recorded PPSSPP frames through this front end and GXM backend | 35/39 rendered (`rc=0`); the four refusals are characterized below |
 | Opcode inventory | 256 rows: 230 restricted, 22 unknown, 3 unsupported, 1 disable-only |
-| Physical Vita | NOT TESTED |
+| Physical Vita, built-in suite | 226/226 on one console, with a clean shutdown; see [below](#physical-vita) |
+| Physical Vita, PSP probes and recorded frames | NOT TESTED |
 
-Evidence: suite and probes `build/vita3k-1797585680697912700/`; recorded
-frames `build/vita3k-1797585793535554600/`. `guest.log`, `jobs.txt` and
+Evidence: suite and probes `build/vita3k-1797588563929669300/`; recorded
+frames `build/vita3k-1797588663053156100/`. `guest.log`, `jobs.txt` and
 `guest.pixels` identify cases, expected and actual CRC, rejection stages and
 mismatched raw pixels. Package SHA-256:
-`4cc65e80abb05e22a0a513bc20ef73978c3b3c02a864b9debbeac19ca9342c36`, which
+`3828435c283ca76ea3eb6e071e6985a728182417249cda78d4b0933da027253c`, which
 names the artifact these runs used: the VPK is a zip, and its entry times
 change from build to build, so the same sources do not hash the same twice. Vita3K
 executable SHA-256:
 `12ba947bc4b889a9386b1ea5ca20f39bdc1b45270caa3ceb548ffdc9692c5ab4`.
+
+In Vita3K the app does not get past destroying the GXM context when it exits,
+so those logs end at `CLEAN context` without a `DONE` line, and
+`tools/replay_vita3k.py` reports `FAIL` although every suite case passes. This
+was already so before the changes below. The same package shuts down cleanly
+on a console.
+
+### Physical Vita
+
+| | |
+|---|---|
+| Date | 2026-12-18 |
+| Revision | `9aad179` |
+| Package SHA-256 | `3828435c283ca76ea3eb6e071e6985a728182417249cda78d4b0933da027253c`, the one the Vita3K runs above used |
+| Command | `vitactl.py run-app` from [ge-vita-companion](https://github.com/mrfiskare/ge-vita-companion), as in the [README](../README.md#physical-vita) but with `--timeout 400` |
+| Result | `INIT rc=0`, `SUITE cases=226 failed=0`, `DONE rc=0 cleanup=0` |
+| Firmware, model and clocks | Not recorded |
+
+Limitations: this is one console, with VitaCompanion 1.12 loaded. Only the
+built-in suite ran; the PSP probes and recorded frames did not. The times in
+the log include synchronization and readback, so they say nothing about GPU or
+game performance.
+
+The first run on this console, at `641acf8`, failed in `gpu_init`. Vita3K had
+accepted all of the following, and a console did not:
+
+| Observed on the console | Cause and change |
+|---|---|
+| `gpu_init` returned `0x80024302`, no free physical page | newlib's default 128 MiB heap left 112 MiB, less than the app allocates. The heap is now 64 MiB and the build asserts the budget. |
+| Ending a scene returned `0x805B0003`, and every later case failed | The scene's notification was not in GXM's notification region. |
+| Every case was black | `DF32M_S8` has a mask bit, and the depth surface was loaded from zeroed memory. The format is now `DF32_S8`. |
+| 28 logic operation cases kept only the NOR term | The fragment program took bits apart by shifting an `unsigned char` vector. It now does so in float. |
+| The app stopped about 12 seconds into the suite on an idle console | It now sends a power tick for every case. That this is the idle display timer is an inference from the fix. |
+| Shutdown returned `0x80290006`, `0x805B000C` and `0x80024703` in turn | An immediate frame buffer change, a vertex program that was not released, and a pool that was freed while mapped. |
 
 ### The four hardware probes that still differ
 
@@ -45,7 +80,7 @@ for every pixel, so the two levels are mixed on the CPU before upload.
 
 ### Timing
 
-The built-in suite's median case took 28.5 ms per iteration at 480×272 and
+These figures are from the package before the changes above. The built-in suite's median case took 28.5 ms per iteration at 480×272 and
 134.7 ms at 960×544. The 39 recorded frames took 73.6 s of guest time in
 total, and across repeated runs 74.3 s (median of five) with the backend's
 state cache against 75.5 s (median of three) without it; single runs ranged

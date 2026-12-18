@@ -6,7 +6,8 @@ The translation core of the ecosystem: runs PSP GE display lists and issues nati
 
 **Status: In development · partial implementation.** It is not a complete GE replacement. Unsupported
 commands and parameter combinations return errors instead of falling back to a software renderer. Read
-[coverage](docs/coverage.md) before integrating it. Physical Vita hardware has not been tested.
+[coverage](docs/coverage.md) before integrating it. The built-in suite passes on a physical Vita; PSP probes and
+recorded frames have only been run in Vita3K.
 
 ## Purpose
 
@@ -33,12 +34,13 @@ The ecosystem draws PSP games at the Vita's native 960×544 with GXM, alongside 
 | Repository | Role | Status |
 |---|---|---|
 | **ge-gxm** (this repository) | PSP GE → Vita GXM translation core | In development |
-| [ge-bench](https://github.com/mrfiskare/ge-bench) | Baselines, profiling and regression measurements | Planned · scaffold only |
+| [ge-bench](https://github.com/mrfiskare/ge-bench) | Baselines, profiling and regression measurements | Software verified; hardware deferred |
 | [adrenaline-native-res](https://github.com/mrfiskare/adrenaline-native-res) | Integration fork of NativeRes; the final product | Fork · integration planned |
 | [ge-capture](https://github.com/mrfiskare/ge-capture) | Low-overhead, faithful live GE capture and transport | Planned · scaffold only |
 | [ge-cache](https://github.com/mrfiskare/ge-cache) | Graphics resource reuse and invalidation | Planned · scaffold only |
 | [ge-fast](https://github.com/mrfiskare/ge-fast) | Measured performance patches for ge-gxm | Planned · scaffold only |
 | [ge-present](https://github.com/mrfiskare/ge-present) | Nonblocking frame delivery and pacing | Planned · scaffold only |
+| [ge-vita-companion](https://github.com/mrfiskare/ge-vita-companion) | Optional access to a physical Vita for hardware checks | In development |
 
 Development order: ge-gxm completion → ge-bench → adrenaline-native-res integration → ge-capture →
 ge-cache → ge-fast → ge-present → final integration and hardware validation in the fork.
@@ -108,6 +110,25 @@ For Vita3K pixel diagnostics on an installed build, use `python tools/replay_vit
 disposable emulator profile. It snapshots the configuration and saves per-run evidence under `build/`.
 `tests/vita3k-request.json` describes the automated install-and-observe run.
 
+### Physical Vita
+
+[ge-vita-companion](https://github.com/mrfiskare/ge-vita-companion) can run the suite on a console of your own. It
+is optional: no build, host test or Vita3K run needs it. Set it up as its README describes, with `GEGPU0001` in
+`allowed_titleids` and the log and stop file below in `write_roots`, then run:
+
+```sh
+export GE_VITA_COMPANION="${GE_VITA_COMPANION:-../ge-vita-companion}"
+python "$GE_VITA_COMPANION/tools/vitactl.py" status    # exit 4: no Vita, report the run as not run
+python "$GE_VITA_COMPANION/tools/vitactl.py" run-app --vpk build/vita/gecheck.vpk \
+  --log ux0:data/gegpu0001.log --until "^SUITE cases=" --timeout 900 \
+  --stop-file ux0:data/gegpu0001.stop --stopped "^DONE " \
+  --out build/hardware/gegpu0001.log
+```
+
+It installs the VPK, runs the suite, saves the log and removes the app again. Exit code 0 means only that the log
+was collected. The suite passed if the log has `INIT rc=0`, `failed=0` in its `SUITE` line and
+`DONE rc=0 cleanup=0`. On Windows, build in WSL and run `vitactl` wherever the Vita can be reached.
+
 ## Validation status
 
 Measured results, conditions and reproduction commands are in [docs/validation.md](docs/validation.md).
@@ -120,7 +141,8 @@ In summary:
 - **Recorded PPSSPP frames:** 35 of 39 recorded frames render through this front end and the GXM backend
   in Vita3K. Two want a palette and one a texture that the recording does not contain, and one generates
   a projective texture coordinate whose third component is not positive at a corner.
-- **Physical Vita:** not tested.
+- **Physical Vita:** the built-in suite passes 226/226 on one console. The PSP probes, recorded frames and
+  performance have not been tested there.
 
 Emulator timings are functional evidence, not handheld performance.
 

@@ -22,7 +22,8 @@ alpha checks in stencil cases. A fractional-edge triangle has an independent 2x 
 target is rendered directly. The 480x272 result is enlarged only for presentation. The external runner
 compares actual 1x RGBA output to recorded PSP CRCs. Recorded PPSSPP frames are replayed through the
 same front end and GXM backend and checked for the stage they reach, not against a reference image.
-Physical Vita: **NOT TESTED**.
+Physical Vita: the built-in suite passes; the probes and recorded frames are **NOT TESTED** there. See
+[validation](validation.md#physical-vita).
 
 The PPSSPP source used to cross-reference semantics is `de655576d26d54aa77f820d5640f9a13cd5d3197`; the
 PSP probe reference is `pspautotests` `56b23ce9491ff1a69b8a1639a40c6923e38131dd`. `tools/ppplay.py`
