@@ -91,15 +91,31 @@ struct Textures {
     /// The size the registers give what was decoded last. The GE reads only
     /// its first 512 texels each way.
     declared: (u32,u32),
+    /// What the last decode gave, for a draw that wants the same texels.
+    last: Option<Decoded>,
+    /// The bytes the decode under way has read: address and length of each
+    /// level.
+    sources: ([(u32,u32);8],usize),
+}
+/// A decoded texture and everything it was made from. It is good for as long
+/// as one call runs the list, until the list flushes the texture cache, loads
+/// a palette or copies a block.
+#[derive(Clone,Copy)]
+struct Decoded { registers: [u32;29], declared: (u32,u32), result: (u32,u32,u32,*const u8), sources: ([(u32,u32);8],usize) }
+impl Decoded {
+    fn registers(ge: &GeState) -> [u32;29] {
+        core::array::from_fn(|i| ge.used(match i { 0..=7 => 0xa0+i, 8..=15 => 0xa8+i-8, 16..=23 => 0xb8+i-16,
+            24 => 0xc2, 25 => 0xc3, 26 => 0xc5, 27 => 0xc6, _ => 0xc8 } as u8))
+    }
 }
 #[derive(Clone,Copy)]
 struct TextureCacheLine { address:u32, stamp:u32, valid:[u8;16], bytes:[u8;128] }
 impl TextureCacheLine { const EMPTY:Self=Self{address:u32::MAX,stamp:0,valid:[0;16],bytes:[0;128]}; }
 impl Textures {
     const fn new() -> Self { Self { palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
-        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],tick:0,serial:0,declared:(1,1) } }
+        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],tick:0,serial:0,declared:(1,1),last:None,sources:([(0,0);8],0) } }
 
-    fn flush(&mut self) { self.cache.fill(TextureCacheLine::EMPTY); self.tick=0; }
+    fn flush(&mut self) { self.cache.fill(TextureCacheLine::EMPTY); self.tick=0; self.last=None; }
     fn cache_read(&mut self,address:u32,bytes:&[u8],out:&mut [u8]) {
         out.copy_from_slice(bytes);
         for i in 0..bytes.len() {
@@ -124,12 +140,27 @@ impl Textures {
     fn load(&mut self, ge: &GeState, d: u32, mem: &mut impl PspMemory) -> i32 {
         let blocks = if d & 127 == 64 { 64 } else { d & 63 };
         if blocks == 0 { return 0; }
+        self.last = None;
         if mem.read_words(ge.clut_address(), &mut self.palette[..blocks as usize * 8]).is_none() { -3 } else { 0 }
     }
 
     /// Reads the guest texture, with every mip level the GE could select, laid
     /// out as GXM wants them. Returns its size, the level count and the pixels.
     fn decode(&mut self, ge: &GeState, vram: &mut Vram, host: &Host) -> Result<(u32,u32,u32,*const u8),i32> {
+        let registers = Decoded::registers(ge);
+        if let Some(last) = &self.last {
+            let (sources, count) = &last.sources;
+            if last.registers == registers && !sources[..*count].iter().any(|&(at,len)| vram.newer(at,len)) {
+                self.declared = last.declared;
+                return Ok(last.result);
+            }
+        }
+        (self.last, self.sources.1) = (None, 0);
+        let result = self.decode_again(ge, vram, host)?;
+        self.last = Some(Decoded { registers, declared: self.declared, result, sources: self.sources });
+        Ok(result)
+    }
+    fn decode_again(&mut self, ge: &GeState, vram: &mut Vram, host: &Host) -> Result<(u32,u32,u32,*const u8),i32> {
         self.serial = self.serial.wrapping_add(1);
         let mut desc = texture::describe_current_texture(ge);
         let size = ge.used(0xb8);
@@ -276,6 +307,8 @@ impl Textures {
         }
         let raw=unsafe{slice::from_raw_parts_mut(self.raw,len as usize)};
         vram.clean(host,address,len)?;
+        let (sources, count) = &mut self.sources;
+        if let Some(source) = sources.get_mut(*count) { *source = (address,len); *count += 1; }
         let in_vram=address<0x0800_0000;
         let mut done=0u32;
         while done<len {
@@ -910,6 +943,7 @@ impl Visitor<'_> {
         Ok(())
     }
     fn transfer(&mut self, mode: u32, ge: &GeState) -> Result<(), i32> {
+        self.textures.last = None;
         let bpp = 2 << mode;
         let size = ge.used(0xee);
         let cols = (size & 1023) + 1;
@@ -1862,6 +1896,8 @@ pub unsafe extern "C" fn ge_sync(ge: *mut Ge, address: u32, bytes: u32, writing:
 pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, read: Option<Read>, write: Option<Write>, buffers: *const Buffers, draw: Option<Draw>, user: *mut c_void) -> i32 {
     let (Some(ge), Some(read), Some(draw)) = (ge.as_mut(), read, draw) else { return -1 };
     if !ge.active || budget == 0 || stall & 3 != 0 { return -1; }
+    // The caller may have written anything since the last call.
+    ge.textures.last = None;
     let stopped = core::cell::Cell::new(false);
     let mut memory = Memory { read, user, stopped: &stopped };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };

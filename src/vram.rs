@@ -254,6 +254,15 @@ impl Vram {
         })
     }
 
+    /// Whether a buffer holds anything newer than guest memory here.
+    pub(crate) fn newer(&self, address: u32, bytes: u32) -> bool {
+        if address & 0x3f80_0000 != 0x0400_0000 || bytes == 0 { return false }
+        let offset = address & (VRAM-1);
+        let bytes = bytes.min(VRAM);
+        let drawn = |range: core::ops::Range<usize>| self.owner[range].iter().any(|o| o & NEWER != 0);
+        drawn(Self::blocks(offset, bytes)) || offset+bytes > VRAM && drawn(Self::blocks(0, offset+bytes-VRAM))
+    }
+
     fn each_part(&mut self, address: u32, bytes: u32,
         mut f: impl FnMut(&mut Self, core::ops::Range<usize>) -> Result<(),i32>) -> Result<(),i32> {
         // A read of anything else has nothing to do with video memory.
