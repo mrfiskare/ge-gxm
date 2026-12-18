@@ -274,7 +274,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
      * ended scene drew from has been rendered, so none of it is needed. */
     uint32_t wanted = bytes + 16;
     if (!r->source.address && (textured || advanced))
-        wanted += (textured ? r->texture_width*r->texture_height : 8) * 4;
+        wanted += (textured ? (r->texture_width < 8 ? 8 : r->texture_width)*r->texture_height : 8) * 4;
     if (wanted > g->bytes - g->used) {
         uint32_t pitch = 0;
         if (!g->scene || !g->scene(g->scene_user, &g->target, 1, &pitch)) return -48;
@@ -373,7 +373,12 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         unsigned width=textured?r->texture_width:8, height=textured?r->texture_height:1;
         /* Mip levels arrive stacked in one texture (ge.rs decode_levels),
          * so the height already covers them all. */
-        uint32_t size = width * height * 4;
+        /* A linear texture's rows are whole multiples of eight texels; the
+         * GE's narrowest are one, two and four, so those are padded. A
+         * stride would say their width as well, but the console refuses to
+         * repeat a texture that has one. */
+        unsigned narrow = textured && !feedback && width < 8;
+        uint32_t size = (narrow ? 8 : width) * height * 4;
         /* Deduplicate the immutable GXM upload, not the guest memory read.
          * Guest writes and CLUT reloads remain visible on the next draw. */
         uint32_t offset = g->texture_offset;
@@ -383,11 +388,13 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
          * once per primitive. */
         unsigned known = !r->source.address && textured && r->texture == g->last_texture
             && r->texture_serial == g->last_serial && size == g->texture_bytes;
-        if (!feedback && !known && (!textured || size != g->texture_bytes || memcmp(g->arena + offset,r->texture,size)!=0)) {
+        if (!feedback && !known && (!textured || narrow || size != g->texture_bytes || memcmp(g->arena + offset,r->texture,size)!=0)) {
             offset = (g->used + 15u) & ~15u;
             if (offset > g->bytes || size > g->bytes - offset) return -6;
             if (textured) {
-                memcpy(g->arena + offset,r->texture,size);
+                if (narrow) for (unsigned y = 0; y < height; ++y)
+                    memcpy(g->arena + offset + y*32, (const uint32_t *)r->texture + y*width, width*4);
+                else memcpy(g->arena + offset,r->texture,size);
                 g->texture_offset = offset;
                 g->texture_bytes = size;
             } else memset(g->arena + offset,255,size);
@@ -418,18 +425,12 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             rc = sceGxmTextureInitLinearStrided(&t,
                 (uint32_t *)drawn + (uint64_t)r->source_row*feedback*pitch + r->source_column*feedback,
                 SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width*feedback, height*feedback, pitch*4);
-        } else if (width < 8) {
-            /* A linear texture's rows are whole multiples of eight texels;
-             * the GE's narrowest are one, two and four, which a stride says
-             * exactly. */
-            rc = sceGxmTextureInitLinearStrided(&t, texels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
-                width, height, width*4);
         } else rc = sceGxmTextureInitLinear(&t, texels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
             width, height, 1);
         /* The fragment program fetches its own texels, mip levels included. */
         /* A strided texture takes its minifying filter from the magnifying
          * one: the bits that would hold it are part of its stride. */
-        if (!rc && !feedback && width >= 8) rc = sceGxmTextureSetMinFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
+        if (!rc && !feedback) rc = sceGxmTextureSetMinFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
         if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
         if (!rc) rc = sceGxmTextureSetUAddrMode(&t, r->texture_wrap & 1 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
         if (!rc) rc = sceGxmTextureSetVAddrMode(&t, r->texture_wrap & 0x100 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);

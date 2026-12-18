@@ -35,7 +35,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer", "textured colour test", "textured line", "textured point", "indexed patch", "skinned patch", "texture matrix uv", "shade mapped uv", "projective texture matrix",
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
-    "logic set", "mip interpolation", "fog half", "fog whole"};
+    "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -509,17 +509,19 @@ static void fixture(unsigned mode) {
         ram[cursor++] = 4<<16 | 4; vertex(320, 192, 10000, 0xffffffff);
         cmd(0x04, 6 << 16 | 2);
     }
-    if (mode==84) {
+    if (mode==84 || mode==113) {
         /* The narrowest textures the GE draws: four texels across, whose
-         * rows are not the eight a linear texture holds. */
+         * rows are not the eight a linear texture holds. The second case
+         * repeats it twice each way. */
+        unsigned reach = mode==84 ? 4 : 8;
         for (unsigned y=0; y<4; ++y) for (unsigned x=0; x<4; ++x)
             ram[TEXELS/4 + y*4 + x] = 0xff000000 | tex_colors[(x>=2) + 2*(y>=2)];
         cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
         cmd(0xa0, TEXELS); cmd(0xa8, 0x080004); cmd(0xb8, 0x0202);
-        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xc3, 3); cmd(0xc7, mode==84 ? 0x101 : 0); cmd(0xc9, 0x103);
         cmd(0xcb, 0); cmd(0x1e, 1);
         ram[cursor++] = 0; vertex(64, 64, 10000, 0xffffffff);
-        ram[cursor++] = 4<<16 | 4; vertex(320, 192, 10000, 0xffffffff);
+        ram[cursor++] = reach<<16 | reach; vertex(320, 192, 10000, 0xffffffff);
         cmd(0x04, 6 << 16 | 2);
     }
     if (mode==83) {
@@ -945,6 +947,10 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         return cx >= 200*scale && cy >= 120*scale && 4*cx + 7*cy <= 3880*scale ? GREEN : BLUE;
     }
     if (mode==85) return x>=144 && x<272 && y>=60 && y<220 ? GREEN : BLUE;
+    if (mode==113 && x>=64 && x<320 && y>=64 && y<192) {
+        unsigned tx=(x-64)*8/256&3, ty=(y-64)*8/128&3;
+        return tex_colors[(tx>=2) + 2*(ty>=2)];
+    }
     if (mode==84 && x>=64 && x<320 && y>=64 && y<192) {
         unsigned tx=(x-64)*4/256, ty=(y-64)*4/128;
         return tex_colors[(tx>=2) + 2*(ty>=2)];
