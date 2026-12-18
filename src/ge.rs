@@ -797,7 +797,7 @@ impl Visitor<'_> {
         let blend = !clear && ge.is_blend_enabled();
         let alpha_test = !clear && ge.register(0x22)!=0;
         let tests = !clear && ((!textured && alpha_test) || ge.register(0x27)!=0);
-        if (tests || prim<3) && textured { return Err(-22); }
+        if prim<3 && textured { return Err(-22); }
         use nativeres_core::blend::{stencil,stencil_uniforms,Stencil};
         let stencil_ops=ge.register(0xdd);
         let alpha_mask=ge.register(0xe9);

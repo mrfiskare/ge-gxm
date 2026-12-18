@@ -31,7 +31,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "stencil depth fail replace", "stencil depth fail increment", "stencil depth fail decrement", "stencil depth fail invert",
     "depth never", "depth equal", "depth different", "depth lequal", "depth greater", "depth gequal",
     "texture repeat", "texture clamp edge",
-    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer"};
+    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer", "textured colour test"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -329,6 +329,24 @@ static void fixture(unsigned mode) {
         ram[cursor++] = 128<<16 | 128; vertex(288, 188, 10000, 0xffffffff);
         cmd(0x04, 6 << 16 | 2);
     }
+    if (mode==89) {
+        /* The colour test against a texel colour: the GE tests the colour
+         * the texture function left, not the primitive's (ppsspp-ref
+         * DrawPixel.cpp, after Rasterizer.cpp applies the texture). The
+         * texture replaces the colour, so each block is tested as itself,
+         * and the two that match the reference under the mask are kept. */
+        for (unsigned y=0; y<4; ++y) for (unsigned x=0; x<4; ++x)
+            ram[TEXELS/4 + y*4 + x] = 0xff000000 | tex_colors[(x>=2) + 2*(y>=2)];
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, TEXELS); cmd(0xa8, 0x080004); cmd(0xb8, 0x0202);
+        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        /* Keep the two blocks whose red matches the reference. */
+        cmd(0x27, 1); cmd(0xd8, 2); cmd(0xd9, 0xf0); cmd(0xda, 0xff);
+        ram[cursor++] = 0; vertex(64, 64, 10000, 0xffffffff);
+        ram[cursor++] = 4<<16 | 4; vertex(320, 192, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
     if (mode==87) {
         /* A texture whose texels differ in alpha, with the alpha test the
          * GE applies to each fragment after texturing (ppsspp-ref
@@ -603,6 +621,13 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         if (x < 160 || x >= 288 || y < 60 || y >= 188) return BLUE;
         unsigned tx = x - 160, ty = y - 60;
         return tx >= 16 && tx < 80 && ty >= 16 && ty < 80 ? GREEN : RED;
+    }
+    if (mode==89) {
+        /* The same four blocks, with the two whose red is not the
+         * reference rejected by the colour test. */
+        if (x < 64 || x >= 320 || y < 64 || y >= 192) return BLUE;
+        unsigned tx = (x - 64)*4/256, ty = (y - 64)*4/128, i = (tx>=2) + 2*(ty>=2);
+        return (tex_colors[i] & 0xff) == 0xf0 ? tex_colors[i] : BLUE;
     }
     if (mode==87) {
         /* The same four blocks as the narrow texture case, but the two odd

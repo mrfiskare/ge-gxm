@@ -114,7 +114,6 @@ __nativecolor __regformat unsigned char4 main(
     float2 px=floor(pixelPos/fog.y);
     float4 src=floor(color*(255/fog.y)+0.01);
     float4 dst=(float4)target;
-    unsigned char3 masked=(unsigned char3)src.rgb & (unsigned char3)colorMask.rgb;
     if (texMode.x>=0) {
         float2 st=uv;
         if (texMode.w!=0) {
@@ -164,6 +163,10 @@ __nativecolor __regformat unsigned char4 main(
     }
     float f=min(floor(saturate(fog.x/fog.y)*256+0.01),255);
     if (fogColor.a>0) src.rgb=floor((f*(src.rgb-fogColor.rgb)+fogColor.rgb*255+255)*(1.0/256));
+    // The colour test takes the fragment's own colour, as the texture
+    // function and the fog left it (ppsspp-ref DrawPixel.cpp, which tests
+    // after Rasterizer.cpp has applied both).
+    unsigned char3 masked=(unsigned char3)src.rgb & (unsigned char3)colorMask.rgb;
     float a=(float)((unsigned char)src.a & (unsigned char)test.w);
     float s=(float)(target.a & (unsigned char)stencil.w);
     // The alpha test applies whenever it is enabled; with it off the bounds
