@@ -1244,7 +1244,13 @@ impl Visitor<'_> {
         // A second colour of LIGHTMODE 1, which the native-color shader adds
         // once the texture has been applied. A clear has none.
         let second = !clear && ge.used(0x17)!=0 && lighting.as_ref().is_some_and(|l| l.separate_specular);
-        let generic = generic || second;
+        // A backend's own scissor works by tiles of 32 pixels, and only the
+        // native-color shader cuts a triangle at any other edge. Everything
+        // else is cut before it is submitted.
+        let off_tile = |edge: u32, end: u32| edge < end && edge%32 != 0;
+        let cut = (3..=5).contains(&prim) && (left%32 != 0 || top%32 != 0 ||
+            off_tile(u32::from(right)+1, target.width) || off_tile(u32::from(bottom)+1, target.height));
+        let generic = generic || second || cut;
         let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
         let matrix=transform.as_ref().map(|_| {
             let m=&ge.matrices;
@@ -2119,6 +2125,32 @@ mod tests {
         assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
         let mut run = || (r.run(&mut ge, 0, 100), ge.state.register(0x55));
         assert_eq!((run(), run()), ((3,1), (0,2)));
+    }
+
+    /// A triangle under a scissor that ends inside a 32-pixel tile goes to
+    /// the shader that cuts it there; one on tiles, or reaching the buffer's
+    /// own edge, needs none.
+    #[test]
+    fn a_scissor_inside_a_tile_takes_the_shader_that_cuts() {
+        extern "C" fn shaders(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+            unsafe { (*p.cast::<(Rig,Vec<u32>)>()).1.push((*r).shader); }
+            0
+        }
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 {
+            write(unsafe { &raw mut (*p.cast::<(Rig,Vec<u32>)>()).0 }.cast(), address, n)
+        }
+        let mut seen = (Rig::new(), Vec::<u32>::new());
+        let mut list = vec![0x1008_0000, 0x0100_1000, 0x1280_011c, 0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0x1600_0000 | 271<<10 | 479];
+        for (from, to) in [(0, 271<<10 | 479), (32<<10 | 64, 63<<10 | 95), (32<<10 | 65, 63<<10 | 95), (0, 63<<10 | 99)] {
+            list.extend([0x0100_1000, 0xd400_0000 | from, 0xd500_0000 | to, 0x0403_0003]);
+        }
+        list.extend([0x0f00_0000, 0x0c00_0000]);
+        seen.0.words(0, &list);
+        for (i,(x,y)) in [(0u32,0u32),(400,0),(0,200)].into_iter().enumerate() { seen.0.words(0x1000+i*12, &[0xff00ff00, y<<16 | x, 100]); }
+        let mut ge = Ge::new();
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(shaders), (&raw mut seen).cast()) }, 0);
+        assert_eq!(seen.1, [0,0,3,3]);
     }
 
     /// A morphed vertex is skinned after its targets have been summed.

@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -512,6 +512,24 @@ static void fixture(unsigned mode) {
         cmd(0x36, 0x0808); cmd(0x37, 0);
         for (unsigned j=0;j<4;j++) for (unsigned i=0;i<4;i++) vertex_float(96+i*64, 81+j*32, 10000, GREEN);
         cmd(5, 0x404);
+    }
+    if (mode==122) {
+        /* Triangles that leave the scissor on every side, plain and textured.
+         * None of its edges lies on one of GXM's 32-pixel tiles. */
+        cmd(0xd4, 65<<10 | 91); cmd(0xd5, 174<<10 | 257);
+        for (unsigned i=0;i<64;i++) ram[TEXELS/4+i]=0xff000000|RED;
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2);
+        cmd(0xa0, TEXELS); cmd(0xa8, 0x080008); cmd(0xb8, 0x0303);
+        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103); cmd(0xcb, 0);
+        for (unsigned half=0; half<2; ++half) {
+            static const uint8_t corner[6][2] = {{0,0}, {1,0}, {0,1}, {1,0}, {1,1}, {0,1}};
+            cmd(0x1e, half); cmd(0x01, cursor*4);
+            for (unsigned i=0;i<6;i++) {
+                ram[cursor++] = 0;
+                vertex(half ? 176+corner[i][0]*224 : corner[i][0]*176, 8+corner[i][1]*240, 10000, GREEN);
+            }
+            cmd(0x04, 3 << 16 | 6);
+        }
     }
     if (mode==85) {
         /* A rectangle whose depth runs across it, with a depth range that
@@ -1076,6 +1094,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==118) return x>=64 && x<320 && y>=64 && y<192 ? tex_colors[2] : BLUE;
     if (mode==120) return x>=64 && x<320 && y>=8 && y<264 ? ((y-8)*4 & 511) < 256 ? RED : GREEN : BLUE;
     if (mode==121) return x>=96 && x<288 && y>=81 && y<177 ? GREEN : BLUE;
+    if (mode==122) return x>=91 && x<=257 && y>=65 && y<=174 ? x<176 ? GREEN : RED : BLUE;
     if (mode==114) return x>=80 && x<336 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==85) return x>=144 && x<272 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==113 && x>=64 && x<320 && y>=64 && y<192) {

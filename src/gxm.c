@@ -60,6 +60,28 @@ struct GeGxm {
     } state;
 };
 
+/* Cuts what the textured vertex programs draw at the GE's scissor where the
+ * region clip, which works by tiles of 32 pixels, does not end at it: they
+ * clip at four distances, (x, y, -x, -y) + limits. The arena's fixed slot has
+ * limits no GE coordinate reaches: a copy per draw would make the emulator
+ * read the whole mapped arena behind that buffer again each time. */
+static int set_limits(GeGxm *g, const GeRaster *r) {
+    if (g->state.vertex_buffer) return 0;
+    const uint32_t *s = r->scissor;
+    unsigned scale = g->scale, at = INDEX_BYTES;
+    unsigned right = s[2]+1, bottom = s[3]+1;
+    if (s[0]*scale%32 || s[1]*scale%32 || (right < r->target.width && right*scale%32) ||
+        (bottom < r->target.height && bottom*scale%32)) {
+        const float limits[4] = {-(float)s[0], -(float)s[1], right, bottom};
+        at = (g->used + 15) & ~15u;
+        memcpy(g->arena + at, limits, sizeof(limits));
+        g->used = at + sizeof(limits);
+    }
+    int rc = sceGxmSetVertexUniformBuffer(g->ctx, 1, g->arena + at);
+    if (!rc) g->state.vertex_buffer = 1;
+    return rc;
+}
+
 static void recycle(GeGxm *g) {
     g->used = INDEX_BYTES + LIMIT_BYTES;
     g->texture_bytes = 0;
@@ -188,9 +210,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         if (rc) goto fail;
     }
     for (unsigned i = 0; i < INDEX_COUNT; ++i) ((uint16_t *)g->arena)[i] = i;
-    /* The textured vertex program's clip limits never change, so they live in
-     * a fixed slot: a per-draw copy would make the emulator re-read the whole
-     * mapped arena behind that buffer on every draw. */
+    /* The limits set_limits gives a draw whose scissor needs no cutting. */
     {
         static const float limits[4]={0,0,1024,1024};
         memcpy(g->arena+INDEX_BYTES,limits,sizeof(limits));
@@ -420,7 +440,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
      * When it fills, the scene ends and another begins on the same buffer,
      * which keeps what it holds, and the arena starts again: everything the
      * ended scene drew from has been rendered, so none of it is needed. */
-    uint32_t wanted = bytes + 16;
+    uint32_t wanted = bytes + 48;
     if (!r->source.address && (textured || advanced))
         wanted += (textured ? (r->texture_width < 8 ? 8 : r->texture_width)*r->texture_height : 8) * 4;
     if (wanted > g->bytes - g->used) {
@@ -466,6 +486,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, r->scissor[0]*g->scale, r->scissor[1]*g->scale,
             (r->scissor[2]+1)*g->scale - 1, (r->scissor[3]+1)*g->scale - 1);
         memcpy(g->state.scissor, r->scissor, sizeof g->state.scissor);
+        g->state.vertex_buffer = 0;
     }
     if (!held || g->state.depth_func != depth_func) {
         sceGxmSetFrontDepthFunc(ctx, depth_func);
@@ -489,10 +510,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         float fog[]={r->fog_color&255,(r->fog_color>>8)&255,(r->fog_color>>16)&255,0};
         int rc=sceGxmReserveFragmentDefaultUniformBuffer(ctx,&f);
         g->state.pixels=0;
-        if (!rc && !g->state.vertex_buffer) {
-            rc=sceGxmSetVertexUniformBuffer(ctx,1,g->arena+INDEX_BYTES);
-            if (!rc) g->state.vertex_buffer=1;
-        }
+        if (!rc) rc=set_limits(g,r);
         for (unsigned i=0;i<5 && !rc;i++)
             rc=sceGxmSetUniformDataF(f,g->planes[i],0,4,i==4?fog:i==3?origin:r->planes[i]);
         if (rc) return rc;
@@ -600,10 +618,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             float bilinear=(r->filter&1);
             float scaled=feedback?(float)feedback:1.0f;
             float size_info[]={width*scaled,height*scaled,bilinear?8.0f:0.0f,bilinear};
-            if (!rc && !g->state.vertex_buffer) {
-                rc=sceGxmSetVertexUniformBuffer(ctx,1,g->arena+INDEX_BYTES);
-                if (!rc) g->state.vertex_buffer=1;
-            }
+            if (!rc) rc=set_limits(g,r);
             unsigned j=r->frame_read;
             if (fragment!=7) {
                 if (!rc) rc=sceGxmSetUniformDataF(f,g->fog_scale[j],0,4,fog);
