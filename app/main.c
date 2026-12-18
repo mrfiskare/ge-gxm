@@ -35,7 +35,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer", "textured colour test", "textured line", "textured point", "indexed patch", "skinned patch", "texture matrix uv", "shade mapped uv", "projective texture matrix",
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
-    "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat"};
+    "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -423,7 +423,27 @@ static void fixture(unsigned mode) {
         /* A rectangle whose depth runs across it, with a depth range that
          * keeps its middle: the GE draws only the fragments inside the
          * range. Depth reaches 16320 at x=144 and 48960 at x=272, each a
-         * whole pixel away from any pixel's centre. */
+         * whole pixel away from any pixel's centre. The range applies to
+         * transformed vertices: these are, by matrices and a viewport that
+         * leave them where they are. */
+        static const float one[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        cmd(0xd6, 16320); cmd(0xd7, 48960); cmd(0x1c, 1);
+        cmd(0x3a, 0); for (unsigned i=0; i<12; ++i) cmd_float(0x3b, one[i + i/3]);
+        cmd(0x3c, 0); for (unsigned i=0; i<12; ++i) cmd_float(0x3d, one[i + i/3]);
+        cmd(0x3e, 0); for (unsigned i=0; i<16; ++i) cmd_float(0x3f, one[i]);
+        cmd_float(0x42, 256); cmd_float(0x43, 256); cmd_float(0x44, 65280);
+        cmd_float(0x45, 0); cmd_float(0x46, 0); cmd_float(0x47, 0);
+        cmd(0x4c, 0); cmd(0x4d, 0);
+        cmd(0x12, 0x180 | 0x1c); cmd(0x01, cursor*4);
+        static const float corner[6][3] = {{80,60,0}, {336,60,1}, {80,220,0}, {336,60,1}, {336,220,1}, {80,220,0}};
+        for (unsigned i=0; i<6; ++i) vertex_float(corner[i][0]/256, corner[i][1]/256, corner[i][2], GREEN);
+        cmd(0x04, 3 << 16 | 6);
+    }
+    if (mode==114) {
+        /* The same rectangle and range with its vertices in screen
+         * coordinates, where the GE has no depth range and draws all of it:
+         * a PSP shows displays drawn at depth 65535 while the range its 3D
+         * scene set ends at 32767 (PPSSPP FuncId.cpp, applyDepthRange). */
         cmd(0xd6, 16320); cmd(0xd7, 48960);
         cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4);
         vertex(80,60,0,GREEN); vertex(336,60,65280,GREEN); vertex(80,220,0,GREEN);
@@ -946,6 +966,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         unsigned cx = 2*px+1, cy = 2*py+1;
         return cx >= 200*scale && cy >= 120*scale && 4*cx + 7*cy <= 3880*scale ? GREEN : BLUE;
     }
+    if (mode==114) return x>=80 && x<336 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==85) return x>=144 && x<272 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==113 && x>=64 && x<320 && y>=64 && y<192) {
         unsigned tx=(x-64)*8/256&3, ty=(y-64)*8/128&3;
