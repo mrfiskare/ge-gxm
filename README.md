@@ -61,7 +61,7 @@ sh tools/build.sh         # Vita static libraries and VPK
 
 ### Conformance app
 
-The app runs every case at both resolutions at startup, and its panel lists 111 cases with their results. It also replays recorded PSP hardware probes and recorded PPSSPP frames placed in `ux0:data/` as `.gep` jobs.
+The app runs every case at both resolutions at startup, and its panel lists 113 cases with their results. It also replays recorded PSP hardware probes and recorded PPSSPP frames placed in `ux0:data/` as `.gep` jobs.
 
 | Button | Action |
 |---|---|
@@ -88,7 +88,7 @@ disposable emulator profile. It snapshots the configuration and saves per-run ev
 Measured results, conditions and reproduction commands are in [docs/validation.md](docs/validation.md).
 In summary:
 
-- **Vita3K (Vulkan):** the built-in suite passes 222/222 cold (111 fixtures at both resolutions), and
+- **Vita3K (Vulkan):** the built-in suite passes 226/226 cold (113 fixtures at both resolutions), and
   external PSP exact-colour probes match 103 of 107 CRCs. The four that differ are characterized in
   [docs/validation.md](docs/validation.md).
 - **Host:** the GE tests pass 12/12.

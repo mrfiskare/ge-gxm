@@ -7,18 +7,18 @@ profile with a cold shader cache, at a 1x emulator resolution multiplier.
 
 | Check | Result |
 |---|---|
-| Built-in GXM suite, Vulkan | 222/222: 111 fixtures at 480×272 and 960×544, every pixel compared against an analytic oracle |
+| Built-in GXM suite, Vulkan | 226/226: 113 fixtures at 480×272 and 960×544, every pixel compared against an analytic oracle |
 | External PSP exact-colour probes, Vulkan, 480×272 | 103/107 CRC matches; the four below are characterized, not hidden |
 | Host GE tests | 12/12, including 23 hardware-derived transfer stride/size observations |
 | Recorded PPSSPP frames through this front end and GXM backend | 35/39 rendered (`rc=0`); the four refusals are characterized below |
 | Opcode inventory | 256 rows: 230 restricted, 22 unknown, 3 unsupported, 1 disable-only |
 | Physical Vita | NOT TESTED |
 
-Evidence: suite and probes `build/vita3k-1797577305931266000/`; recorded
-frames `build/vita3k-1797577411912553500/`. `guest.log`, `jobs.txt` and
+Evidence: suite and probes `build/vita3k-1797578957461852900/`; recorded
+frames `build/vita3k-1797579062709261300/`. `guest.log`, `jobs.txt` and
 `guest.pixels` identify cases, expected and actual CRC, rejection stages and
 mismatched raw pixels. Package SHA-256:
-`16a47a8c50195bf2378684534e952a76c81e627b404aed84cade2bedafa31894`. Vita3K
+`b2b02c597277285f2cb3ec0756466a32323039654f10d25992f19b560845226e`. Vita3K
 executable SHA-256:
 `12ba947bc4b889a9386b1ea5ca20f39bdc1b45270caa3ceb548ffdc9692c5ab4`.
 
@@ -43,12 +43,12 @@ for every pixel, so the two levels are mixed on the CPU before upload.
 
 ### Timing
 
-The built-in suite's median case took 28.2 ms per iteration at 480×272 and
-127.5 ms at 960×544. The 39 recorded frames took 74.3 s of guest time in
-total (median of four runs) with the backend's state cache and 75.5 s
-(median of three) without it; single runs ranged from 70.0 s to 76.3 s, so
-the saving is within a few percent and the emulator's own spread is of the
-same size. What the cache changes for certain is the number of GXM calls a
+The built-in suite's median case took 28.5 ms per iteration at 480×272 and
+134.7 ms at 960×544. The 39 recorded frames took 73.6 s of guest time in
+total, and across repeated runs 74.3 s (median of five) with the backend's
+state cache against 75.5 s (median of three) without it; single runs ranged
+from 70.0 s to 76.3 s, so the saving is within a few percent and the
+emulator's own spread is of the same size. What the cache changes for certain is the number of GXM calls a
 draw makes, not a measured frame rate. All of these are elapsed guest times
 on an emulator, including transfer and synchronization; they are not Vita
 GPU timings.
