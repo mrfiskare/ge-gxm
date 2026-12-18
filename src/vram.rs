@@ -355,7 +355,7 @@ impl Vram {
             let mut batch = [Vertex::default();192];
             let mut n = 0;
             let mut rect = |r: Rect| -> Result<(),i32> {
-                let corner = |x: u32, y: u32| Vertex { x: x as f32, y: y as f32, rgba: !0, w: 1.0,
+                let corner = |x: u32, y: u32| Vertex { x: x as f32, y: y as f32, rgba: !0, w: 1.0, q: 1.0,
                     u: x as f32/s.stride as f32, v: (y-top) as f32/rows as f32, ..Vertex::default() };
                 batch[n..n+6].copy_from_slice(&[corner(r[0],r[1]), corner(r[2],r[1]), corner(r[0],r[3]),
                     corner(r[2],r[1]), corner(r[2],r[3]), corner(r[0],r[3])]);

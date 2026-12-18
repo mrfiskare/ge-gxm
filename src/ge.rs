@@ -25,7 +25,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Vertex { x: f32, y: f32, z: f32, rgba: u32, u: f32, v: f32, w: f32, fog: f32, q: f32 }
+pub struct Vertex { x: f32, y: f32, z: f32, rgba: u32, u: f32, v: f32, w: f32, fog: f32, q: f32, specular: u32 }
 
 /// A buffer the GE draws into, as `GeSurface` in the C interface.
 #[repr(C)]
@@ -56,6 +56,7 @@ impl Raster {
         pixel[13] = [-0.5, 255.5, 1.0, 255.0];
         pixel[14] = nativeres_core::blend::stencil_uniforms(None)[0];
         pixel[15] = [-1.0, 0.0, 0.0, 0.0];
+        pixel[23] = [1.0, 1.0, 0.0, 0.0];
         pixel[24] = frame_bits(target.format);
         Self { clear: 0, depth_test: 0, depth_func: 1, depth_write: 0, color_write: 1, blend: 0,
             texture_width: width, texture_height: height, texture_wrap: 0x101, texture_levels: 1, texture: texels,
@@ -413,12 +414,11 @@ fn frame_texture(ge: &GeState, vram: &Vram) -> Option<(usize,Surface,u32,u32,u32
 /// interpolates in screen space, so every one of these is linear in it.
 fn between(a: &Vertex, b: &Vertex, t: f32) -> Vertex {
     let mix = |x: f32, y: f32| x + (y - x)*t;
-    let mut rgba = 0;
-    for shift in [0, 8, 16, 24] {
-        let channel = mix(((a.rgba >> shift) & 255) as f32, ((b.rgba >> shift) & 255) as f32);
-        rgba |= ((channel.clamp(0.0, 255.0) + 0.5) as u32) << shift;
-    }
-    Vertex { x: mix(a.x,b.x), y: mix(a.y,b.y), z: mix(a.z,b.z), rgba,
+    let color = |a: u32, b: u32| [0, 8, 16, 24].into_iter().fold(0, |out, shift| {
+        let channel = mix(((a >> shift) & 255) as f32, ((b >> shift) & 255) as f32);
+        out | ((channel.clamp(0.0, 255.0) + 0.5) as u32) << shift
+    });
+    Vertex { x: mix(a.x,b.x), y: mix(a.y,b.y), z: mix(a.z,b.z), rgba: color(a.rgba,b.rgba), specular: color(a.specular,b.specular),
         u: mix(a.u,b.u), v: mix(a.v,b.v), w: mix(a.w,b.w), fog: mix(a.fog,b.fog),
         q: mix(a.q,b.q) }
 }
@@ -487,7 +487,7 @@ struct Kept {
 }
 impl Kept {
     const NONE: Self = Self { previous_prim: 0,
-        immediate: ([Vertex { x:0.0, y:0.0, z:0.0, rgba:0, u:0.0, v:0.0, w:0.0, fog:0.0, q:0.0 };128],0,8,0) };
+        immediate: ([Vertex { x:0.0, y:0.0, z:0.0, rgba:0, u:0.0, v:0.0, w:0.0, fog:0.0, q:1.0, specular:0 };128],0,8,0) };
 }
 
 /// The bits of a register the GE has a use for (PPSSPP GPU/GPUState.h). Games
@@ -634,7 +634,7 @@ impl Visitor<'_> {
             u: float24(ge.used(0xf3)), v: float24(ge.used(0xf4)),
             w: float24(ge.used(0xf5)),
             fog: (ge.used(0xf8) & 0xff) as f32 / 255.0,
-            q: 0.0,
+            q: 1.0, specular: 0,
         };
         let (held, count, kind, flags) = &mut self.kept.immediate;
         if *count < held.len() { held[*count] = vertex; }
@@ -959,7 +959,7 @@ impl Visitor<'_> {
         let clear = ge.is_clear_mode();
         let textured = !clear && ge.is_texture_enabled();
         let morph_count=f.morph_count();
-        if morph_count>1 && (through || f.has_weights()) { return Err(-27); }
+        if morph_count>1 && through { return Err(-27); }
         let morph_weights: [f32;8]=core::array::from_fn(|i| nativeres_core::ge_state::float24(ge.used(0x2c+i as u8)));
         let blend = !clear && ge.is_blend_enabled();
         let alpha_test = !clear && ge.used(0x22)!=0;
@@ -1012,11 +1012,8 @@ impl Visitor<'_> {
         // Lighting::GenerateLightST). Only a transformed draw generates.
         let texgen = if !through && textured { ge.used(0xc0)&3 } else { 0 };
         // A projective texgen divides the generated coordinates by their
-        // third component, which the GE does per pixel. A point's
-        // coordinates are its own, so dividing them at the vertex is the
-        // same; a line's and a sprite's are not, and those are refused.
+        // third component, which the GE does per pixel.
         let projective = texgen==1 && projective_texgen(ge);
-        if projective && (prim==1 || prim==2 || prim==6) { return Err(-50) }
         let generic = ge.used(0x20)!=0 || ge.used(0x28)!=0 || shader_stencil.is_some() || partial_clear ||
             general_blend || bit_mask || textured || frame_format != 3 || tests || fog && read || projective;
         let mut alpha=[-0.5,255.5,1.0,255.0];
@@ -1030,12 +1027,12 @@ impl Visitor<'_> {
         let channel = |shift: u32| if (mask >> shift) & 255 == 0 { 1.0 } else { 0.0 };
         let lighting = if !through { gelight::Lights::of(ge, f.has_color(), texgen==2) } else { None };
         let transform = if through { None } else {
-            if clear { return Err(-32); }
             Some(nativeres_core::transform::Transform::new(ge, f))
         };
-        // A second colour from LIGHTMODE 1 needs a specular channel this
-        // front end does not carry through a draw.
-        if lighting.as_ref().is_some_and(|l| l.separate_specular) { return Err(-25); }
+        // A second colour of LIGHTMODE 1, which the native-color shader adds
+        // once the texture has been applied. A clear has none.
+        let second = !clear && ge.used(0x17)!=0 && lighting.as_ref().is_some_and(|l| l.separate_specular);
+        let generic = generic || second;
         let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
         let position_scale = f.position_scale();
         let matrix=transform.as_ref().map(|_| {
@@ -1058,7 +1055,7 @@ impl Visitor<'_> {
             };
             let z=component(c.z,2)?;
             Ok(Vertex {x:xy(c.x,0)?,y:xy(c.y,1)?,z:if ge.used(0x1c)==0 && !(0.0..65536.0).contains(&z) {-1.0} else {z.clamp(0.0,65535.0) as u32 as f32/65535.0},
-                rgba:c.color,u:c.u,v:c.v,w:c.w,fog:c.fog,q:0.0})
+                rgba:c.color,u:c.u,v:c.v,w:c.w,fog:c.fog,q:1.0,specular:0})
         };
         // The buffer this draw samples, if it samples one the list has drawn
         // into; its size is what the buffer holds rather than what the
@@ -1083,14 +1080,9 @@ impl Visitor<'_> {
             (1u32 << (size & 15), 1u32 << (size >> 8))
         };
         let (tw, th) = match (textured, frame_source) {
-            (true, Some((_,_,_,w,h))) => (w,h),
-            (true, None) => declared,
+            (true, _) => declared,
             (false, _) => (0, 0),
         };
-        // Coordinates a transform-mode draw gives are a fraction of the
-        // texture it declares: of the part of the buffer there is, they are
-        // this much more.
-        let (uscale, vscale) = (declared.0 as f32/tw.max(1) as f32, declared.1 as f32/th.max(1) as f32);
         let mut raster = Raster { clear: clear as u32, depth_test: (!clear && ge.used(0x23) != 0) as u32,
             depth_func: ge.used(0xde), depth_write: if clear { ge.clear_writes_depth() } else {
                 ge.used(0x23) != 0 && ge.used(0xe7) == 0
@@ -1109,7 +1101,7 @@ impl Visitor<'_> {
             raster.pixel[0] = [tw as f32,th as f32,
                 (((raster.filter>>8)&1) | (ge.used(0xc7)&1)<<1 | (ge.used(0xc7)>>8&1)<<2) as f32,
                 (raster.filter&1) as f32];
-            raster.pixel[1] = [if textured {(ge.used(0xc9)&7) as f32} else {-1.0}, if ge.used(0xc9)&256!=0 {1.0} else {0.0}, if ge.used(0xc9)&65536!=0 {2.0} else {1.0},0.0];
+            raster.pixel[1] = [if textured {(ge.used(0xc9)&7) as f32} else {-1.0}, if ge.used(0xc9)&256!=0 {1.0} else {0.0}, if textured && ge.used(0xc9)&65536!=0 {2.0} else {1.0},0.0];
             raster.pixel[2] = packed(ge.used(0xca));
             raster.pixel[3] = packed(ge.used(0xcf)); raster.pixel[3][3] = fog as u32 as f32;
             raster.pixel[4] = [(blend_mode&15) as f32,(blend_mode>>4&15) as f32,(blend_mode>>8) as f32,blend as u32 as f32];
@@ -1184,13 +1176,19 @@ impl Visitor<'_> {
                 // per primitive, so each one carries its own uniforms.
                 // texMode.w says whether the planes are usable, and whether q
                 // is the constant 1 that through mode always gives.
-                // A projective draw takes its coordinates from the vertices
-                // rather than the planes: the planes hold one value per
-                // pixel, and a projective coordinate is a ratio of two.
-                let flag=|parts:&[[f32;4];6]| if parts[4][3]!=0.0 && !projective {
-                    if through {2.0} else {1.0}
-                } else {0.0};
+                // A projective draw's q is another: 3 with planes, -1
+                // without.
+                let flag=|parts:&[[f32;4];6]| match (parts[4][3]!=0.0, projective) {
+                    (true,false) => if through {2.0} else {1.0}, (true,true) => 3.0,
+                    (false,false) => 0.0, (false,true) => -1.0,
+                };
                 let levels=raster.texture_levels;
+                // One level: how much of the texture there is, and whether
+                // the shader has to repeat it.
+                let whole=match frame_source {
+                    Some((_,_,_,w,h)) => [tw as f32/w as f32,th as f32/h as f32,0.0,1.0],
+                    None => [1.0,1.0,0.0,0.0],
+                };
                 let lod=|parts:&[[f32;4];6],gradient:f32| {
                     // No usable planes leaves automatic mode without a
                     // gradient, and the level at 0.
@@ -1198,9 +1196,9 @@ impl Visitor<'_> {
                     let base=match level_mode {
                         2 => slope_base,
                         0 if gradient>0.0 => texture::ge_log16(gradient)+level_offset,
-                        _ => return [0.0;4],
+                        _ => return whole,
                     };
-                    if !usable { return [0.0;4]; }
+                    if !usable { return whole; }
                     [base as f32,th as f32,((levels-1)*16) as f32,(ge.used(0xc6)&2!=0) as u32 as f32]
                 };
                 if let Some((parts,gradient))=sprite {
@@ -1246,7 +1244,7 @@ impl Visitor<'_> {
                 let v = *vertices.get(i as usize).ok_or(-3)?;
                 return Ok((Vertex {
                     u: if textured { v.u/tw as f32 } else { v.u },
-                    v: if textured { v.v/th as f32 } else { v.v }, ..v }, geclip::Corner::default()));
+                    v: if textured { v.v/th as f32 } else { v.v }, q:1.0, ..v }, geclip::Corner::default()));
             }
             let idx = match f.index_format() {
                 IndexFormat::None => i,
@@ -1269,7 +1267,7 @@ impl Visitor<'_> {
             let bytes = VertexBytes::new(raw,skew);
              let mut v = f.decode(&bytes,layout).ok_or(-3)?;
             let mut clip = ClipVertex::default();
-            let mut texgen_q = 0.0f32;
+            let mut texgen_q = 1.0f32;
             if let (Some(t),Some((matrix,view_z))) = (&transform,&matrix) {
                 let mut raw=f.decode_3d(&bytes,layout).ok_or(-3)?;
                 let mut normal=f.decode_normal(&bytes,layout);
@@ -1284,8 +1282,8 @@ impl Visitor<'_> {
                         let at=address.checked_add(target*(layout.size/morph_count)).ok_or(-3)?;
                         let skew=at&3;
                         let n=((f.bytes_used(layout)+skew+3)/4) as usize;
-                        let mut words=[0;20];
-                        let words=words.get_mut(..n).ok_or(-2)?;
+                        let mut words=[0;64];
+                        let words=words.get_mut(..n).ok_or(-26)?;
                         PspMemory::read_words(mem,at&!3,words).ok_or(-3)?;
                         let bytes=VertexBytes::new(words,skew);
                         let vertex=f.decode_3d(&bytes,layout).ok_or(-3)?;
@@ -1322,10 +1320,10 @@ impl Visitor<'_> {
                         gelight::apply43(&gelight::skin_matrix(ge,&raw.weights,weight_count),normal,false)
                     }
                 };
-                let color = if ge.used(0x17)!=0 {
+                let (color, specular) = if ge.used(0x17)!=0 {
                     let light = lighting.as_ref().ok_or(-2)?;
                     light.color(raw.color,model,skinned_normal())
-                } else { v.color.unwrap_or(ge.material_color()) };
+                } else { (v.color.unwrap_or(ge.material_color()), 0) };
                 clip = t.to_clip(&v,color);
                 if texgen!=0 {
                     // The generated coordinates replace the ones the format
@@ -1341,16 +1339,13 @@ impl Visitor<'_> {
                         };
                         let row=|i:usize| source[0]*m[i]+source[1]*m[3+i]+source[2]*m[6+i]+m[9+i];
                         // The third row is the q the raster divides by.
-                        texgen_q = if projective { row(2) } else { 0.0 };
+                        texgen_q = if projective { row(2) } else { 1.0 };
                         [row(0),row(1)]
                     } else {
                         let which=ge.used(0xc1);
                         lighting.as_ref().ok_or(-2)?.shade_map([which&3,(which>>8)&3],model,skinned_normal())
                     };
                     if !generated.iter().all(|a| a.is_finite()) { return Err(-34) }
-                    // The GE samples the last texel where q is not positive,
-                    // which the GPU's perspective divide cannot do.
-                    if projective && !(texgen_q > 0.0) { return Err(-49) }
                     [clip.u,clip.v]=generated;
                 }
                 [clip.x,clip.y,clip.z,clip.w]=[0,1,2,3].map(|i| ge_math::clip_component(model,matrix,i));
@@ -1361,8 +1356,8 @@ impl Visitor<'_> {
                     let sum=ge_math::truncate24(ge_math::add(z,end));
                     clip.fog=nativeres_core::transform::ge_fog_factor(ge_math::product_to_f24(sum as f64*slope as f64));
                 }
-                let corner = geclip::Corner { v: clip, q: texgen_q };
-                if clip.w>0.0 { return Ok((projected(Vertex{q:texgen_q,..screen(&clip)?}),corner)); }
+                let corner = geclip::Corner { v: clip, q: texgen_q, specular };
+                if clip.w>0.0 { return Ok((Vertex{q:texgen_q,specular,..screen(&clip)?},corner)); }
                 return Ok((Vertex{rgba:color,..Vertex::default()},corner));
             }
             if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() { return Err(-33); }
@@ -1375,10 +1370,10 @@ impl Visitor<'_> {
             // (ppsspp-ref TransformUnit::ReadVertex, (u16)pos[2]).
             Ok((Vertex { x: subpixel(v.x), y: subpixel(v.y),
                 z: ((v.z as i64 as u32) & 0xffff) as f32 / 65535.0,
-                        rgba: v.color.unwrap_or(ge.material_color()), w:1.0,fog:1.0,q:0.0,
-                        u: if !textured { v.u } else if through { v.u/tw as f32 } else { v.u*uscale },
-                        v: if !textured { v.v } else if through { v.v/th as f32 } else { v.v*vscale } },
-                        geclip::Corner { v: clip, q: 0.0 }))
+                        rgba: v.color.unwrap_or(ge.material_color()), w:1.0,fog:1.0,q:1.0,specular:0,
+                        u: if !textured { v.u } else if through { v.u/tw as f32 } else { v.u },
+                        v: if !textured { v.v } else if through { v.v/th as f32 } else { v.v } },
+                        geclip::Corner { v: clip, q: 1.0, specular: 0 }))
         };
         let mut batch = [Vertex::default(); 192];
         let mut n = 0;
@@ -1497,7 +1492,7 @@ impl Visitor<'_> {
                         let mut cut=[ca;6];
                         used=geclip::cut(&corners,&viewport,&mut cut);
                         for k in 0..used {
-                            pieces[k]=projected(Vertex{q:cut[k].q,..screen(&cut[k].v)?});
+                            pieces[k]=Vertex{q:cut[k].q,specular:cut[k].specular,..screen(&cut[k].v)?};
                         }
                     } else if corners.iter().any(|c|c.v.w<=0.0 || !viewport.in_range(&c.v)) { continue; }
                 }
@@ -1511,7 +1506,7 @@ impl Visitor<'_> {
                 let mut polygon=[Vertex::default();8];
                 polygon[..3].copy_from_slice(tri);
                 let mut count=3usize;
-                if !clear && transform.is_some() {
+                if transform.is_some() {
                     for (depth,above) in [(low,true),(high,false)] {
                         let mut next=[Vertex::default();8];
                         count=cut_depth(&polygon[..count],depth,above,&mut next);
@@ -1526,8 +1521,9 @@ impl Visitor<'_> {
                     let area = (b.x-a.x)*(last.y-a.y)-(b.y-a.y)*(last.x-a.x);
                     if area==0.0 || (area>0.0)!=(ge.used(0x9b)!=0) { continue; }
                 }
-                batch[n..n+3].copy_from_slice(&[Vertex { rgba: if flat { c.rgba } else { a.rgba }, ..a },
-                    Vertex { rgba: if flat { c.rgba } else { b.rgba }, ..b }, Vertex {rgba:if flat {c.rgba} else {last.rgba},..last}]);
+                for (to,v) in batch[n..n+3].iter_mut().zip([a,b,last]) {
+                    *to = if flat { Vertex { rgba:c.rgba, specular:c.specular, ..v } } else { v };
+                }
                 n+=3;
                 if n==batch.len() { submit(&batch,None)?; n=0; }
                 }
@@ -1607,18 +1603,7 @@ fn fixed_plane(x:&[i64;3],y:&[i64;3],value:&[f64;3],post:f64)->Option<([[f32;4];
 }
 
 // The s, t and q a vertex contributes (PPSSPP ComputeUVPlanes).
-/// A vertex of a projective texgen: the coordinates and the w divided by
-/// the q the GE would divide by per pixel, so that the GPU's own
-/// perspective interpolation, which divides the attributes it carries by
-/// the same w it interpolates, gives the GE's s / q and t / q at every
-/// pixel (nativeres transform.rs `Texgen::apply`; the GPU's screen position
-/// is unchanged, since the vertex program multiplies by this w and the GPU
-/// divides by it again).
-fn projected(v: Vertex) -> Vertex {
-    if v.q == 0.0 { return v }
-    Vertex { u: v.u/v.q, v: v.v/v.q, w: v.w/v.q, ..v }
-}
-
+/// A vertex's coordinates over its w, and the q the GE divides them by.
 fn vertex_stq(v:&Vertex,through:bool,scale:(f32,f32))->Option<(f64,f64,f64)> {
     let r=if through {1.0f64} else {
         let w=ge_math::truncate24(v.w);
@@ -1626,7 +1611,7 @@ fn vertex_stq(v:&Vertex,through:bool,scale:(f32,f32))->Option<(f64,f64,f64)> {
         f64::from(ge_math::recip(w))
     };
     let of=|c:f32,by:f32| f64::from(ge_math::product_to_f24(f64::from(ge_math::truncate24(c*by))*r));
-    Some((of(v.u,scale.0),of(v.v,scale.1),r))
+    Some((of(v.u,scale.0),of(v.v,scale.1),if v.q==1.0 {r} else {of(v.q,1.0)}))
 }
 
 // A triangle's planes. Through mode keeps texel coordinates in the plane and
@@ -2283,7 +2268,7 @@ mod plane_tests {
     }
     #[test]
     fn a_through_mode_triangle_plane_follows_its_corners() {
-        let v=|x:f32,y:f32,u:f32,vv:f32| Vertex{x,y,z:0.0,rgba:0,u,v:vv,w:1.0,fog:1.0,q:0.0};
+        let v=|x:f32,y:f32,u:f32,vv:f32| Vertex{x,y,z:0.0,rgba:0,u,v:vv,w:1.0,fog:1.0,q:1.0,specular:0};
         let tri=[v(0.0,0.0,0.0,0.0),v(480.0,0.0,480.0,0.0),v(0.0,272.0,0.0,272.0)];
         let (parts,_)=tri_uv_planes(&tri,512,512,true).expect("planes");
         for (px,py) in [(0.0,0.0),(10.0,0.0),(100.0,50.0),(479.0,0.0)] {

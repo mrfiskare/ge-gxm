@@ -228,8 +228,8 @@ pub struct Lights {
     pub uses_position: bool,
     /// Whether any enabled light needs the vertex normal.
     pub uses_normal: bool,
-    /// LIGHTMODE 1 with specular: a second colour this front end cannot
-    /// carry through a draw.
+    /// LIGHTMODE 1 with specular: a second colour, which is
+    /// added once the texture has been applied.
     pub separate_specular: bool,
 }
 
@@ -463,7 +463,7 @@ impl Lights {
     /// The lit colour of a vertex: its own `colour` (`None`: the format
     /// carries none), its skinned model position and its skinned normal
     /// (`Lighting::Process`).
-    pub fn color(&self, colour: Option<u32>, model: [f32; 3], normal: [f32; 3]) -> u32 {
+    pub fn color(&self, colour: Option<u32>, model: [f32; 3], normal: [f32; 3]) -> (u32, u32) {
         let vertex = factor(colour.unwrap_or(0));
         let (world_normal, normal_rsqrt) = if self.uses_normal { self.world_normal(normal) } else { ([0.0; 3], 1.0) };
         let material_ambient = if self.colour_for_ambient { vertex } else { self.material_ambient };
@@ -560,11 +560,8 @@ impl Lights {
                 final_colour[i] += specular_colour[i];
             }
         }
-        let mut packed = 0u32;
-        for i in 0..4 {
-            packed |= (final_colour[i].clamp(0, 255) as u32) << (8 * i);
-        }
-        packed
+        let pack = |c: &[i32]| c.iter().rev().fold(0u32, |packed, &c| packed << 8 | c.clamp(0, 255) as u32);
+        (pack(&final_colour), if self.separate_specular { pack(&specular_colour[..3]) } else { 0 })
     }
 }
 

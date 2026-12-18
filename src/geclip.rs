@@ -14,9 +14,10 @@ use nativeres_core::near_cut::Viewport;
 use nativeres_core::transform::ClipVertex;
 
 /// A clip-space corner and the third texture coordinate a projective texgen
-/// gives it, which the GE divides the other two by per pixel.
+/// gives it, which the GE divides the other two by per pixel, with its second
+/// colour.
 #[derive(Clone,Copy,Default)]
-pub struct Corner { pub v: ClipVertex, pub q: f32 }
+pub struct Corner { pub v: ClipVertex, pub q: f32, pub specular: u32 }
 
 /// Where the edge from `inside` to `outside` crosses the near plane
 /// (`TransformUnit::NearPlaneT`).
@@ -30,6 +31,7 @@ fn near_t(inside: &ClipVertex, outside: &ClipVertex) -> f32 {
 /// The corner at that crossing (`nearPoint` in `ProcessTriangle`).
 fn near_point(inside: &Corner, outside: &Corner) -> Corner {
     let (iq, oq) = (inside.q, outside.q);
+    let specular = (inside.specular, outside.specular);
     let (inside, outside) = (&inside.v, &outside.v);
     let t = near_t(inside, outside);
     let f24 = |a: f32, b: f32| {
@@ -45,7 +47,7 @@ fn near_point(inside: &Corner, outside: &Corner) -> Corner {
         channel(0) | channel(8) | channel(16) | channel(24)
     };
     let eighth = |value: f32| (value * 256.0) as i32;
-    Corner { q: f24(iq, oq), v: ClipVertex {
+    Corner { q: f24(iq, oq), specular: mix8(specular.0, specular.1), v: ClipVertex {
         x: f24(inside.x, outside.x),
         y: f24(inside.y, outside.y),
         z: f24(inside.z, outside.z),

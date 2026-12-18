@@ -134,12 +134,14 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         g->fix[i] = sceGxmProgramFindParameterByName(programs[6+i], "uBlendFix");
         if (!g->fog_scale[i] || !g->tex_size[i] || !g->fix[i]) { rc = -5; goto fail; }
     }
-    const char *names[] = {"aPosition", "aTexcoord", "aColor", "aFog"};
+    const char *names[] = {"aPosition", "aTexcoord", "aColor", "aFog", "aProjected", "aSpecular"};
     SceGxmVertexAttribute advanced[] = {
         {.offset=0,.format=SCE_GXM_ATTRIBUTE_FORMAT_F32,.componentCount=4},
         {.offset=16,.format=SCE_GXM_ATTRIBUTE_FORMAT_F32,.componentCount=2},
         {.offset=24,.format=SCE_GXM_ATTRIBUTE_FORMAT_U8N,.componentCount=4},
         {.offset=28,.format=SCE_GXM_ATTRIBUTE_FORMAT_F32,.componentCount=1},
+        {.offset=32,.format=SCE_GXM_ATTRIBUTE_FORMAT_F32,.componentCount=1},
+        {.offset=36,.format=SCE_GXM_ATTRIBUTE_FORMAT_U8N,.componentCount=4},
     };
     for (unsigned i=0;i<4;i++) {
         const SceGxmProgramParameter *param=sceGxmProgramFindParameterByName(programs[5],names[i]);
@@ -150,14 +152,14 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     if (rc) goto fail;
     /* The GE integer path runs behind its own vertex program, which hands the
      * fragment the PSP pixel position as a varying (pixel_v.cg). */
-    for (unsigned i=0;i<4;i++) {
+    for (unsigned i=0;i<6;i++) {
         const SceGxmProgramParameter *param=sceGxmProgramFindParameterByName(programs[10],names[i]);
         if (!param) { rc=-5; goto fail; }
         advanced[i].regIndex=sceGxmProgramParameterGetResourceIndex(param);
     }
     g->wvp[3]=sceGxmProgramFindParameterByName(programs[10],"wvp");
     if (!g->wvp[3]) { rc=-5; goto fail; }
-    rc=sceGxmShaderPatcherCreateVertexProgram(patch,g->ids[10],advanced,4,&stream,1,&g->vs[3]);
+    rc=sceGxmShaderPatcherCreateVertexProgram(patch,g->ids[10],advanced,6,&stream,1,&g->vs[3]);
     if (rc) goto fail;
     for (unsigned j=0;j<2;j++) for (unsigned i = 0; i < sizeof(blend_state)/sizeof(blend_state[0]); ++i)
         g->blend_params[j][i] = sceGxmProgramFindParameterByName(programs[j?7:4], blend_state[i].name);
@@ -242,8 +244,9 @@ static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
     for (unsigned i = 0; i < 6; ++i) {
         float *f = (float *)&q[i];
         f[0] = x*corner[i][0]; f[1] = y*corner[i][1]; f[2] = 0;
-        if (vs) { f[3] = 1; f[4] = u*corner[i][0]; f[5] = v*corner[i][1]; ((uint32_t *)f)[6] = ~0u; f[7] = 1; f[8] = 0; }
+        if (vs) { f[3] = 1; f[4] = u*corner[i][0]; f[5] = v*corner[i][1]; ((uint32_t *)f)[6] = ~0u; f[7] = f[8] = 1; }
         else { ((uint32_t *)f)[3] = ~0u; f[4] = f[5] = f[6] = f[7] = f[8] = 0; }
+        ((uint32_t *)f)[9] = 0;
     }
     void *uniform;
     int rc = sceGxmReserveVertexDefaultUniformBuffer(g->ctx, &uniform);
@@ -296,7 +299,7 @@ static int copy_out(GeGxm *g, const GeSurface *from, unsigned row, unsigned widt
     /* ge.rs Raster::load: the texels as they are, every channel. */
     float pixel[PIXEL][4] = {
         [0] = {width, height, 6, 0}, [1] = {3, 1, 1, 0}, [12] = {0, 0.5f, -1, 0}, [13] = {-0.5f, 255.5f, 1, 255},
-        [14] = {-1, 256, 1, 0}, [15] = {-1, 0, 0, 0}, [24] = {3, 0, 0, 0}};
+        [14] = {-1, 256, 1, 0}, [15] = {-1, 0, 0, 0}, [23] = {1, 1, 0, 0}, [24] = {3, 0, 0, 0}};
     uint32_t pitch = color->is.stride*g->scale;
     SceGxmTexture t;
     void *f;
@@ -440,12 +443,12 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
      * it already divided by the texture's size, so they do not change. */
     unsigned feedback = r->source.address ? g->scale : 0;
     if (advanced || planes) {
-        typedef struct { float x,y,z,w,u,v; uint32_t color; float fog, q; } Shaded;
+        typedef struct { float x,y,z,w,u,v; uint32_t color; float fog, q; uint32_t specular; } Shaded;
         _Static_assert(sizeof(Shaded)==sizeof(GeVertex),"vertex stride");
         for (unsigned i=0;i<count;i++) {
             const GeVertex *v=vertices+i;
             uint32_t color=r->shader!=3 && (r->texture_func&7)==3 ? 0xffffffffu : v->rgba;
-            ((Shaded *)start)[i]=(Shaded){v->x,v->y,v->z,v->w,v->u,v->v,color,v->fog,v->q};
+            ((Shaded *)start)[i]=(Shaded){v->x,v->y,v->z,v->w,v->u,v->v,color,v->fog,v->q,v->specular};
         }
     } else memcpy(start, vertices, bytes);
     g->used += bytes;
@@ -553,6 +556,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             && g->state.texture_width == width && g->state.texture_height == height
             && g->state.texture_wrap == r->texture_wrap;
         SceGxmTexture t;
+        uint32_t wrap = r->texture_wrap;
         int rc = 0;
         if (!bound) {
         if (feedback) {
@@ -565,6 +569,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             rc = sceGxmTextureInitLinearStrided(&t,
                 (uint32_t *)drawn + (uint64_t)r->source_row*feedback*pitch + r->source_column*feedback,
                 SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width*feedback, height*feedback, pitch*4);
+            /* The program repeats these itself. */
+            wrap = 0x101;
         } else rc = sceGxmTextureInitLinear(&t, texels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
             width, height, 1);
         /* The fragment program fetches its own texels, mip levels included. */
@@ -572,8 +578,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
          * one: the bits that would hold it are part of its stride. */
         if (!rc && !feedback) rc = sceGxmTextureSetMinFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
         if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
-        if (!rc) rc = sceGxmTextureSetUAddrMode(&t, r->texture_wrap & 1 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
-        if (!rc) rc = sceGxmTextureSetVAddrMode(&t, r->texture_wrap & 0x100 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
+        if (!rc) rc = sceGxmTextureSetUAddrMode(&t, wrap & 1 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
+        if (!rc) rc = sceGxmTextureSetVAddrMode(&t, wrap & 0x100 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
         if (!rc) rc = sceGxmSetFragmentTexture(ctx, 0, &t);
         if (!rc) {
             g->state.texels = feedback ? NULL : texels;
@@ -618,8 +624,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         memcpy(pixel,r->pixel,sizeof(pixel));
         pixel[12][1]=1.0f/g->scale;
         unsigned factor=feedback?feedback:1;
-        pixel[0][0]=(textured?r->texture_width:8)*factor;
-        pixel[0][1]=(textured?r->texture_height:1)*factor;
+        pixel[0][0]=(feedback?r->pixel[0][0]:textured?r->texture_width:8)*factor;
+        pixel[0][1]=(feedback?r->pixel[0][1]:textured?r->texture_height:1)*factor;
         /* A draw that wants exactly the uniforms the last one wanted keeps
          * them: reserving a buffer means filling all of it again. */
         if (!g->state.pixels || memcmp(g->state.pixel,pixel,sizeof(pixel))) {
