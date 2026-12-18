@@ -106,16 +106,16 @@ impl Textures {
         texture::SLOPE_MIP.store(true,Relaxed);
         // Auto and slope level modes pick a level per pixel, so every level
         // travels; const mode keeps picking one below.
-        if ge.register(0xc8)&3!=1 {
+        if ge.used(0xc8)&3!=1 {
             if let Some(mip)=texture::describe_levels(ge,&desc) {
                 return self.decode_levels(ge,&desc,&mip,read,user);
             }
         }
-        let filter = ge.register(0xc6);
-        let max = ge.register(0xc2) >> 16 & 7;
+        let filter = ge.used(0xc6);
+        let max = ge.used(0xc2) >> 16 & 7;
         let mut palette_offset=0;
-        if filter&4!=0 && max!=0 && ge.register(0xc8)&3==1 {
-            let lod=ge.register(0xc8);
+        if filter&4!=0 && max!=0 && ge.used(0xc8)&3==1 {
+            let lod=ge.used(0xc8);
             // Const mode's level is the bias alone, in 1/16 levels. Mip
             // filtering keeps the fraction and mixes the two levels it lies
             // between; without it the level rounds up at one half
@@ -130,13 +130,13 @@ impl Textures {
                 }
             }
             let level=(((lod>>16) as i8 as i32+8)>>4).clamp(0,max as i32) as u8;
-            let size=ge.register(0xb8+level);
-            palette_offset=if level!=0 && texture::is_palette_format(desc.format) && ge.register(0xc2)&0x100!=0 {
+            let size=ge.used(0xb8+level);
+            palette_offset=if level!=0 && texture::is_palette_format(desc.format) && ge.used(0xc2)&0x100!=0 {
                 let entries=if desc.format==4 {16*level as usize} else {256*(level as usize&1)};
                 if desc.clut_format&3==3 {entries} else {entries/2}
             } else {0};
-            let width=ge.register(0xa8+level);
-            desc.address=(ge.register(0xa0+level)&0xfffff0)|(width&0xf0000)<<8;
+            let width=ge.used(0xa8+level);
+            desc.address=(ge.used(0xa0+level)&0xfffff0)|(width&0xf0000)<<8;
             desc.buffer_width=width&0x7ff;
             desc.width=1<<(size&15);
             desc.height=1<<(size>>8);
@@ -205,7 +205,7 @@ impl Textures {
             // A palette format's levels share the CLUT, with the per level
             // offset the GE applies (TEXTURE_MODE bit 8).
             let n=level+which;
-            let palette_offset=if n!=0 && texture::is_palette_format(desc.format) && ge.register(0xc2)&0x100!=0 {
+            let palette_offset=if n!=0 && texture::is_palette_format(desc.format) && ge.used(0xc2)&0x100!=0 {
                 let entries=if desc.format==4 {16*n} else {256*(n&1)};
                 if desc.clut_format&3==3 {entries} else {entries/2}
             } else {0};
@@ -277,7 +277,7 @@ impl Textures {
             let desc=texture::level_descriptor(base,&mip.levels,level as usize);
             // A palette format's levels share the CLUT, with the per level
             // offset the GE applies (TEXTURE_MODE bit 8).
-            let palette_offset=if level!=0 && texture::is_palette_format(desc.format) && ge.register(0xc2)&0x100!=0 {
+            let palette_offset=if level!=0 && texture::is_palette_format(desc.format) && ge.used(0xc2)&0x100!=0 {
                 let entries=if desc.format==4 {16*level as usize} else {256*(level as usize&1)};
                 if desc.clut_format&3==3 {entries} else {entries/2}
             } else {0};
@@ -374,17 +374,17 @@ impl PspMemory for Memory<'_> {
 /// memory for it, and so does the caller (ppsspp-ref TextureCacheCommon.cpp
 /// SetTextureFramebuffer, which leaves such a texture to the texture cache).
 fn frame_texture(ge: &GeState, drawn: &[Surface]) -> Option<(Surface,u32,u32,u32,u32)> {
-    let address = (ge.register(0xa0)&0xff_fff0) | (ge.register(0xa8)&0xf_0000)<<8;
-    let (format, bufw) = (ge.register(0xc3)&0xf, ge.register(0xa8)&0x7ff);
+    let address = (ge.used(0xa0)&0xff_fff0) | (ge.used(0xa8)&0xf_0000)<<8;
+    let (format, bufw) = (ge.used(0xc3)&0xf, ge.used(0xa8)&0x7ff);
     let buffer = *drawn.iter().find(|b| {
         let bytes = if b.format == 3 { 4 } else { 2 };
         (b.address..b.address + b.stride*bytes*b.height).contains(&address)
             && b.format == format && b.stride == bufw
     })?;
-    if ge.register(0xc2)>>8&1 != 0 { return None }
+    if ge.used(0xc2)>>8&1 != 0 { return None }
     let bytes = if buffer.format == 3 { 4 } else { 2 };
     let pitch = buffer.stride*bytes;
-    let size = ge.register(0xb8);
+    let size = ge.used(0xb8);
     let (w,h) = (1u32<<(size&15), 1u32<<((size>>8)&15));
     let offset = address - buffer.address;
     if offset%bytes != 0 { return None }
@@ -434,7 +434,7 @@ fn cut_depth(poly: &[Vertex], depth: f32, keep_above: bool, out: &mut [Vertex; 8
 /// `MatrixNeedsProjection`, nativeres `Texgen::projective`).
 fn projective_texgen(ge: &GeState) -> bool {
     let m = &ge.matrices.texgen;
-    m[2]!=0.0 || m[5]!=0.0 || (m[8]!=0.0 && (ge.register(0xc0)>>8)&3 != 1) || m[11]!=1.0
+    m[2]!=0.0 || m[5]!=0.0 || (m[8]!=0.0 && (ge.used(0xc0)>>8)&3 != 1) || m[11]!=1.0
 }
 
 /// How many bytes a texture's rows span when the GE reads `width` texels from
@@ -483,20 +483,57 @@ impl Kept {
         immediate: ([Vertex { x:0.0, y:0.0, z:0.0, rgba:0, u:0.0, v:0.0, w:0.0, fog:0.0, q:0.0 };128],0,8,0) };
 }
 
+/// The bits of a register the GE has a use for (PPSSPP GPU/GPUState.h). Games
+/// leave others set, and they change nothing.
+fn used_bits(opcode: u8) -> u32 {
+    match opcode {
+        0x17..=0x28 | 0x38 | 0x50 | 0x51 | 0x5e | 0x9b | 0xe7 | 0xea => 1,
+        0x2a => 0x7f,
+        0x3a | 0x3c | 0x3e | 0x40 | 0xc3 | 0xe6 => 0xf,
+        0x36 => 0x7f7f,
+        0x37 | 0xd2 | 0xd8 => 3,
+        0x53 | 0xde => 7,
+        0x58 | 0x5d | 0xe9 => 0xff,
+        0x5f..=0x62 | 0xc0 | 0xc1 => 0x303,
+        0x4c | 0x4d | 0xd6 | 0xd7 => 0xffff,
+        0x15 | 0x16 | 0xd4 | 0xd5 | 0xeb | 0xec | 0xee => 0xf_ffff,
+        0xa8..=0xaf => 0xff_07ff,
+        0xb8..=0xbf => 0xf0f,
+        0xc2 => 0x7_0101,
+        0xc6 => 0x107,
+        0xc7 => 0x101,
+        0xc8 => 0xff_0003,
+        0xc9 => 0x1_0107,
+        0xd3 => 0x701,
+        0xdb | 0xdc => 0xff_ff07,
+        0xdd => 0x7_0707,
+        0xdf => 0x7ff,
+        _ => 0xff_ffff,
+    }
+}
+
+/// A register as the GE reads it: the bits it has a use for.
+pub(crate) trait UsedBits { fn used(&self, opcode: u8) -> u32; }
+impl UsedBits for GeState {
+    fn used(&self, opcode: u8) -> u32 { self.register(opcode) & used_bits(opcode) }
+}
+
 // Unsupported opcodes are faults even if their payload is zero. The only
 // exception is known enable bits, for which disabling the feature is valid.
 fn check(c: Command) -> bool {
-    let d = c.data();
+    let d = c.data() & used_bits(c.opcode());
     match c.opcode() {
         op::NOP | 0xff | op::BASE | op::OFFSET_ADDRESS | op::ORIGIN | op::VERTEX_ADDRESS |
         op::INDEX_ADDRESS | op::JUMP | op::CALL | op::RET | op::END | op::FINISH | op::PRIM => true,
-        op::VERTEX_TYPE => d & !0x9d_dfff == 0 && d & 0x180 != 0 &&
-            !matches!((d >> 2) & 7, 1..=3),
+        // A format without a position is valid: its draws show nothing.
+        op::VERTEX_TYPE => d & !0x9d_dfff == 0 && !matches!((d >> 2) & 7, 1..=3),
         op::BEZIER | op::SPLINE => true,
         0x36 => d & !0x7f7f == 0,
         0x37 => d<=2,
         0x38 | 0x51 | 0x17..=0x1b => d <= 1,
-        0x2a => d < 96,
+        // The number may lie past a matrix's end: what is written there is
+        // ignored, and a saved context holds the number just past it.
+        0x2a | 0x3a | 0x3c | 0x3e | 0x40 => true,
         0x2c..=0x33 => nativeres_core::ge_state::float24(d).is_finite(),
         0x2b | 0x5b | 0x63..=0x8e => nativeres_core::ge_state::float24(d).is_finite(),
         0x53 => d <= 7,
@@ -508,7 +545,7 @@ fn check(c: Command) -> bool {
         // GE's scissor, not the region, moves the part that is drawn.
         0x15 => d == 0,
         0x16 => (d & 1023) < 1024 && (d >> 10) < 1024,
-        0xd4 | 0xd5 => d & !0xfffff == 0 && (d & 1023) < 480 && (d >> 10) < 272,
+        0xd4 | 0xd5 => true,
         0xd6 | 0xd7 => d <= 65535,
         0x1c => d<=1,
         0x25 => d<=1,
@@ -523,8 +560,6 @@ fn check(c: Command) -> bool {
         0xdb => d&0xf8==0,
         0x1e | 0x21 | 0x23 | 0x24 | 0xe7 => d <= 1,
         0x50 => d <= 1,
-        0x3a | 0x3c | 0x40 => d < 12,
-        0x3e => d < 16,
         0x3b | 0x3d | 0x3f | 0x41..=0x4b => nativeres_core::ge_state::float24(d).is_finite(),
         0x4c | 0x4d => d <= 0xffff,
         0x55 => true,
@@ -534,7 +569,7 @@ fn check(c: Command) -> bool {
         0x9c | 0x9e => true,
         0x9d | 0x9f => d & 0x7ff <= 1024 && d & 0x7ff != 0 && d & 7 == 0,
         0xd2 => d <= 3,
-        0xd3 => d == 0 || d & !0x700 == 1,
+        0xd3 => true,
         0xdc => d & 0xf8 == 0,
         0xdd => (0..3).all(|i| (d >> (8*i)) & 255 <= 5),
         0xde => d <= 7,
@@ -581,17 +616,17 @@ impl Visitor<'_> {
         if prim != 7 { self.flush_immediate(ge, mem)?; }
         let through = ge.vertex_format().is_through();
         let (offset_x, offset_y) = if through { (0x8000, 0x8000) }
-            else { (ge.register(0x4c) & 0xffff, ge.register(0x4d) & 0xffff) };
+            else { (ge.used(0x4c) & 0xffff, ge.used(0x4d) & 0xffff) };
         let coordinate = |register: u8, offset: u32|
-            ((ge.register(register) & 0xffff) as i32 - offset as i32) as f32 / 16.0;
+            ((ge.used(register) & 0xffff) as i32 - offset as i32) as f32 / 16.0;
         let float24 = nativeres_core::ge_state::float24;
         let vertex = Vertex {
             x: coordinate(0xf0, offset_x), y: coordinate(0xf1, offset_y),
-            z: (ge.register(0xf2) & 0xffff) as f32 / 65535.0,
-            rgba: (ge.register(0xf6) & 0xff_ffff) | (data & 0xff) << 24,
-            u: float24(ge.register(0xf3)), v: float24(ge.register(0xf4)),
-            w: float24(ge.register(0xf5)),
-            fog: (ge.register(0xf8) & 0xff) as f32 / 255.0,
+            z: (ge.used(0xf2) & 0xffff) as f32 / 65535.0,
+            rgba: (ge.used(0xf6) & 0xff_ffff) | (data & 0xff) << 24,
+            u: float24(ge.used(0xf3)), v: float24(ge.used(0xf4)),
+            w: float24(ge.used(0xf5)),
+            fog: (ge.used(0xf8) & 0xff) as f32 / 255.0,
             q: 0.0,
         };
         let (held, count, kind, flags) = &mut self.kept.immediate;
@@ -618,11 +653,11 @@ impl Visitor<'_> {
         self.kept.immediate.2 = 8;
         if count == 0 || kind >= 8 { return Ok(()) }
         let needed = (flags & 0x0020_0000 != 0) == ge.is_texture_enabled()
-            && (flags & 0x0004_0000 != 0) == (ge.register(0x50) != 0)
-            && (flags & 0x0008_0000 != 0) == (ge.register(0x1d) != 0)
-            && (flags & 0x0010_0000 != 0) == (ge.register(0x9b) != 0)
-            && (flags & 0x0080_0000 != 0) == (ge.register(0x20) != 0)
-            && (flags & 0x0800 != 0) == (ge.register(0x21) != 0);
+            && (flags & 0x0004_0000 != 0) == (ge.used(0x50) != 0)
+            && (flags & 0x0008_0000 != 0) == (ge.used(0x1d) != 0)
+            && (flags & 0x0010_0000 != 0) == (ge.used(0x9b) != 0)
+            && (flags & 0x0080_0000 != 0) == (ge.used(0x20) != 0)
+            && (flags & 0x0800 != 0) == (ge.used(0x21) != 0);
         if !needed { return Err(-31) }
         let vertices = &held[..count.min(held.len())];
         self.draw(kind << 16 | vertices.len() as u32, ge, mem, Some(vertices)).map(|_| ())
@@ -654,7 +689,7 @@ impl CommandVisitor for Visitor<'_> {
 
 impl Visitor<'_> {
     fn curve(&mut self, command: Command, ge: &GeState, mem: &mut impl PspMemory) -> Result<(),i32> {
-        let surface = patch::Surface::of(command.opcode()==op::SPLINE,command.data(),ge.register(0x36)).ok_or(-37)?;
+        let surface = patch::Surface::of(command.opcode()==op::SPLINE,command.data(),ge.used(0x36)).ok_or(-37)?;
         let count = patch::Surface::point_count(command.data()) as usize;
         let f = ge.vertex_format();
         if count>patch::MAX_POINTS || f.is_through() || f.morph_count()!=1 { return Err(-38); }
@@ -665,7 +700,7 @@ impl Visitor<'_> {
         // A textured patch takes its texture coordinates from the control
         // points, which the tessellator interpolates like everything else.
         let textured = ge.is_texture_enabled() && f.has_texcoords();
-        let sampled = patch::Sampled { normals:ge.register(0x17)!=0,colors:f.has_color(),texcoords:textured,facing:ge.register(0x38)!=0 };
+        let sampled = patch::Sampled { normals:ge.used(0x17)!=0,colors:f.has_color(),texcoords:textured,facing:ge.used(0x38)!=0 };
         let mut points = [patch::ControlPoint::ZERO;patch::MAX_POINTS];
         for (i,p) in points[..count].iter_mut().enumerate() {
             // A patch reads its control points through the index list like
@@ -701,7 +736,7 @@ impl Visitor<'_> {
             let (n,m) = patch::evaluate(&surface,&points[..count],sampled,&tile,&mut vertices,patch::halves(&mut indices));
             if n!=tile.vertex_count() || m!=tile.index_count() { return Err(-40); }
             let mut elements=m;
-            if ge.register(0x37)==1 {
+            if ge.used(0x37)==1 {
                 // GE exp175/257: walk left edge down, diagonal up, then
                 // right edge down only on the last column of a patch.
                 let out=patch::halves(&mut indices);
@@ -718,11 +753,11 @@ impl Visitor<'_> {
                 }
             }
             let mut view = patch::CurveMemory { inner:mem, vertices:&vertices,indices:&indices };
-            if ge.register(0x37)==2 {
+            if ge.used(0x37)==2 {
                 state.set_register(Command(0x12000000|(patch::curve_format(sampled).0 & !0x1800)));
                 self.primitive(n as u32,&state,&mut view)?;
             } else {
-                let kind=if ge.register(0x37)==1 {1} else {3};
+                let kind=if ge.used(0x37)==1 {1} else {3};
                 self.primitive(kind<<16|elements as u32,&state,&mut view)?;
             }
         }
@@ -730,14 +765,14 @@ impl Visitor<'_> {
     }
     fn transfer(&self, mode: u32, ge: &GeState) -> Result<(), i32> {
         let bpp = 2 << mode;
-        let size = ge.register(0xee);
+        let size = ge.used(0xee);
         let cols = (size & 1023) + 1;
         let rows = (size >> 10) + 1;
         let width = cols * bpp;
         let side = |base, stride, pos| {
-            let stride_reg = ge.register(stride);
+            let stride_reg = ge.used(stride);
             let stride = match stride_reg & 0x7f8 { n if n <= 1024 => n, _ => 0 };
-            let base = physical((ge.register(base) & !15) | (stride_reg & 0xff0000) << 8);
+            let base = physical((ge.used(base) & !15) | (stride_reg & 0xff0000) << 8);
             // VRAM answers to four 2 MiB mirrors, which with the GE's address
             // translation left off are the same memory: a transfer addressing
             // one of them reads or writes at that offset into VRAM and carries
@@ -751,7 +786,7 @@ impl Visitor<'_> {
                 0x0400_0000..=0x04ff_ffff => (0x0400_0000, base & 0x1f_ffff, 0x20_0000, true),
                 _ => return Err(-2),
             };
-            let pos = ge.register(pos);
+            let pos = ge.used(pos);
             let (x, y) = (pos & 1023, pos >> 10);
             let pitch = stride*bpp;
             let side = Side { origin, offset: offset + (x + y*stride)*bpp, pitch, span, wrap };
@@ -890,7 +925,7 @@ impl Visitor<'_> {
         // The buffer this draw draws into. Its region says how much of it is
         // drawn in; the GE's own buffers are at most a thousand pixels
         // across, and a backend has to hold every one a list draws into.
-        let region = ge.register(0x16);
+        let region = ge.used(0x16);
         let target = Surface { address: ge.framebuffer_address(), stride: ge.framebuffer_stride(),
             format: ge.framebuffer_pixel_format(),
             width: ge.framebuffer_stride().min((region & 1023) + 1),
@@ -901,25 +936,27 @@ impl Visitor<'_> {
             self.kept.drawn_count += 1;
         }
         let (left, top, right, bottom) = ge.scissor();
+        // A backend holds no pixels past the buffer's own edge.
+        let (right, bottom) = (right.min(target.width as u16 - 1), bottom.min(target.height as u16 - 1));
         if left > right || top > bottom { return Ok(0); }
         let clear = ge.is_clear_mode();
         let textured = !clear && ge.is_texture_enabled();
         let morph_count=f.morph_count();
         if morph_count>1 && (through || f.has_weights()) { return Err(-27); }
-        let morph_weights: [f32;8]=core::array::from_fn(|i| nativeres_core::ge_state::float24(ge.register(0x2c+i as u8)));
+        let morph_weights: [f32;8]=core::array::from_fn(|i| nativeres_core::ge_state::float24(ge.used(0x2c+i as u8)));
         let blend = !clear && ge.is_blend_enabled();
-        let alpha_test = !clear && ge.register(0x22)!=0;
-        let tests = !clear && ((!textured && alpha_test) || ge.register(0x27)!=0);
+        let alpha_test = !clear && ge.used(0x22)!=0;
+        let tests = !clear && ((!textured && alpha_test) || ge.used(0x27)!=0);
         use nativeres_core::blend::{stencil,stencil_uniforms,Stencil};
-        let stencil_ops=ge.register(0xdd);
-        let alpha_mask=ge.register(0xe9);
+        let stencil_ops=ge.used(0xdd);
+        let alpha_mask=ge.used(0xe9);
         // The native-color shader reads and modifies alpha on a fragment it
         // keeps; a fragment the depth test rejects never reaches it, so the
         // depth-fail operation goes to the backend as its own pass.
-        let shader_stencil=if !clear && ge.register(0x24)!=0 && alpha_mask!=255 {
-            let test=ge.register(0xdc);
+        let shader_stencil=if !clear && ge.used(0x24)!=0 && alpha_mask!=255 {
+            let test=ge.used(0xdc);
             let function=test&7;
-            let depth_can_fail=ge.register(0x23)!=0 && ge.register(0xde)!=1;
+            let depth_can_fail=ge.used(0x23)!=0 && ge.used(0xde)!=1;
             let pass=stencil_ops>>16;
             let fail=if function==1 {0} else {stencil_ops&255};
             let zfail=if depth_can_fail {stencil_ops>>8&255} else {0};
@@ -933,20 +970,20 @@ impl Visitor<'_> {
             Stencil::Exact(s) => Some(nativeres_core::blend::StencilState::new(
                 s.test().map(|(op,r,m)| (op,r&m,m)),s.write())), Stencil::Off => None,
         }};
-        let mask = if clear && !ge.clear_writes_color() { 0xffffff } else { ge.register(0xe8) };
+        let mask = if clear && !ge.clear_writes_color() { 0xffffff } else { ge.used(0xe8) };
         let partial_clear=clear && ge.clear_writes_stencil() && alpha_mask!=0 && alpha_mask!=255;
         let write_alpha = ge.clear_writes_stencil() && clear || state.and_then(|s| s.write()).is_some() || shader_stencil.is_some();
         let read = blend || state.is_some() || write_alpha || !matches!(mask,0|0xffffff) || textured && alpha_test;
-        let fog=!clear && !through && ge.register(0x1f)!=0;
+        let fog=!clear && !through && ge.used(0x1f)!=0;
         let shader=fog || textured;
-        let blend_mode=ge.register(0xdf);
+        let blend_mode=ge.used(0xdf);
         let general_blend=blend && (blend_mode>>8==5 ||
-            [(blend_mode&15,ge.register(0xe0)),(blend_mode>>4&15,ge.register(0xe1))].into_iter().any(|(factor,fixed)|
+            [(blend_mode&15,ge.used(0xe0)),(blend_mode>>4&15,ge.used(0xe1))].into_iter().any(|(factor,fixed)|
                 (6..=9).contains(&factor) || factor==10 && !matches!(fixed,0|0xffffff)));
         let bit_mask=mask.to_le_bytes()[..3].iter().any(|&v| v!=0 && v!=255);
         // A draw buffer narrower than 8888 keeps only part of each channel,
         // which the native-color shader reproduces; nothing else can.
-        let frame_format = ge.register(0xd2) & 3;
+        let frame_format = ge.used(0xd2) & 3;
         // An alpha or colour test goes through the native-color shader,
         // which applies it to each fragment's own colour: dropping whole
         // primitives instead only matches the GE when every corner has the
@@ -956,18 +993,18 @@ impl Visitor<'_> {
         // through the texture matrix, mode 2 takes one coordinate from each
         // of two lights (ppsspp-ref TransformUnit.cpp GETexGen and
         // Lighting::GenerateLightST). Only a transformed draw generates.
-        let texgen = if !through && textured { ge.register(0xc0)&3 } else { 0 };
+        let texgen = if !through && textured { ge.used(0xc0)&3 } else { 0 };
         // A projective texgen divides the generated coordinates by their
         // third component, which the GE does per pixel. A point's
         // coordinates are its own, so dividing them at the vertex is the
         // same; a line's and a sprite's are not, and those are refused.
         let projective = texgen==1 && projective_texgen(ge);
         if projective && (prim==1 || prim==2 || prim==6) { return Err(-50) }
-        let generic = ge.register(0x20)!=0 || ge.register(0x28)!=0 || shader_stencil.is_some() || partial_clear ||
+        let generic = ge.used(0x20)!=0 || ge.used(0x28)!=0 || shader_stencil.is_some() || partial_clear ||
             general_blend || bit_mask || textured || frame_format != 3 || tests || fog && read || projective;
         let mut alpha=[-0.5,255.5,1.0,255.0];
         if alpha_test {
-            let reg=ge.register(0xdb);
+            let reg=ge.used(0xdb);
             let mask=(reg>>16) as u8;
             let op=[0,1,2,3,6,7,4,5][(reg&7) as usize];
             let test=nativeres_core::blend::StencilState::new(Some((op,(reg>>8) as u8 & mask,mask)),None);
@@ -997,13 +1034,13 @@ impl Visitor<'_> {
         });
         let screen=|c:&ClipVertex| -> Result<Vertex,i32> {
             let component=|coord,axis:u8| ge_math::viewport(coord,c.w,
-                nativeres_core::ge_state::float24(ge.register(0x42+axis)),
-                nativeres_core::ge_state::float24(ge.register(0x45+axis))).ok_or(-2);
+                nativeres_core::ge_state::float24(ge.used(0x42+axis)),
+                nativeres_core::ge_state::float24(ge.used(0x45+axis))).ok_or(-2);
             let xy=|coord,axis| -> Result<f32,i32> {
-                Ok((ge_math::floor(component(coord,axis)?*16.0)-ge.register(0x4c+axis) as f32)/16.0)
+                Ok((ge_math::floor(component(coord,axis)?*16.0)-ge.used(0x4c+axis) as f32)/16.0)
             };
             let z=component(c.z,2)?;
-            Ok(Vertex {x:xy(c.x,0)?,y:xy(c.y,1)?,z:if ge.register(0x1c)==0 && !(0.0..65536.0).contains(&z) {-1.0} else {z.clamp(0.0,65535.0) as u32 as f32/65535.0},
+            Ok(Vertex {x:xy(c.x,0)?,y:xy(c.y,1)?,z:if ge.used(0x1c)==0 && !(0.0..65536.0).contains(&z) {-1.0} else {z.clamp(0.0,65535.0) as u32 as f32/65535.0},
                 rgba:c.color,u:c.u,v:c.v,w:c.w,fog:c.fog,q:0.0})
         };
         // The buffer this draw samples, if it samples one the list has drawn
@@ -1011,7 +1048,7 @@ impl Visitor<'_> {
         // texture declares, so the coordinates below are normalized by it.
         let frame_source = if textured { frame_texture(ge, &self.kept.drawn[..self.kept.drawn_count]) } else { None };
         let declared = {
-            let size = ge.register(0xb8);
+            let size = ge.used(0xb8);
             (1u32 << (size & 15), 1u32 << (size >> 8))
         };
         let (tw, th) = match (textured, frame_source) {
@@ -1023,39 +1060,39 @@ impl Visitor<'_> {
         // texture it declares: of the part of the buffer there is, they are
         // this much more.
         let (uscale, vscale) = (declared.0 as f32/tw.max(1) as f32, declared.1 as f32/th.max(1) as f32);
-        let mut raster = Raster { clear: clear as u32, depth_test: (!clear && ge.register(0x23) != 0) as u32,
-            depth_func: ge.register(0xde), depth_write: if clear { ge.clear_writes_depth() } else {
-                ge.register(0x23) != 0 && ge.register(0xe7) == 0
-            } as u32, color_write: (if clear { ge.clear_writes_color() } else { ge.register(0xe8) == 0 }) as u32,
+        let mut raster = Raster { clear: clear as u32, depth_test: (!clear && ge.used(0x23) != 0) as u32,
+            depth_func: ge.used(0xde), depth_write: if clear { ge.clear_writes_depth() } else {
+                ge.used(0x23) != 0 && ge.used(0xe7) == 0
+            } as u32, color_write: (if clear { ge.clear_writes_color() } else { ge.used(0xe8) == 0 }) as u32,
             blend: blend as u32,
-            texture_width: tw, texture_height: th, texture_wrap: ge.register(0xc7), texture: core::ptr::null(),
+            texture_width: tw, texture_height: th, texture_wrap: ge.used(0xc7), texture: core::ptr::null(),
             texture_levels: 1,
             stencil: stencil_uniforms(state), write: [channel(0),channel(8),channel(16),if write_alpha {1.0} else {0.0}],
-            frame_read: read as u32, equation: ge.register(0xdf),filter:ge.register(0xc6),
-            texture_func:if textured {ge.register(0xc9)} else {0},fog_color:ge.register(0xcf),shader:if generic {3} else {shader as u32},
-            alpha, fixed_a:ge.register(0xe0), fixed_b:ge.register(0xe1), planes:[[0.0;4];4], depth_fail:0, texture_serial:0,
+            frame_read: read as u32, equation: ge.used(0xdf),filter:ge.used(0xc6),
+            texture_func:if textured {ge.used(0xc9)} else {0},fog_color:ge.used(0xcf),shader:if generic {3} else {shader as u32},
+            alpha, fixed_a:ge.used(0xe0), fixed_b:ge.used(0xe1), planes:[[0.0;4];4], depth_fail:0, texture_serial:0,
             scissor:[left as u32,top as u32,right as u32,bottom as u32], target,
             source:Surface::default(), source_row:0, source_column:0, pixel:[[0.0;4];25] };
         if generic {
             let packed = |v:u32| [(v&255) as f32,((v>>8)&255) as f32,((v>>16)&255) as f32,0.0];
             raster.pixel[0] = [tw as f32,th as f32,
-                (((raster.filter>>8)&1) | (ge.register(0xc7)&1)<<1 | (ge.register(0xc7)>>8&1)<<2) as f32,
+                (((raster.filter>>8)&1) | (ge.used(0xc7)&1)<<1 | (ge.used(0xc7)>>8&1)<<2) as f32,
                 (raster.filter&1) as f32];
-            raster.pixel[1] = [if textured {(ge.register(0xc9)&7) as f32} else {-1.0}, if ge.register(0xc9)&256!=0 {1.0} else {0.0}, if ge.register(0xc9)&65536!=0 {2.0} else {1.0},0.0];
-            raster.pixel[2] = packed(ge.register(0xca));
-            raster.pixel[3] = packed(ge.register(0xcf)); raster.pixel[3][3] = fog as u32 as f32;
+            raster.pixel[1] = [if textured {(ge.used(0xc9)&7) as f32} else {-1.0}, if ge.used(0xc9)&256!=0 {1.0} else {0.0}, if ge.used(0xc9)&65536!=0 {2.0} else {1.0},0.0];
+            raster.pixel[2] = packed(ge.used(0xca));
+            raster.pixel[3] = packed(ge.used(0xcf)); raster.pixel[3][3] = fog as u32 as f32;
             raster.pixel[4] = [(blend_mode&15) as f32,(blend_mode>>4&15) as f32,(blend_mode>>8) as f32,blend as u32 as f32];
-            raster.pixel[5] = packed(ge.register(0xe0));
-            raster.pixel[6] = packed(ge.register(0xe1));
+            raster.pixel[5] = packed(ge.used(0xe0));
+            raster.pixel[6] = packed(ge.used(0xe1));
             raster.pixel[7] = packed(mask);
             raster.pixel[7][3]=if write_alpha {0.0} else {255.0};
             if shader_stencil.is_some() || partial_clear { raster.pixel[7][3]=alpha_mask as f32; }
             for row in 0..4 {
-                let v=ge.register(0xe2+row as u8);
+                let v=ge.used(0xe2+row as u8);
                 raster.pixel[8+row] = core::array::from_fn(|i| ((((v>>(4*i))&15) as i32 ^ 8)-8) as f32);
             }
-            let logic=if !clear && ge.register(0x28)!=0 {ge.register(0xe6) as i32} else {-1};
-            raster.pixel[12] = [(ge.register(0x20)!=0) as u32 as f32,0.5,logic as f32,
+            let logic=if !clear && ge.used(0x28)!=0 {ge.used(0xe6) as i32} else {-1};
+            raster.pixel[12] = [(ge.used(0x20)!=0) as u32 as f32,0.5,logic as f32,
                 if logic<0 {0.0} else {(logic as u8).reverse_bits() as f32/16.0}];
             raster.pixel[13] = alpha;
             raster.pixel[14] = raster.stencil[0];
@@ -1064,9 +1101,9 @@ impl Visitor<'_> {
                 match stencil_write { Some(0)=>[1.0,0.0,0.0,0.0],Some(v)=>[2.0,v as f32,0.0,0.0],None=>[0.0;4] }
             };
             if let Some((_,reference,_,op,..))=shader_stencil { raster.pixel[15]=[op as f32,reference as f32,0.0,0.0]; }
-            raster.pixel[16] = packed(ge.register(0xd9)&ge.register(0xda));
-            raster.pixel[16][3]=if !clear && ge.register(0x27)!=0 {(ge.register(0xd8)+1) as f32} else {0.0};
-            raster.pixel[17] = packed(ge.register(0xda));
+            raster.pixel[16] = packed(ge.used(0xd9)&ge.used(0xda));
+            raster.pixel[16][3]=if !clear && ge.used(0x27)!=0 {(ge.used(0xd8)+1) as f32} else {0.0};
+            raster.pixel[17] = packed(ge.used(0xda));
             raster.pixel[24]=match frame_format {
                 0 => [0.0,5.0,6.0,5.0], 1 => [1.0,5.0,5.0,5.0], 2 => [2.0,4.0,4.0,4.0], _ => [3.0,0.0,0.0,0.0],
             };
@@ -1078,9 +1115,9 @@ impl Visitor<'_> {
         // coordinate gradient, both less the pixel's own log2 1/w, which the
         // fragment program subtracts (ppsspp-ref Rasterizer.cpp
         // CalculateSamplingParams).
-        let level_mode=ge.register(0xc8)&3;
-        let slope_base=if level_mode==2 { texture::slope_base(ge.register(0xd0),ge.register(0xc8)) } else { 0 };
-        let level_offset=((ge.register(0xc8)>>16) & 0xff) as u8 as i8 as i32;
+        let level_mode=ge.used(0xc8)&3;
+        let slope_base=if level_mode==2 { texture::slope_base(ge.used(0xd0),ge.used(0xc8)) } else { 0 };
+        let level_offset=((ge.used(0xc8)>>16) & 0xff) as u8 as i8 as i32;
         let mut submit = |v: &[Vertex], sprite: Option<([[f32;4];6],f32)>| -> Result<(), i32> {
             if textured {
                 stage.set(4);
@@ -1124,7 +1161,7 @@ impl Visitor<'_> {
                         _ => return [0.0;4],
                     };
                     if !usable { return [0.0;4]; }
-                    [base as f32,th as f32,((levels-1)*16) as f32,(ge.register(0xc6)&2!=0) as u32 as f32]
+                    [base as f32,th as f32,((levels-1)*16) as f32,(ge.used(0xc6)&2!=0) as u32 as f32]
                 };
                 if let Some((parts,gradient))=sprite {
                     raster.pixel[1][3]=flag(&parts);
@@ -1144,7 +1181,7 @@ impl Visitor<'_> {
                 }
                 return Ok(());
             }
-            if !generic && !textured && !read && prim>=3 && prim<=5 && (fog || ge.register(0x50)==1) {
+            if !generic && !textured && !read && prim>=3 && prim<=5 && (fog || ge.used(0x50)==1) {
                 for tri in v.chunks_exact(3) {
                     if !fog && tri[0].rgba==tri[1].rgba && tri[0].rgba==tri[2].rgba {
                         raster.shader=0;
@@ -1245,7 +1282,7 @@ impl Visitor<'_> {
                         gelight::apply43(&gelight::skin_matrix(ge,&raw.weights,weight_count),normal,false)
                     }
                 };
-                let color = if ge.register(0x17)!=0 {
+                let color = if ge.used(0x17)!=0 {
                     let light = lighting.as_ref().ok_or(-2)?;
                     light.color(raw.color,model,skinned_normal())
                 } else { v.color.unwrap_or(ge.material_color()) };
@@ -1256,7 +1293,7 @@ impl Visitor<'_> {
                     // to them.
                     let generated = if texgen==1 {
                         let m = &ge.matrices.texgen;
-                        let source = match (ge.register(0xc0)>>8)&3 {
+                        let source = match (ge.used(0xc0)>>8)&3 {
                             0 => model,
                             1 => [raw.texcoord[0]*f.texcoord_scale(),raw.texcoord[1]*f.texcoord_scale(),0.0],
                             2 => gelight::normalized(skinned_normal()),
@@ -1267,7 +1304,7 @@ impl Visitor<'_> {
                         texgen_q = if projective { row(2) } else { 0.0 };
                         [row(0),row(1)]
                     } else {
-                        let which=ge.register(0xc1);
+                        let which=ge.used(0xc1);
                         lighting.as_ref().ok_or(-2)?.shade_map([which&3,(which>>8)&3],model,skinned_normal())
                     };
                     if !generated.iter().all(|a| a.is_finite()) { return Err(-34) }
@@ -1278,8 +1315,8 @@ impl Visitor<'_> {
                 }
                 [clip.x,clip.y,clip.z,clip.w]=[0,1,2,3].map(|i| ge_math::clip_component(model,matrix,i));
                 if let Some(view_z)=view_z {
-                    let end=nativeres_core::ge_state::float24(ge.register(0xcd));
-                    let slope=nativeres_core::ge_state::float24(ge.register(0xce));
+                    let end=nativeres_core::ge_state::float24(ge.used(0xcd));
+                    let slope=nativeres_core::ge_state::float24(ge.used(0xce));
                     let z=ge_math::clip_component(model,view_z,2);
                     let sum=ge_math::truncate24(ge_math::add(z,end));
                     clip.fog=nativeres_core::transform::ge_fog_factor(ge_math::product_to_f24(sum as f64*slope as f64));
@@ -1307,14 +1344,14 @@ impl Visitor<'_> {
         let mut n = 0;
         let z_range=|z:f32| {
             let depth=(z*65535.0+0.5) as u32;
-            through || (ge.register(0xd6)..=ge.register(0xd7)).contains(&depth)
+            through || (ge.used(0xd6)..=ge.used(0xd7)).contains(&depth)
         };
         // The depth range in the same units as a vertex's depth.
-        let (low,high)=(ge.register(0xd6).min(65535) as f32/65535.0,
-            ge.register(0xd7).min(65535) as f32/65535.0);
+        let (low,high)=(ge.used(0xd6).min(65535) as f32/65535.0,
+            ge.used(0xd7).min(65535) as f32/65535.0);
         let viewport = near_cut::Viewport {
-            centre:[0x45,0x46].map(|op| nativeres_core::ge_state::float24(ge.register(op))),
-            scale:[0x42,0x43].map(|op| nativeres_core::ge_state::float24(ge.register(op))),
+            centre:[0x45,0x46].map(|op| nativeres_core::ge_state::float24(ge.used(op))),
+            scale:[0x42,0x43].map(|op| nativeres_core::ge_state::float24(ge.used(op))),
         };
         if prim<3 {
             let sc=(left as i32,top as i32,right as i32,bottom as i32);
@@ -1339,8 +1376,8 @@ impl Visitor<'_> {
                     let (b,cb)=get(mem,i*step+1)?;
                     if !visible(&cb) || b.z<0.0 { continue; }
                     let (u,v)=(line::subpixel(b.x),line::subpixel(b.y));
-                    let smooth=ge.register(0x50)!=0 && a.rgba!=b.rgba;
-                    let aa=ge.register(0x25)!=0;
+                    let smooth=ge.used(0x50)!=0 && a.rgba!=b.rgba;
+                    let aa=ge.used(0x25)!=0;
                     let walks = textured && (a.u!=b.u || a.v!=b.v);
                     if !smooth && a.z==b.z && !aa && !walks {
                         line::line_runs(x,y,u,v,sc,&mut |run| {
@@ -1409,14 +1446,14 @@ impl Visitor<'_> {
                 batch[n..n+6].copy_from_slice(&[tl, tr, bl, tr, br, bl]);
             } else {
                 let (c,cc) = get(mem, i*step+2)?;
-                let flat = ge.register(0x50) == 0 || clear;
+                let flat = ge.used(0x50) == 0 || clear;
                 let mut pieces=[a,b,c,a,b,c];
                 let mut used=3;
                 if transform.is_some() {
                     if a.z<0.0 || b.z<0.0 || c.z<0.0 { continue; }
                     let corners=[ca,cb,cc];
                     if corners.iter().all(|c|c.v.z>c.v.w) || corners.iter().all(|c|c.v.z < -c.v.w) { continue; }
-                    if ge.register(0x1c)!=0 {
+                    if ge.used(0x1c)!=0 {
                         let mut cut=[ca;6];
                         used=geclip::cut(&corners,&viewport,&mut cut);
                         for k in 0..used {
@@ -1445,9 +1482,9 @@ impl Visitor<'_> {
                 if count<3 { continue }
                 for fan in 0..count-2 {
                 let (a,b,last)=(polygon[0],polygon[fan+1],polygon[fan+2]);
-                if !clear && ge.register(0x1d)!=0 {
+                if !clear && ge.used(0x1d)!=0 {
                     let area = (b.x-a.x)*(last.y-a.y)-(b.y-a.y)*(last.x-a.x);
-                    if area==0.0 || (area>0.0)!=(ge.register(0x9b)!=0) { continue; }
+                    if area==0.0 || (area>0.0)!=(ge.used(0x9b)!=0) { continue; }
                 }
                 batch[n..n+3].copy_from_slice(&[Vertex { rgba: if flat { c.rgba } else { a.rgba }, ..a },
                     Vertex { rgba: if flat { c.rgba } else { b.rgba }, ..b }, Vertex {rgba:if flat {c.rgba} else {last.rgba},..last}]);
@@ -1758,6 +1795,37 @@ mod tests {
         assert_eq!(r.run(&mut ge, 0, 100), 0);
         assert_eq!(r.draws.len(), 3);
         assert!(r.draws.iter().all(|v| v.z == 1.0));
+    }
+
+    /// The GE keeps only the bits of a register it has a use for, and games
+    /// leave others set: here clear mode is left with its masks still there,
+    /// and the scissor reaches past the screen.
+    #[test]
+    fn bits_the_ge_does_not_use_change_nothing() {
+        extern "C" fn record(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+            let seen = unsafe { &mut (*p.cast::<(Rig,Vec<(u32,u32,[u32;4],f32)>)>()).1 };
+            unsafe { seen.push(((*r).clear, (*r).depth_write, (*r).scissor, (*v.add(n as usize-1)).x)); }
+            0
+        }
+        extern "C" fn read_pair(p: *mut c_void, addr: u32, n: u32) -> *const u8 {
+            read(unsafe { core::ptr::addr_of_mut!((*p.cast::<(Rig,Vec<(u32,u32,[u32;4],f32)>)>()).0) }.cast(), addr, n)
+        }
+        let outcome = |clear: u32, enable: u32, mask: u32, corner: u32| {
+            let mut pair = (Rig::new(), Vec::new());
+            let mut ge = Ge::new();
+            pair.0.words(0, &[0x1008_0000, 0x0100_0400, 0x1280_011c, 0x1600_0000 | (271<<10) | 479,
+                0x9d00_0200, 0xd200_0003, 0xe900_00ff, 0xd300_0701, 0xd300_0000 | clear,
+                0x2300_0000 | enable, 0xde00_0001, 0xe700_0000 | mask, 0xd500_0000 | corner,
+                0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+            pair.0.words(1024, &[0xffff_ffff, 0, 0, 0xffff_ffff, 16, 0, 0xffff_ffff, 16<<16, 0]);
+            assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+            let user = (&mut pair as *mut (Rig,Vec<(u32,u32,[u32;4],f32)>)).cast();
+            assert_eq!(unsafe { ge_run(&mut ge, 0, 100, Some(read_pair), Some(record), user) }, 0);
+            pair.1
+        };
+        let plain = outcome(0, 1, 1, (271<<10) | 479);
+        assert_eq!(plain, [(0u32, 0u32, [0u32,0,479,271], 0.0f32)]);
+        assert_eq!(outcome(0x700, 0xff01, 0xffff, (272<<10) | 480), plain);
     }
 
     #[test]

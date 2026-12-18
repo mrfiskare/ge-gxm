@@ -11,6 +11,7 @@
 //! the float's bits.
 
 use nativeres_core::ge_math::{add, pow2, product_to_f24, recip, truncate24};
+use super::UsedBits;
 use nativeres_core::ge_state::{float24, GeState};
 
 /// One term of a row sum: `mantissa x 2^lsb` (`GERowTerm`).
@@ -238,10 +239,10 @@ impl Lights {
     /// whether or not they light anything (`Lighting::GenerateLightST`).
     /// `has_color0` says whether the vertex format carries a colour.
     pub fn of(ge: &GeState, has_color0: bool, force: bool) -> Option<Lights> {
-        if ge.register(0x17) == 0 && !force {
+        if ge.used(0x17) == 0 && !force {
             return None;
         }
-        let f24 = |op: u8| float24(ge.register(op));
+        let f24 = |op: u8| float24(ge.used(op));
         let mut state = Lights {
             lights: [Light::default(); 4],
             colour_for_ambient: false,
@@ -250,12 +251,12 @@ impl Lights {
             material_ambient: [0; 4],
             material_diffuse: [0; 4],
             material_specular: [0; 4],
-            base_ambient: factor((ge.register(0x5c) & 0xFF_FFFF) | ((ge.register(0x5d) & 255) << 24)),
-            emissive: core::array::from_fn(|i| ((ge.register(0x54) >> (8 * i)) & 255) as i32 & if i < 3 { 255 } else { 0 }),
+            base_ambient: factor((ge.used(0x5c) & 0xFF_FFFF) | ((ge.used(0x5d) & 255) << 24)),
+            emissive: core::array::from_fn(|i| ((ge.used(0x54) >> (8 * i)) & 255) as i32 & if i < 3 { 255 } else { 0 }),
             specular_exponent: 0.0,
             view_direction: [0.0, 0.0, 1.0],
             world: ge.matrices.world,
-            reverse_normal: ge.register(0x51) & 1 != 0,
+            reverse_normal: ge.used(0x51) & 1 != 0,
             uses_position: false,
             uses_normal: false,
             separate_specular: false,
@@ -272,9 +273,9 @@ impl Lights {
         let world_translation: [f32; 3] = core::array::from_fn(|i| truncate24(ge.matrices.world[9 + i]));
         let (mut any_ambient, mut any_diffuse, mut any_specular) = (false, false, false);
         for index in 0..4usize {
-            let kind = ge.register(0x5f + index as u8);
+            let kind = ge.used(0x5f + index as u8);
             let light = &mut state.lights[index];
-            light.enabled = ge.register(0x18 + index as u8) & 1 != 0;
+            light.enabled = ge.used(0x18 + index as u8) & 1 != 0;
             // Where a light is and which way it points, which shade mapping
             // takes whether or not the light is enabled or lights anything
             // (`GEShadeMapCoord` reads the registers).
@@ -298,14 +299,14 @@ impl Lights {
             light.powered_diffuse = computation == POWERED_DIFFUSE;
             light.specular = computation == BOTH;
             let base = 0x8f + 3 * index as u8;
-            light.ambient_factor = factor(ge.register(base) & 0xFF_FFFF);
+            light.ambient_factor = factor(ge.used(base) & 0xFF_FFFF);
             light.ambient = lit(light.ambient_factor);
             any_ambient |= light.ambient;
-            light.diffuse_factor = factor(ge.register(base + 1) & 0xFF_FFFF);
+            light.diffuse_factor = factor(ge.used(base + 1) & 0xFF_FFFF);
             light.diffuse = lit(light.diffuse_factor);
             any_diffuse |= light.diffuse;
             if light.specular {
-                light.specular_factor = factor(ge.register(base + 2) & 0xFF_FFFF);
+                light.specular_factor = factor(ge.used(base + 2) & 0xFF_FFFF);
                 light.specular = lit(light.specular_factor);
                 any_specular |= light.specular;
             }
@@ -349,13 +350,13 @@ impl Lights {
             }
         }
 
-        let update = ge.register(0x53) & if has_color0 { 7 } else { 0 };
+        let update = ge.used(0x53) & if has_color0 { 7 } else { 0 };
         state.colour_for_ambient = update & 1 != 0;
         state.colour_for_diffuse = update & 2 != 0;
         state.colour_for_specular = update & 4 != 0;
 
         if !state.colour_for_ambient {
-            state.material_ambient = factor((ge.register(0x55) & 0xFF_FFFF) | ((ge.register(0x58) & 255) << 24));
+            state.material_ambient = factor((ge.used(0x55) & 0xFF_FFFF) | ((ge.used(0x58) & 255) << 24));
             if !lit(state.material_ambient) && any_ambient {
                 for light in state.lights.iter_mut() {
                     light.ambient = false;
@@ -363,7 +364,7 @@ impl Lights {
             }
         }
         if any_diffuse && !state.colour_for_diffuse {
-            state.material_diffuse = factor(ge.register(0x56) & 0xFF_FFFF);
+            state.material_diffuse = factor(ge.used(0x56) & 0xFF_FFFF);
             if !lit(state.material_diffuse) {
                 any_diffuse = false;
                 for light in state.lights.iter_mut() {
@@ -372,7 +373,7 @@ impl Lights {
             }
         }
         if any_specular && !state.colour_for_specular {
-            state.material_specular = factor(ge.register(0x57) & 0xFF_FFFF);
+            state.material_specular = factor(ge.used(0x57) & 0xFF_FFFF);
             if !lit(state.material_specular) {
                 any_specular = false;
                 for light in state.lights.iter_mut() {
@@ -386,7 +387,7 @@ impl Lights {
                 state.specular_exponent = 0.0;
             }
         }
-        state.separate_specular = ge.register(0x5e) & 1 != 0 && any_specular;
+        state.separate_specular = ge.used(0x5e) & 1 != 0 && any_specular;
         state.uses_normal = any_diffuse || any_specular;
         Some(state)
     }
