@@ -375,7 +375,7 @@ impl PspMemory for Memory<'_> {
 /// SetTextureFramebuffer, which leaves such a texture to the texture cache).
 fn frame_texture(ge: &GeState, drawn: &[Surface]) -> Option<(Surface,u32,u32,u32,u32)> {
     let address = (ge.register(0xa0)&0xff_fff0) | (ge.register(0xa8)&0xf_0000)<<8;
-    let (format, bufw) = (ge.register(0xa1)&0xf, ge.register(0xa8)&0x7ff);
+    let (format, bufw) = (ge.register(0xc3)&0xf, ge.register(0xa8)&0x7ff);
     let buffer = *drawn.iter().find(|b| {
         let bytes = if b.format == 3 { 4 } else { 2 };
         (b.address..b.address + b.stride*bytes*b.height).contains(&address)
@@ -1722,7 +1722,7 @@ mod tests {
             0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0xe900_00ff, 0xd400_0000, 0xd500_0000 | (271<<10) | 479,
             0x0406_0002,
             // Another buffer, textured with the first, through the kept kind.
-            0x9c08_8000, 0xa000_0000, 0xa804_0200, 0xa100_0003, 0xb800_0808, 0xc300_0003, 0x1e00_0001,
+            0x9c08_8000, 0xa000_0000, 0xa804_0200, 0xb800_0808, 0xc300_0003, 0x1e00_0001,
             0x0100_0400, 0x0407_0002, 0x0f00_0000, 0x0c00_0000];
         let outcome = |stalls: &[u32]| {
             let mut pair = (Rig::new(), Vec::new());

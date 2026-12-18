@@ -442,7 +442,7 @@ static void fixture(unsigned mode) {
         cmd(0x9c, 0); cmd(0x9d, 512);
         cmd(0x16, 271<<10 | 479); cmd(0xd5, 271<<10 | 479);
         cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
-        cmd(0xa0, 0x088000); cmd(0xa8, 128 | 0x040000); cmd(0xa1, 3); cmd(0xb8, 0x0707);
+        cmd(0xa0, 0x088000); cmd(0xa8, 128 | 0x040000); cmd(0xb8, 0x0707);
         cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
         cmd(0xcb, 0); cmd(0x1e, 1);
         ram[cursor++] = 0; vertex(160, 60, 10000, 0xffffffff);
@@ -527,7 +527,7 @@ static void fixture(unsigned mode) {
          * drawn above it, which only the pixels already drawn hold. */
         rect(32,16,96,48,10000,GREEN);
         cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
-        cmd(0xa0, 0); cmd(0xa8, 0x040000 | 512); cmd(0xa1, 3); cmd(0xb8, 0x0607);
+        cmd(0xa0, 0); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0607);
         cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
         cmd(0xcb, 0); cmd(0x1e, 1);
         ram[cursor++] = 0; vertex(200, 100, 10000, 0xffffffff);
