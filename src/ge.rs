@@ -144,23 +144,8 @@ impl Textures {
         let (w,h) = (desc.width as u32,desc.height as u32);
         let len = source_extent(&desc, texture::data_size(&desc).ok_or(-28)?);
         let address = desc.address;
-        let end = match address {
-            0x08000000..=0x0bffffff => 0x0c000000,
-            // Video memory answers to four mirrors of the same 2 MiB.
-            0x04000000..=0x047fffff => (address & !0x1f_ffff) + 0x20_0000,
-            _ => return Err(-29),
-        };
-        if len > end-address { return Err(-3); }
-        let src = read(user,address,len);
-        if src.is_null() { return Err(-3); }
-        if len as usize>self.raw_capacity {
-            let p=unsafe{malloc(len as usize).cast::<u8>()};
-            if p.is_null(){return Err(-6)}
-            unsafe{free(self.raw.cast())};self.raw=p;self.raw_capacity=len as usize;
-        }
-        let original=unsafe{slice::from_raw_parts(src,len as usize)};
-        let raw=unsafe{slice::from_raw_parts_mut(self.raw,len as usize)};
-        self.cache_read(address,original,raw);
+        if !matches!(address, 0x08000000..=0x0bffffff | 0x04000000..=0x047fffff) { return Err(-29); }
+        let raw = self.guest_bytes(address,len,read,user)?;
         if desc.format == 3 && desc.swizzled == 0 && desc.buffer_width == w { return Ok((w,h,1,self.raw)); }
         let count = (w*h) as usize;
         if count > self.capacity {
@@ -237,22 +222,33 @@ impl Textures {
     fn level_bytes(&mut self, desc:&frame::TextureDescriptor, read:Read, user:*mut c_void)
         -> Result<&'static [u8],i32> {
         let len = source_extent(desc, texture::data_size(desc).ok_or(-2)?);
-        let end = match desc.address {
-            0x08000000..=0x0bffffff => 0x0c000000u32,
-            0x04000000..=0x041fffff => 0x04200000,
-            _ => return Err(-2),
-        };
-        if len > end-desc.address { return Err(-3); }
-        let src = read(user,desc.address,len);
-        if src.is_null() { return Err(-3); }
+        if !matches!(desc.address, 0x08000000..=0x0bffffff | 0x04000000..=0x047fffff) { return Err(-2); }
+        self.guest_bytes(desc.address,len,read,user)
+    }
+
+    /// Texture bytes from guest memory, through the texture cache. Video
+    /// memory answers to four mirrors of the same 2 MiB, so what runs past
+    /// the end of it goes on at its start.
+    fn guest_bytes(&mut self, address:u32, len:u32, read:Read, user:*mut c_void) -> Result<&'static [u8],i32> {
         if len as usize>self.raw_capacity {
             let p=unsafe{malloc(len as usize).cast::<u8>()};
             if p.is_null(){return Err(-6)}
             unsafe{free(self.raw.cast())};self.raw=p;self.raw_capacity=len as usize;
         }
-        let original=unsafe{slice::from_raw_parts(src,len as usize)};
         let raw=unsafe{slice::from_raw_parts_mut(self.raw,len as usize)};
-        self.cache_read(desc.address,original,raw);
+        let vram=address<0x0800_0000;
+        let mut done=0u32;
+        while done<len {
+            let at=if vram {0x0400_0000 | (address+done)&0x1f_ffff} else {address+done};
+            let end=if vram {0x0420_0000} else {0x0c00_0000};
+            let part=(len-done).min(end-at);
+            if part==0 { return Err(-3); }
+            let src=read(user,at,part);
+            if src.is_null() { return Err(-3); }
+            let original=unsafe{slice::from_raw_parts(src,part as usize)};
+            self.cache_read(at,original,&mut raw[done as usize..(done+part) as usize]);
+            done+=part;
+        }
         Ok(unsafe{slice::from_raw_parts(self.raw,len as usize)})
     }
 
@@ -1826,6 +1822,38 @@ mod tests {
         let plain = outcome(0, 1, 1, (271<<10) | 479);
         assert_eq!(plain, [(0u32, 0u32, [0u32,0,479,271], 0.0f32)]);
         assert_eq!(outcome(0x700, 0xff01, 0xffff, (272<<10) | 480), plain);
+    }
+
+    /// A texture is as large as its size says, and one that starts near the
+    /// end of video memory reads on into the next mirror of it.
+    #[test]
+    fn a_texture_past_the_end_of_video_memory_reads_its_mirror() {
+        extern "C" fn record(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+            let (_, texels) = unsafe { &mut *p.cast::<(Vec<u8>,Vec<u32>)>() };
+            let r = unsafe { &*r };
+            texels.extend_from_slice(unsafe { slice::from_raw_parts(r.texture.cast::<u32>(), (r.texture_width*r.texture_height) as usize) });
+            0
+        }
+        extern "C" fn read_vram(p: *mut c_void, addr: u32, n: u32) -> *const u8 {
+            let (vram, _) = unsafe { &*p.cast::<(Vec<u8>,Vec<u32>)>() };
+            let start = (addr & 0x1f_ffff) as usize;
+            vram.get(start..start + n as usize).map_or(core::ptr::null(), |s| s.as_ptr())
+        }
+        let mut pair = (vec![0u8; 0x20_0000], Vec::new());
+        let mut put = |at: usize, words: &[u32]| for (i, w) in words.iter().enumerate() {
+            pair.0[at + 4*i..at + 4*i+4].copy_from_slice(&w.to_le_bytes());
+        };
+        // Eight rows of eight texels, the first two of them before the end.
+        for i in 0..64usize { put((0x1f_ffc0 + 4*i) & 0x1f_ffff, &[0xff00_0000 | i as u32]); }
+        put(0x1000, &[0x1004_0000, 0x0100_2000, 0x1280_011e, 0x1600_0000 | (271<<10) | 479, 0x9c10_0000,
+            0x9d04_0200, 0xd200_0003, 0xe900_00ff, 0xd500_0000 | (271<<10) | 479, 0xa01f_ffc0, 0xa804_0008,
+            0xb800_0303, 0xc300_0003, 0x1e00_0001, 0x0406_0002, 0x0f00_0000, 0x0c00_0000]);
+        put(0x2000, &[0, 0xffff_ffff, 0, 0, 0x0008_0008, 0xffff_ffff, 0x0008_0008, 0]);
+        let mut ge = Ge::new();
+        assert_eq!(unsafe { ge_start(&mut ge, 0x0400_1000) }, 0);
+        let user = (&mut pair as *mut (Vec<u8>,Vec<u32>)).cast();
+        assert_eq!(unsafe { ge_run(&mut ge, 0, 100, Some(read_vram), Some(record), user) }, 0);
+        assert_eq!(pair.1, (0..64).map(|i| 0xff00_0000 | i).collect::<Vec<u32>>());
     }
 
     #[test]
