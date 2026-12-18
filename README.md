@@ -61,7 +61,7 @@ sh tools/build.sh         # Vita static libraries and VPK
 
 ### Conformance app
 
-The app runs every case at both resolutions at startup, and its panel lists 67 cases with their results.
+The app runs every case at both resolutions at startup, and its panel lists 111 cases with their results. It also replays recorded PSP hardware probes and recorded PPSSPP frames placed in `ux0:data/` as `.gep` jobs.
 
 | Button | Action |
 |---|---|
@@ -88,11 +88,13 @@ disposable emulator profile. It snapshots the configuration and saves per-run ev
 Measured results, conditions and reproduction commands are in [docs/validation.md](docs/validation.md).
 In summary:
 
-- **Vita3K (Vulkan):** the built-in suite passes 134/134 cold and warm (67 fixtures at both resolutions),
-  and external PSP exact-colour probes match 87 of 107 CRCs.
-- **Host:** the GE tests pass 5/5.
-- **PPSSPP:** the 52-dump CI corpus passes 52/52 through PPSSPP's own software reference. That run checks
-  the reference setup only, not ge-gxm's rendering of the dumps.
+- **Vita3K (Vulkan):** the built-in suite passes 222/222 cold (111 fixtures at both resolutions), and
+  external PSP exact-colour probes match 103 of 107 CRCs. The four that differ are characterized in
+  [docs/validation.md](docs/validation.md).
+- **Host:** the GE tests pass 12/12.
+- **Recorded PPSSPP frames:** 35 of 39 recorded frames render through this front end and the GXM backend
+  in Vita3K. Two want a palette and one a texture that the recording does not contain, and one generates
+  a projective texture coordinate whose third component is not positive at a corner.
 - **Physical Vita:** not tested.
 
 Emulator timings are functional evidence, not handheld performance.
