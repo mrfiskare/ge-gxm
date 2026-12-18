@@ -181,8 +181,8 @@ fn colour_product(l: [i32; 4], m: [i32; 4]) -> [i32; 4] {
 
 const DIRECTIONAL: u32 = 0;
 
-const POWERED_DIFFUSE: u32 = 1;
-const BOTH: u32 = 2;
+const POWERED_DIFFUSE: u32 = 2;
+const BOTH: u32 = 1;
 
 #[derive(Clone, Copy, Default)]
 struct Light {
