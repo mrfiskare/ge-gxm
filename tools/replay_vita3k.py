@@ -30,15 +30,20 @@ p.add_argument('--timeout', type=float, default=600, help='seconds to wait for t
 p.add_argument('--async-pipelines', action='store_true')
 p.add_argument('--cold', action='store_true', help="start without this title's shader cache, and keep the new one as evidence")
 p.add_argument('--probes', type=Path, help='directory of external geprobe snapshots')
+p.add_argument('--job-list', type=Path, help='file naming the snapshots to run, one path per line, instead of --probes')
+p.add_argument('--stall-timeout', type=float, help='give up when the log has not grown for this many seconds')
 p.add_argument('--probes-only', action='store_true', help='skip the built-in suite (debugging loop)')
 p.add_argument('--warm-from', type=Path, help='shader-cache-generated directory from a matching cold run')
 args = p.parse_args()
 if not args.vpk.is_file():
     p.error(f'{args.vpk} does not exist: run tools/build.sh first')
 digest = hashlib.sha256(args.vpk.read_bytes()).hexdigest()
-jobs = sorted(args.probes.glob('*.gep')) if args.probes else []
-if args.probes and not 1 <= len(jobs) <= 512:
-    p.error('expected 1..512 .gep jobs')
+if args.probes and args.job_list:
+    p.error('pass either --probes or --job-list')
+jobs = [Path(line) for line in args.job_list.read_text(encoding='utf-8').splitlines() if line] if args.job_list else \
+    sorted(args.probes.glob('*.gep')) if args.probes else []
+if (args.probes or args.job_list) and not jobs:
+    p.error('no .gep jobs')
 if args.warm_from:
     seed = args.warm_from.resolve(strict=True)
     if (seed.parent / 'vpk.sha256').read_text().strip() != digest:
@@ -61,8 +66,9 @@ for path in (log, stop, pixels, probes, quick):
 if jobs:
     with probes.open('wb') as f:
         for job in jobs:
-            f.write(job.read_bytes())
-    (evidence / 'jobs.txt').write_text('\n'.join(job.name for job in jobs))
+            with job.open('rb') as source:
+                shutil.copyfileobj(source, f, 1 << 20)
+    (evidence / 'jobs.txt').write_text('\n'.join(job.name for job in jobs), encoding='utf-8')
 if args.probes_only:
     quick.write_bytes(b'1\n')
 (evidence / 'vpk.sha256').write_text(digest + '\n')
@@ -83,9 +89,15 @@ with (evidence / 'emulator.log').open('wb') as output:
         str(args.vpk.resolve())], cwd=evidence, env=vita3k.environment(), stdout=output, stderr=subprocess.STDOUT)
     try:
         until = time.monotonic() + args.timeout
+        grew, size = time.monotonic(), 0
         while time.monotonic() < until and proc.poll() is None:
             result = log.read_text(errors='replace') if log.is_file() else ''
             if 'PRESENTED' in result or 'DONE' in result:
+                break
+            if len(result) != size:
+                grew, size = time.monotonic(), len(result)
+            elif args.stall_timeout and time.monotonic() - grew > args.stall_timeout:
+                print(f'The log has not grown for {args.stall_timeout:g} s: giving up')
                 break
             time.sleep(.25)
         stop.write_bytes(b'1\n')
@@ -114,7 +126,7 @@ if args.cold:
 print(f'VPK SHA256: {digest}')
 print(f'Emulator SHA256: {hashlib.sha256(exe.read_bytes()).hexdigest()}')
 for line in result.splitlines():
-    if not line.startswith(('PROBE ', 'DUMP ')) and (not line.startswith('CASE ') or ' mismatches=0 rc=0 ' not in line):
+    if not line.startswith(('PROBE ', 'DUMP ', 'JOB ')) and (not line.startswith('CASE ') or ' mismatches=0 rc=0 ' not in line):
         print(line)
 if 'PRESENTED' not in result:
     print(f'The app did not finish: see {evidence / "emulator.log"}')
