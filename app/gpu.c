@@ -4,8 +4,27 @@
 #include <psp2/display.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/io/fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Main memory the process has to share between the C heap and the blocks
+ * gpu_init allocates: 240 MiB were free on a console after this program was
+ * loaded. newlib takes 128 MiB of that for its heap unless told otherwise,
+ * which leaves too little for the rings and the upload arena. Vita3K does not
+ * enforce the budget, so the build checks it. */
+#define MIB (1024u*1024u)
+#define USER_BUDGET (240*MIB)
+#define HEAP_BYTES (64*MIB)
+#define VDM_RING (32u*SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE)
+#define VERTEX_RING (32u*SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE)
+#define FRAGMENT_RING (64u*SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE)
+#define ARENA_BYTES (16*MIB)
+/* The frame surfaces at both resolutions, the readback and the small blocks. */
+#define OTHER_BYTES (16*MIB)
+_Static_assert(HEAP_BYTES + VDM_RING + VERTEX_RING + FRAGMENT_RING + ARENA_BYTES + OTHER_BYTES <= USER_BUDGET,
+    "the conformance app does not fit in a console's main memory");
+unsigned int _newlib_heap_size_user = HEAP_BYTES;
 
 static SceGxmContext *ctx;
 static SceGxmShaderPatcher *patch;
@@ -34,13 +53,41 @@ static uint32_t sequence;
 static struct { SceUID id; void *p; int kind; } blocks[24];
 static unsigned nblocks;
 static int memory_error;
+static void log_text(const char *text, unsigned n) {
+    SceUID f = sceIoOpen("ux0:data/gegpu0001.log", SCE_O_WRONLY | SCE_O_APPEND, 0);
+    if (f >= 0) { sceIoWrite(f, text, n); sceIoClose(f); }
+}
+/* Names the GXM step that refused, which a case's result code alone does not. */
+static int step(const char *name, int rc) {
+    if (!rc) return 0;
+    char text[96];
+    int n = snprintf(text, sizeof(text), "GXM %s rc=%08x\n", name, (unsigned)rc);
+    if (n > 0 && n < (int)sizeof(text)) log_text(text, n);
+    return rc;
+}
+/* What is left of the process's memory budget. Only a console enforces it. */
+static void log_memory(const char *when) {
+    SceKernelFreeMemorySizeInfo left = {.size = sizeof(left)};
+    int rc = sceKernelGetFreeMemorySize(&left);
+    char text[128];
+    int n = snprintf(text, sizeof(text), "MEMORY %s rc=%d free_user=%d free_cdram=%d\n",
+        when, rc, left.size_user, left.size_cdram);
+    if (n > 0 && n < (int)sizeof(text)) log_text(text, n);
+}
 static void *alloc(const char *name, unsigned bytes, int kind, unsigned *offset) {
     if (memory_error || nblocks == sizeof(blocks)/sizeof(blocks[0])) { if (!memory_error) memory_error = -1; return NULL; }
     unsigned align = kind >= 3 ? 256*1024 : 4096;
     bytes = (bytes + align - 1) & ~(align - 1);
     SceUID id = sceKernelAllocMemBlock(name, kind >= 3 ? SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW :
         SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, bytes, NULL);
-    if (id < 0) { memory_error = id; return NULL; }
+    if (id < 0) {
+        char text[128];
+        int n = snprintf(text, sizeof(text), "ALLOC %s bytes=%u rc=%d\n", name, bytes, id);
+        if (n > 0 && n < (int)sizeof(text)) log_text(text, n);
+        log_memory("at failure");
+        memory_error = id;
+        return NULL;
+    }
     unsigned i = nblocks++;
     blocks[i].id = id; blocks[i].kind = -1;
     void *p;
@@ -68,6 +115,7 @@ static void display_queue(const void *p) {
 int gpu_init(void) {
     SceGxmInitializeParams g = {.displayQueueMaxPendingCount=2, .displayQueueCallback=display_queue,
         .displayQueueCallbackDataSize=sizeof(void *), .parameterBufferSize=4*1024*1024};
+    log_memory("at start");
     CALL(sceGxmInitialize(&g)); initialized = 1;
     SceGxmContextParams c = {
         .hostMemSize = SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE,
@@ -76,9 +124,9 @@ int gpu_init(void) {
          * program uploads 25 vec4 per draw and a conformance scene issues
          * thousands of draws, which wraps the 64 KiB default ring and makes a
          * draw read another one's uniforms; give the rings room for the scene. */
-        .vdmRingBufferMemSize = 32*SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE,
-        .vertexRingBufferMemSize = 32*SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE,
-        .fragmentRingBufferMemSize = 64*SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE,
+        .vdmRingBufferMemSize = VDM_RING,
+        .vertexRingBufferMemSize = VERTEX_RING,
+        .fragmentRingBufferMemSize = FRAGMENT_RING,
         .fragmentUsseRingBufferMemSize = 16*SCE_GXM_DEFAULT_FRAGMENT_USSE_RING_BUFFER_SIZE,
     };
     c.hostMem = alloc("ge-host", c.hostMemSize, -1, NULL);
@@ -120,7 +168,7 @@ int gpu_init(void) {
     /* Per-frame scratch for vertices and decoded textures: a recorded game
      * frame (tools/ppplay.py) holds thousands of batches, so this is sized
      * for one of those rather than for the built-in fixtures. */
-    unsigned arena_size = 16*1024*1024;
+    unsigned arena_size = ARENA_BYTES;
     void *arena = alloc("ge-upload", arena_size, 0, NULL);
     completion = alloc("ge-completion", 4096, 0, NULL);
     /* Room for the buffers a list draws into besides the frame's own: a slot
@@ -130,6 +178,7 @@ int gpu_init(void) {
     pool = alloc("ge-buffers", pool_size, 4, NULL);
     readback = alloc("ge-readback", 960*544*4, 0, NULL);
     if (memory_error) return memory_error;
+    log_memory("after allocation");
     CALL(sceGxmShaderPatcherCreate(&pp, &patch));
     int rc = ge_gxm_create(&backend, ctx, patch, arena, arena_size);
     return rc ? rc : ge_gxm_scene_source(backend, scene, NULL);
@@ -233,14 +282,14 @@ static const uint32_t *scene(void *user, const GeSurface *want, int begin, uint3
     const uint32_t *pixels = sceGxmColorSurfaceGetData(&b->color);
     if (!begin && b != &buffers[open_buffer-1]) return pixels;
     SceGxmNotification notify = {.address = completion, .value = ++sequence};
-    int rc = sceGxmEndScene(ctx, NULL, &notify);
+    int rc = step("end inner scene", sceGxmEndScene(ctx, NULL, &notify));
     if (!rc) rc = sceGxmNotificationWait(&notify);
     if (rc) return NULL;
     sceGxmFinish(ctx);
     /* The scene this opens is not displayed and nothing waits on it, so it
      * takes no sync object; the frame's own one belongs to the scene the
      * caller opened. */
-    rc = sceGxmBeginScene(ctx, 0, b->target, NULL, NULL, NULL, &b->color, &b->depth);
+    rc = step("begin inner scene", sceGxmBeginScene(ctx, 0, b->target, NULL, NULL, NULL, &b->color, &b->depth));
     if (rc) return NULL;
     open_buffer = (unsigned)(b - buffers) + 1;
     return pixels;
@@ -258,9 +307,9 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, c
         buffer_count = 0; buffer_scale = scale;
     }
     ge_gxm_recycle(backend);
-    CALL(sceGxmBeginScene(ctx, 0, targets[i].target, NULL, NULL, targets[i].sync, &targets[i].color, &targets[i].depth));
+    CALL(step("begin scene", sceGxmBeginScene(ctx, 0, targets[i].target, NULL, NULL, targets[i].sync, &targets[i].color, &targets[i].depth)));
     int rc = ge_gxm_begin(backend, scale);
-    if (!rc) rc = ge_gxm_run_memory(backend, ge, 0, 1u<<20, read, write, user);
+    if (!rc) rc = step("run", ge_gxm_run_memory(backend, ge, 0, 1u<<20, read, write, user));
     /* What is shown is the frame's own buffer, so the list's last scene,
      * which may be on another, ends here and that one is opened again. */
     if (!rc && open_buffer > 1) {
@@ -271,7 +320,7 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, c
         else rc = ge_gxm_begin(backend, scale);
     }
     SceGxmNotification notify = {.address = completion, .value = ++sequence};
-    int end = sceGxmEndScene(ctx, NULL, &notify);
+    int end = step("end scene", sceGxmEndScene(ctx, NULL, &notify));
     scene_scale = 0;
     if (!end) end = sceGxmNotificationWait(&notify);
     sceGxmFinish(ctx);
@@ -279,12 +328,12 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, c
     if (rc || end) return rc ? rc : end;
     /* A render-to-linear transfer is also an explicit read barrier for
      * emulator surface caches that do not track the first CPU read. */
-    CALL(sceGxmTransferCopy(480*scale, 272*scale, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+    CALL(step("transfer", sceGxmTransferCopy(480*scale, 272*scale, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
         SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR,
         sceGxmColorSurfaceGetData(&targets[i].color), 0, 0, *stride*4,
         SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR, readback,
-        0, 0, *stride*4, NULL, 0, NULL));
-    CALL(sceGxmTransferFinish());
+        0, 0, *stride*4, NULL, 0, NULL)));
+    CALL(step("transfer finish", sceGxmTransferFinish()));
     *pixels = readback;
     return 0;
 }
@@ -299,11 +348,7 @@ int gpu_present(void) {
 }
 
 #define CLEAN(expr) do { int e = (expr); if (e && !rc) rc=e; } while (0)
-static void cleanup_mark(const char *text, unsigned n) {
-    SceUID f = sceIoOpen("ux0:data/gegpu0001.log", SCE_O_WRONLY | SCE_O_APPEND, 0);
-    if (f >= 0) { sceIoWrite(f, text, n); sceIoClose(f); }
-}
-#define MARK(t) cleanup_mark(t "\n", sizeof(t))
+#define MARK(t) log_text(t "\n", sizeof(t))
 int gpu_shutdown(void) {
     int rc = 0;
     if (initialized) CLEAN(sceGxmDisplayQueueFinish());
