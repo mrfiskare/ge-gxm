@@ -564,16 +564,36 @@ impl Visitor<'_> {
         let surface = patch::Surface::of(command.opcode()==op::SPLINE,command.data(),ge.register(0x36)).ok_or(-37)?;
         let count = patch::Surface::point_count(command.data()) as usize;
         let f = ge.vertex_format();
-        if count>patch::MAX_POINTS || f.is_through() || f.has_weights() || f.morph_count()!=1 || f.index_format()!=IndexFormat::None { return Err(-38); }
+        if count>patch::MAX_POINTS || f.is_through() || f.morph_count()!=1 { return Err(-38); }
+        // A skinned patch is skinned at its control points, which the
+        // tessellator then interpolates (ppsspp-ref the vertex decoder,
+        // which skins before SubmitCurve sees a point).
+        let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
         // A textured patch takes its texture coordinates from the control
         // points, which the tessellator interpolates like everything else.
         let textured = ge.is_texture_enabled() && f.has_texcoords();
         let sampled = patch::Sampled { normals:ge.register(0x17)!=0,colors:f.has_color(),texcoords:textured,facing:ge.register(0x38)!=0 };
         let mut points = [patch::ControlPoint::ZERO;patch::MAX_POINTS];
         for (i,p) in points[..count].iter_mut().enumerate() {
-            let addr = ge.vertex_address.checked_add(i as u32*ge.vertex_layout().size).ok_or(-3)?;
+            // A patch reads its control points through the index list like
+            // any other draw (ppsspp-ref DrawEngineCommon::SubmitCurve,
+            // which converts each point's index).
+            let which = match f.index_format() {
+                IndexFormat::None => i as u32,
+                IndexFormat::U8 => u32::from(PspMemory::read_u8(mem, ge.index_address + i as u32).ok_or(-3)?),
+                IndexFormat::U16 => u32::from(PspMemory::read_u16(mem, ge.index_address + 2*i as u32).ok_or(-3)?),
+                IndexFormat::U32 => {
+                    let at = ge.index_address + 4*i as u32;
+                    u32::from(PspMemory::read_u16(mem, at).ok_or(-3)?) |
+                        u32::from(PspMemory::read_u16(mem, at+2).ok_or(-3)?) << 16
+                }
+            };
+            let addr = ge.vertex_address.checked_add(which*ge.vertex_layout().size).ok_or(-3)?;
             let v = f.read(mem,addr,ge.vertex_layout()).ok_or(-3)?;
-            p.position = [v.x,v.y,v.z].map(|a| a*f.position_scale());
+            let scaled = [v.x,v.y,v.z].map(|a| a*f.position_scale());
+            p.position = if weight_count==0 { scaled } else {
+                gelight::apply43(&gelight::skin_matrix(ge,&v.weights,weight_count),scaled,true)
+            };
             p.texcoord = [v.u,v.v].map(|a| a*f.texcoord_scale());
             if !p.position.iter().chain(p.texcoord.iter()).all(|a| a.is_finite()) { return Err(-39); }
             p.color = v.color.unwrap_or(ge.material_color()).to_le_bytes();
@@ -797,7 +817,6 @@ impl Visitor<'_> {
         let blend = !clear && ge.is_blend_enabled();
         let alpha_test = !clear && ge.register(0x22)!=0;
         let tests = !clear && ((!textured && alpha_test) || ge.register(0x27)!=0);
-        if prim<3 && textured { return Err(-22); }
         use nativeres_core::blend::{stencil,stencil_uniforms,Stencil};
         let stencil_ops=ge.register(0xdd);
         let alpha_mask=ge.register(0xe9);
@@ -1179,7 +1198,8 @@ impl Visitor<'_> {
                     let (u,v)=(line::subpixel(b.x),line::subpixel(b.y));
                     let smooth=ge.register(0x50)!=0 && a.rgba!=b.rgba;
                     let aa=ge.register(0x25)!=0;
-                    if !smooth && a.z==b.z && !aa {
+                    let walks = textured && (a.u!=b.u || a.v!=b.v);
+                    if !smooth && a.z==b.z && !aa && !walks {
                         line::line_runs(x,y,u,v,sc,&mut |run| {
                             let (l,t,r,d)=run.rect(); quad(l,t,r,d,b);
                         });
@@ -1201,7 +1221,14 @@ impl Visitor<'_> {
                                 rgba=(rgba&0xffffff)|(((128-distance.abs()).max(0) as u32)<<24);
                             }
                             let z=mix((a.z*65535.0+0.5) as i64,(b.z*65535.0+0.5) as i64).clamp(0,65535) as f32/65535.0;
-                            quad(px,py,px+1,py+1,Vertex{rgba,z,..b});
+                            // A texture coordinate walks the line with the
+                            // same gradient the colour and the depth do: the
+                            // fraction of the way along, as that gradient
+                            // quantizes it.
+                            let fraction=((slope(1<<14)*walk)>>14) as f32/16384.0;
+                            let lerp=|p:f32,q:f32| p+(q-p)*fraction;
+                            let (u,v)=if walks {(lerp(a.u,b.u),lerp(a.v,b.v))} else {(b.u,b.v)};
+                            quad(px,py,px+1,py+1,Vertex{rgba,z,u,v,..b});
                         });
                     }
                 }

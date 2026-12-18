@@ -66,8 +66,9 @@ def build(frame, limit, start=0):
     list, so this runs twice: once to measure the list, once with the data
     where it will be."""
     commands, queued, chunks = [], [], []
+    memcpy_dest = clut_addr = 0
     counts = {'registers': 0, 'resources': 0, 'framebuf': 0, 'skipped-framebuf': 0,
-              'skipped-memory': 0, 'skipped-display': 0, 'skipped-edram': 0}
+              'memory': 0, 'skipped-memory': 0, 'skipped-display': 0, 'skipped-edram': 0}
     # The recorded low halves of the registers whose upper address bits a
     # resource packet rewrites, as PPSSPP keeps them.
     bufw = [0]*8
@@ -107,9 +108,21 @@ def build(frame, limit, start=0):
             pointer(0x01 if kind == 2 else 0x02, BASE + at, 0x10)
             counts['resources'] += 1
         elif kind == 4:
-            at = window.place(payload)
-            pointer(0xb0, BASE + at, 0xb1)
-            counts['resources'] += 1
+            # A palette the recording holds. When it recorded the address
+            # too, the palette was loaded from video memory, so it goes
+            # there and the list keeps its own address, which lets a replay
+            # that drew that buffer itself read what it drew (ppsspp-ref
+            # Playback.cpp DumpExecute::Clut). A palette from anywhere else
+            # is placed in the window the replay owns, and the list is
+            # pointed at it.
+            if clut_addr & 0x3f800000 == 0x04000000:
+                chunks.append((clut_addr, bytes(payload)))
+                counts['memory'] += 1
+            else:
+                at = window.place(payload)
+                pointer(0xb0, BASE + at, 0xb1)
+                counts['resources'] += 1
+            clut_addr = 0
         elif kind == 5:
             at = window.place(payload)
             pointer(0xb2, BASE + at, 0xb3, transfer_width)
@@ -133,12 +146,31 @@ def build(frame, limit, start=0):
                 counts['framebuf'] += 1
             else:
                 counts['skipped-framebuf'] += 1
-        elif kind in (6, 7, 8):
-            counts['skipped-memory'] += 1
+        elif kind == 6:
+            # A memset the recording saw, which PPSSPP's own replay applies
+            # when it lands in video memory and drops otherwise
+            # (ppsspp-ref Playback.cpp DumpExecute::Memset).
+            dest, value, size = struct.unpack_from('<IiI', payload)
+            size = min(size, 0x200000)
+            if dest & 0x3f800000 == 0x04000000 and size:
+                chunks.append((dest, bytes([value & 0xff])*size))
+                counts['memory'] += 1
+            else:
+                counts['skipped-memory'] += 1
+        elif kind == 7:
+            memcpy_dest = struct.unpack_from('<I', payload)[0]
+        elif kind == 8:
+            if memcpy_dest & 0x3f800000 == 0x04000000 and payload:
+                chunks.append((memcpy_dest, bytes(payload)))
+                counts['memory'] += 1
+            else:
+                counts['skipped-memory'] += 1
         elif kind == 9:
             counts['skipped-display'] += 1
-        elif kind in (10, 11):
-            counts['skipped-edram' if kind == 11 else 'skipped-memory'] += 1
+        elif kind == 10:
+            clut_addr = struct.unpack_from('<I', payload)[0]
+        elif kind == 11:
+            counts['skipped-edram'] += 1
     commands += queued
     if not counts['registers']:
         return None, None, counts, 'no commands'

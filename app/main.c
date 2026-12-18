@@ -31,7 +31,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "stencil depth fail replace", "stencil depth fail increment", "stencil depth fail decrement", "stencil depth fail invert",
     "depth never", "depth equal", "depth different", "depth lequal", "depth greater", "depth gequal",
     "texture repeat", "texture clamp edge",
-    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer", "textured colour test"};
+    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer", "textured colour test", "textured line", "textured point", "indexed patch", "skinned patch"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -191,7 +191,7 @@ static void fixture(unsigned mode) {
         vertex(mode==31?75:320,220,0,GREEN); vertex(mode==31?320:75,220,0,GREEN);
         cmd(4, ((mode==31?4:5)<<16)|4);
     }
-    if (mode == 9 || (mode>=33 && mode<=36) || mode==66) {
+    if (mode == 9 || (mode>=33 && mode<=36) || mode==66 || mode==92 || mode==93) {
         static const float world[] = {1,0,0, 0,1,0, 0,0,1, .125f,-.0625f,0};
         static const float view[] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
         static const float proj[] = {.5f,0,0,0, 0,.5f,0,0, 0,0,1,0, 0,0,0,1};
@@ -201,11 +201,27 @@ static void fixture(unsigned mode) {
         cmd(0x3e, 0); for (unsigned i=0; i<16; ++i) cmd_float(0x3f, proj[i]);
         cmd_float(0x42, 256); cmd_float(0x43, 256); cmd_float(0x44, 32767);
         cmd_float(0x45, 80.125f); cmd_float(0x46, 89.125f); cmd_float(0x47, 32768);
-        if (mode==33 || mode==34) {
+        if (mode==33 || mode==34 || mode==92 || mode==93) {
             cmd(0x36,0x0808); cmd(0x37,0);
-            for (unsigned j=0;j<4;j++) for (unsigned i=0;i<4;i++)
-                vertex_float(i*.5f,j*.25f,0,GREEN);
-            cmd(mode==33?5:6,mode==33?0x404:0xf0404);
+            /* The same patch as case 33, read through an index list that
+             * reverses the order its control points are stored in, or
+             * skinned at its control points by a bone that moves it. */
+            if (mode==92) cmd(0x12, 0x180 | 0x1c | 0x1000);
+            if (mode==93) {
+                cmd(0x12, 0x180 | 0x1c | 0x600);
+                cmd(0x2a,0); for (unsigned i=0;i<12;i++) cmd_float(0x2b,i==9?.5f:view[i]);
+            }
+            for (unsigned j=0;j<4;j++) for (unsigned i=0;i<4;i++) {
+                if (mode==93) ram[cursor++]=0x3f800000;
+                vertex_float((mode==92?3-i:i)*.5f,(mode==92?3-j:j)*.25f,0,GREEN);
+            }
+            if (mode==92) {
+                unsigned at=cursor;
+                for (unsigned k=0;k<16;k++) ((uint16_t *)(ram+at))[k]=(uint16_t)(15-k);
+                cursor+=8;
+                cmd(0x02, at*4);
+            }
+            cmd(mode==34?6:5,mode==34?0xf0404:0x404);
         } else {
             if (mode==35) {
                 cmd(0x12,0x1fc); cmd(0x17,1); cmd(0x18,1); cmd(0x5f,0);
@@ -328,6 +344,32 @@ static void fixture(unsigned mode) {
         ram[cursor++] = 0; vertex(160, 60, 10000, 0xffffffff);
         ram[cursor++] = 128<<16 | 128; vertex(288, 188, 10000, 0xffffffff);
         cmd(0x04, 6 << 16 | 2);
+    }
+    if (mode==90 || mode==91) {
+        /* A line and a point take their texels from the coordinates their
+         * vertices hold: a line walks them along it as it does the colour
+         * (ppsspp-ref Rasterizer.cpp DrawLine), a point keeps the one it has
+         * (DrawPoint). Each of the four blocks of the texture is 64 pixels
+         * of the 256 the line crosses, so a texel boundary falls between two
+         * pixel centres and nothing rounds either way. */
+        for (unsigned y=0; y<4; ++y) for (unsigned x=0; x<4; ++x)
+            ram[TEXELS/4 + y*4 + x] = 0xff000000 | tex_colors[(x>=2) + 2*(y>=2)];
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, TEXELS); cmd(0xa8, 0x080004); cmd(0xb8, 0x0202);
+        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        if (mode==90) {
+            for (unsigned row=0; row<2; ++row) {
+                ram[cursor++] = (2*row)<<16 | 0; vertex(64, 100+40*row, 10000, 0xffffffff);
+                ram[cursor++] = (2*row)<<16 | 4; vertex(320, 100+40*row, 10000, 0xffffffff);
+                cmd(0x04, 1 << 16 | 2);
+            }
+        } else {
+            for (unsigned i=0; i<4; ++i) {
+                ram[cursor++] = (2*(i>=2))<<16 | (2*(i&1)); vertex(100+30*i, 150, 10000, 0xffffffff);
+            }
+            cmd(0x04, 0 << 16 | 4);
+        }
     }
     if (mode==89) {
         /* The colour test against a texel colour: the GE tests the colour
@@ -570,7 +612,10 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         if (x>=224&&x<352&&y>=64&&y<128) return 0x00ff0000;
         if (x>=64&&x<192&&y>=144&&y<208) return 0x000000ff;
     }
-    if (mode==33 || mode==34) return x>=96 && x<288 && y>=81 && y<177 ? GREEN : BLUE;
+    if (mode==33 || mode==34 || mode==92) return x>=96 && x<288 && y>=81 && y<177 ? GREEN : BLUE;
+    /* The same patch, moved 64 pixels right by the bone its control points
+     * are weighted to. */
+    if (mode==93) return x>=160 && x<352 && y>=81 && y<177 ? GREEN : BLUE;
     if (mode == 9 || mode==35 || mode==36 || mode==66) {
         unsigned xs = px*16+8, ys = py*16+8;
         if (mode==36 || mode==66) { if (x<64) return BLUE; xs-=1024*scale; }
@@ -621,6 +666,18 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         if (x < 160 || x >= 288 || y < 60 || y >= 188) return BLUE;
         unsigned tx = x - 160, ty = y - 60;
         return tx >= 16 && tx < 80 && ty >= 16 && ty < 80 ? GREEN : RED;
+    }
+    if (mode==90) {
+        /* One pixel high each, at the rows the two lines drew, with the
+         * texel the walk reached: each block is 64 of the 256 pixels. */
+        if (x < 64 || x >= 320 || (y != 100 && y != 140)) return BLUE;
+        return tex_colors[((x - 64)/64 >= 2) + 2*(y == 140)];
+    }
+    if (mode==91) {
+        /* Four single pixels, each the texel its own coordinates name. */
+        if (y != 150 || x < 100 || x > 190 || (x - 100)%30) return BLUE;
+        unsigned i = (x - 100)/30;
+        return tex_colors[(i&1) + 2*(i>=2)];
     }
     if (mode==89) {
         /* The same four blocks, with the two whose red is not the
