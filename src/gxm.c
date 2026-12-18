@@ -28,16 +28,17 @@ struct GeGxm {
     /* Which decoded texture the arena copy above holds. */
     const uint8_t *last_texture;
     uint32_t last_serial;
-    /* How the host hands back the pixels already drawn, for a draw that
-     * samples the buffer it draws into: 480x272 in PSP resolution,
-     * whatever the target's own. */
-    GeFrameSnapshot snapshot;
-    void *snapshot_user;
+    /* How the host gives a scene on a buffer the GE draws into, and finds
+     * the pixels of one it has already drawn. */
+    GeSceneSource scene;
+    void *scene_user;
+    /* The buffer the open scene draws into, zero before the first draw. */
+    GeSurface target;
 };
 
-int ge_gxm_snapshot_source(GeGxm *g, GeFrameSnapshot snapshot, void *user) {
+int ge_gxm_scene_source(GeGxm *g, GeSceneSource scene, void *user) {
     if (!g) return -1;
-    g->snapshot = snapshot; g->snapshot_user = user;
+    g->scene = scene; g->scene_user = user;
     return 0;
 }
 
@@ -166,11 +167,15 @@ fail:
 void ge_gxm_recycle(GeGxm *g) {
     g->used = INDEX_BYTES + LIMIT_BYTES;
     g->texture_bytes = 0;
+    /* The frame starts with no buffer of its own, so its first draw asks the
+     * host for the scene on whichever buffer it draws into. */
+    memset(&g->target, 0, sizeof g->target);
 }
 
 int ge_gxm_begin(GeGxm *g, unsigned s) {
     if (!g || (s != 1 && s != 2)) return -1;
     g->scale=s;
+    g->last_texture = NULL;
     SceGxmContext *ctx = g->ctx;
     /* A power-of-two viewport: screen = scale x (coordinate/256 - 1) + scale
      * is exact in float for every 1/16 subpixel the GE produces, so a pixel
@@ -219,6 +224,16 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         int rc = draw(p, vertices, count, &first);
         if (rc) return rc;
     }
+    /* The scene follows the buffer the draw draws into: a list that moves
+     * between buffers has the host end the open scene, keeping what it
+     * holds, and give one on the buffer this draw wants. */
+    if (memcmp(&g->target, &r->target, sizeof g->target)) {
+        uint32_t pitch = 0;
+        if (!g->scene || !g->scene(g->scene_user, &r->target, 1, &pitch)) return -25;
+        g->target = r->target;
+        int began = ge_gxm_begin(g, g->scale);
+        if (began) return began;
+    }
     uint32_t bytes = count * sizeof(*vertices);
     if (count > INDEX_COUNT || bytes > g->bytes - g->used) return -6;
     void *start = g->arena + g->used;
@@ -228,7 +243,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
      * the PSP's: the texture is that much bigger, and so is every size the
      * fragment program measures its texels with. Texture coordinates reach
      * it already divided by the texture's size, so they do not change. */
-    unsigned feedback = r->feedback ? g->scale : 0;
+    unsigned feedback = r->source.address ? g->scale : 0;
     if (advanced) {
         typedef struct { float x,y,z,w,u,v; uint32_t color; float fog; } Shaded;
         _Static_assert(sizeof(Shaded)==sizeof(GeVertex),"vertex stride");
@@ -239,7 +254,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         }
     } else memcpy(start, vertices, bytes);
     g->used += bytes;
-    unsigned textured = (r->texture || r->feedback) && (r->color_write || advanced);
+    unsigned textured = (r->texture || r->source.address) && (r->color_write || advanced);
     unsigned vs = r->shader==3 ? 3 : advanced ? 2 : textured;
     unsigned fragment = advanced ? 4+r->frame_read : r->frame_read ? 3 : !r->color_write ? 0 : textured ? 2 : 1;
     if (r->shader==2 && r->color_write) fragment=6;
@@ -294,7 +309,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
          * its decodes: the same address and count mean the arena already
          * holds exactly these texels, so a run compares them once instead of
          * once per primitive. */
-        unsigned known = !r->feedback && textured && r->texture == g->last_texture
+        unsigned known = !r->source.address && textured && r->texture == g->last_texture
             && r->texture_serial == g->last_serial && size == g->texture_bytes;
         if (!feedback && !known && (!textured || size != g->texture_bytes || memcmp(g->arena + offset,r->texture,size)!=0)) {
             offset = (g->used + 15u) & ~15u;
@@ -311,16 +326,21 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         SceGxmTexture t;
         int rc;
         if (feedback) {
-            /* The pixels drawn are in the target the backend is drawing
-             * into: the host ends the scene so they are there to read, and
-             * this reads them where they lie, at the row of the buffer the
-             * texture starts at. */
+            /* The pixels drawn are in a buffer the host holds: the one this
+             * draw draws into, which it makes readable by ending the scene
+             * and beginning another on it, or one the list drew earlier,
+             * which it only locates. Either way they are read where they
+             * lie, at the row of the buffer the texture starts at. */
             uint32_t pitch = 0;
-            const uint32_t *drawn = g->snapshot ? g->snapshot(g->snapshot_user, &pitch) : NULL;
+            unsigned same = r->source.address == g->target.address;
+            const uint32_t *drawn = g->scene ? g->scene(g->scene_user, &r->source, same, &pitch) : NULL;
             if (!drawn || !pitch) return -25;
-            g->last_texture = NULL;
+            if (same) {
+                int began = ge_gxm_begin(g, g->scale);
+                if (began) return began;
+            }
             rc = sceGxmTextureInitLinearStrided(&t,
-                (uint32_t *)drawn + (uint64_t)(r->feedback-1)*feedback*pitch,
+                (uint32_t *)drawn + (uint64_t)r->source_row*feedback*pitch + r->source_column*feedback,
                 SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width*feedback, height*feedback, pitch*4);
         } else if (width < 8) {
             /* A linear texture's rows are whole multiples of eight texels;

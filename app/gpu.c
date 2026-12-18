@@ -23,7 +23,10 @@ static SceGxmSyncObject *display_sync[2];
 static int display_result;
 static int displayed;
 static uint32_t *readback;
-static const uint32_t *snapshot(void *, uint32_t *);
+/* Memory for the buffers a list draws into besides the frame's own. */
+static uint8_t *pool;
+static unsigned pool_used, pool_size;
+static const uint32_t *scene(void *, const GeSurface *, int, uint32_t *);
 static unsigned back;
 static volatile uint32_t *completion;
 static uint32_t sequence;
@@ -33,9 +36,9 @@ static unsigned nblocks;
 static int memory_error;
 static void *alloc(const char *name, unsigned bytes, int kind, unsigned *offset) {
     if (memory_error || nblocks == sizeof(blocks)/sizeof(blocks[0])) { if (!memory_error) memory_error = -1; return NULL; }
-    unsigned align = kind == 3 ? 256*1024 : 4096;
+    unsigned align = kind >= 3 ? 256*1024 : 4096;
     bytes = (bytes + align - 1) & ~(align - 1);
-    SceUID id = sceKernelAllocMemBlock(name, kind == 3 ? SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW :
+    SceUID id = sceKernelAllocMemBlock(name, kind >= 3 ? SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW :
         SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, bytes, NULL);
     if (id < 0) { memory_error = id; return NULL; }
     unsigned i = nblocks++;
@@ -45,7 +48,7 @@ static void *alloc(const char *name, unsigned bytes, int kind, unsigned *offset)
     if (!rc) {
         blocks[i].p = p;
         memset(p, 0, bytes);
-        if (kind == 0) rc = sceGxmMapMemory(p, bytes, SCE_GXM_MEMORY_ATTRIB_RW);
+        if (kind == 0 || kind == 4) rc = sceGxmMapMemory(p, bytes, SCE_GXM_MEMORY_ATTRIB_RW);
         if (kind == 1) rc = sceGxmMapVertexUsseMemory(p, bytes, offset);
         if (kind == 2) rc = sceGxmMapFragmentUsseMemory(p, bytes, offset);
         if (!rc) { blocks[i].kind = kind; return p; }
@@ -120,23 +123,102 @@ int gpu_init(void) {
     unsigned arena_size = 16*1024*1024;
     void *arena = alloc("ge-upload", arena_size, 0, NULL);
     completion = alloc("ge-completion", 4096, 0, NULL);
+    /* Room for the buffers a list draws into besides the frame's own: three
+     * of 512 by 272 at twice the resolution, with depth and stencil. */
+    pool_size = 14*1024*1024;
+    pool = alloc("ge-buffers", pool_size, 4, NULL);
     readback = alloc("ge-readback", 960*544*4, 0, NULL);
     if (memory_error) return memory_error;
     CALL(sceGxmShaderPatcherCreate(&pp, &patch));
     int rc = ge_gxm_create(&backend, ctx, patch, arena, arena_size);
-    return rc ? rc : ge_gxm_snapshot_source(backend, snapshot, NULL);
+    return rc ? rc : ge_gxm_scene_source(backend, scene, NULL);
 }
 
-/* The pixels drawn so far, for a draw that samples the buffer it draws into.
- * The scene has to end for the render to reach memory, so this ends it, takes
- * the pixels down to PSP resolution, and opens another scene on the same
- * target, which keeps what is there (the depth surface is forced to load and
- * store for exactly this). */
+/* A buffer the GE draws into, held as a render target of its own. The first
+ * one a frame asks for is the frame's own, which the caller has already
+ * opened a scene on and which is the one shown; every other comes out of a
+ * pool, each kept for as long as the address it holds is asked for again, so
+ * a frame that draws into the same buffers as the last allocates nothing. */
+static struct Buffer {
+    uint32_t address, stride, height, pitch;
+    SceGxmRenderTarget *target;
+    SceGxmColorSurface color;
+    SceGxmDepthStencilSurface depth;
+} buffers[4];
+/* How many of the buffers are held, which one the open scene draws into, and
+ * whether the frame's own buffer has been bound yet this frame. The buffers a
+ * list draws into besides that one outlive the frame, so a frame that draws
+ * into the same ones allocates nothing. */
+static unsigned buffer_count, open_buffer;
+static int own_bound;
+/* The resolution the held buffers were made for: they are surfaces of that
+ * size, so a frame at another resolution starts again. */
+static unsigned buffer_scale;
 static unsigned scene_scale;
-static const uint32_t *snapshot(void *user, uint32_t *pitch) {
+
+static void *pool_alloc(unsigned bytes) {
+    bytes = (bytes + 255) & ~255u;
+    if (!pool || bytes > pool_size - pool_used) return NULL;
+    void *p = pool + pool_used;
+    pool_used += bytes;
+    return p;
+}
+
+/* The buffer a draw wants, made if the pool has room for it. */
+static struct Buffer *buffer_for(const GeSurface *want, unsigned scale) {
+    for (unsigned i = 0; i < buffer_count; ++i)
+        if (buffers[i].address == want->address && buffers[i].stride == want->stride &&
+            buffers[i].height >= want->height) return &buffers[i];
+    if (buffer_count == sizeof(buffers)/sizeof(buffers[0])) return NULL;
+    struct Buffer *b = &buffers[buffer_count];
+    unsigned w = want->width*scale, h = want->height*scale, stride = want->stride*scale;
+    if (!w || !h || !stride) return NULL;
+    void *color = pool_alloc(stride*h*4);
+    void *depth = pool_alloc(stride*h*4);
+    void *stencil = pool_alloc(stride*h);
+    if (!color || !depth || !stencil) return NULL;
+    SceGxmRenderTargetParams rp = {.width=w, .height=h, .scenesPerFrame=1, .driverMemBlock=-1,
+        .multisampleMode=SCE_GXM_MULTISAMPLE_NONE};
+    if (sceGxmCreateRenderTarget(&rp, &b->target)) return NULL;
+    if (sceGxmColorSurfaceInit(&b->color, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
+        SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, w, h, stride, color)) return NULL;
+    if (sceGxmDepthStencilSurfaceInit(&b->depth, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8,
+        SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, stride, depth, stencil)) return NULL;
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(&b->depth, 1.0f);
+    sceGxmDepthStencilSurfaceSetBackgroundStencil(&b->depth, 0);
+    sceGxmDepthStencilSurfaceSetForceLoadMode(&b->depth, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
+    sceGxmDepthStencilSurfaceSetForceStoreMode(&b->depth, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+    b->address = want->address; b->stride = want->stride; b->height = want->height; b->pitch = stride;
+    buffer_count++;
+    return b;
+}
+
+/* The pixels of a buffer the GE draws into, and the scene that draws there.
+ * A scene has to end for its render to reach memory, so a draw that samples
+ * the buffer it draws into ends it and another is opened on the same target,
+ * which keeps what is there (the depth surface is forced to load and store
+ * for exactly this). */
+static const uint32_t *scene(void *user, const GeSurface *want, int begin, uint32_t *pitch) {
     (void)user;
+    if (!scene_scale || !want) return NULL;
     unsigned i = scene_scale - 1;
-    if (!scene_scale) return NULL;
+    if (!own_bound) {
+        /* The frame's own buffer: the caller's scene is already open on it. */
+        struct Buffer *b = &buffers[0];
+        own_bound = 1;
+        if (!buffer_count) buffer_count = 1;
+        b->address = want->address; b->stride = want->stride; b->height = want->height;
+        b->pitch = targets[i].stride;
+        b->target = targets[i].target; b->color = targets[i].color; b->depth = targets[i].depth;
+        open_buffer = 1;
+        *pitch = b->pitch;
+        return sceGxmColorSurfaceGetData(&b->color);
+    }
+    struct Buffer *b = buffer_for(want, scene_scale);
+    if (!b) return NULL;
+    *pitch = b->pitch;
+    const uint32_t *pixels = sceGxmColorSurfaceGetData(&b->color);
+    if (!begin && b != &buffers[open_buffer-1]) return pixels;
     SceGxmNotification notify = {.address = completion, .value = ++sequence};
     int rc = sceGxmEndScene(ctx, NULL, &notify);
     if (!rc) rc = sceGxmNotificationWait(&notify);
@@ -145,21 +227,36 @@ static const uint32_t *snapshot(void *user, uint32_t *pitch) {
     /* The scene this opens is not displayed and nothing waits on it, so it
      * takes no sync object; the frame's own one belongs to the scene the
      * caller opened. */
-    rc = sceGxmBeginScene(ctx, 0, targets[i].target, NULL, NULL, NULL,
-        &targets[i].color, &targets[i].depth);
-    if (!rc) rc = ge_gxm_begin(backend, scene_scale);
-    *pitch = targets[i].stride;
-    return rc ? NULL : sceGxmColorSurfaceGetData(&targets[i].color);
+    rc = sceGxmBeginScene(ctx, 0, b->target, NULL, NULL, NULL, &b->color, &b->depth);
+    if (rc) return NULL;
+    open_buffer = (unsigned)(b - buffers) + 1;
+    return pixels;
 }
 
 int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, const uint32_t **pixels, uint32_t *stride) {
     if (scale != 1 && scale != 2) return -1;
     unsigned i = scale - 1;
     scene_scale = scale;
+    own_bound = 0; open_buffer = 0;
+    if (buffer_scale != scale) {
+        for (unsigned b = 1; b < buffer_count; ++b)
+            if (buffers[b].target) sceGxmDestroyRenderTarget(buffers[b].target);
+        memset(buffers, 0, sizeof buffers);
+        buffer_count = 0; pool_used = 0; buffer_scale = scale;
+    }
     ge_gxm_recycle(backend);
     CALL(sceGxmBeginScene(ctx, 0, targets[i].target, NULL, NULL, targets[i].sync, &targets[i].color, &targets[i].depth));
     int rc = ge_gxm_begin(backend, scale);
     if (!rc) rc = ge_gxm_run_memory(backend, ge, 0, 1u<<20, read, write, user);
+    /* What is shown is the frame's own buffer, so the list's last scene,
+     * which may be on another, ends here and that one is opened again. */
+    if (!rc && open_buffer > 1) {
+        GeSurface own = {.address=buffers[0].address, .stride=buffers[0].stride,
+            .width=buffers[0].stride, .height=buffers[0].height};
+        uint32_t pitch = 0;
+        if (!scene(NULL, &own, 1, &pitch)) rc = -25;
+        else rc = ge_gxm_begin(backend, scale);
+    }
     SceGxmNotification notify = {.address = completion, .value = ++sequence};
     int end = sceGxmEndScene(ctx, NULL, &notify);
     scene_scale = 0;
@@ -203,6 +300,8 @@ int gpu_shutdown(void) {
     MARK("CLEAN programs");
     ge_gxm_destroy(backend);
     if (patch) CLEAN(sceGxmShaderPatcherDestroy(patch));
+    for (unsigned i = 1; i < buffer_count; ++i)
+        if (buffers[i].target) CLEAN(sceGxmDestroyRenderTarget(buffers[i].target));
     for (unsigned i = 0; i < 2; ++i) {
         if (display_sync[i]) CLEAN(sceGxmSyncObjectDestroy(display_sync[i]));
         if (targets[i].target) CLEAN(sceGxmDestroyRenderTarget(targets[i].target));

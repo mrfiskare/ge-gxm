@@ -13,7 +13,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *, SceGxmShaderPatcher *, void *are
 void ge_gxm_destroy(GeGxm *);
 /* Where the backend gets the pixels already drawn, for a draw that samples
  * the buffer it draws into. Without one, such a draw is refused. */
-int ge_gxm_snapshot_source(GeGxm *, GeFrameSnapshot, void *);
+int ge_gxm_scene_source(GeGxm *, GeSceneSource, void *);
 /* Call after sceGxmFinish to recycle the upload arena. */
 void ge_gxm_recycle(GeGxm *);
 /* Within an active scene; call once per scene before ge_gxm_run. */

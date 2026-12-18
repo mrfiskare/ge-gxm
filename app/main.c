@@ -13,6 +13,9 @@ enum { RAM = 0x08000000, VERTICES = 2048, TRANSFER = 4096, TEXELS = 6144, CLUT =
 static uint32_t ram[4096];
 static uint8_t probe_memory[6*1024*1024];
 static unsigned probe_size;
+/* Video memory, for a recorded job that holds the pixels a buffer had. */
+static uint8_t vram_memory[2*1024*1024];
+static unsigned vram_held;
 static uint32_t commands, cursor;
 static unsigned mismatches;
 static const char *names[] = {"clear", "rectangle", "depth less", "depth write disabled", "color mask", "scissor", "triangle", "transfer to vertices", "texture replace", "matrix transform", "alpha blend",
@@ -28,7 +31,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "stencil depth fail replace", "stencil depth fail increment", "stencil depth fail decrement", "stencil depth fail invert",
     "depth never", "depth equal", "depth different", "depth lequal", "depth greater", "depth gequal",
     "texture repeat", "texture clamp edge",
-    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test"};
+    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -307,6 +310,25 @@ static void fixture(unsigned mode) {
         vertex(336,60,65280,GREEN); vertex(336,220,65280,GREEN); vertex(80,220,0,GREEN);
         cmd(0x04, 3 << 16 | 6);
     }
+    if (mode==88) {
+        /* A list that draws into a second buffer and then samples it from
+         * the first: the GE holds both in memory, a backend holds each as
+         * its own surface. The second is 128 pixels square with a region and
+         * scissor of its own. */
+        cmd(0x9c, 0x088000); cmd(0x9d, 128 | 0x040000);
+        cmd(0x16, 127<<10 | 127); cmd(0xd5, 127<<10 | 127);
+        rect(0, 0, 128, 128, 10000, RED);
+        rect(16, 16, 80, 80, 10000, GREEN);
+        cmd(0x9c, 0); cmd(0x9d, 512);
+        cmd(0x16, 271<<10 | 479); cmd(0xd5, 271<<10 | 479);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, 0x088000); cmd(0xa8, 128 | 0x040000); cmd(0xa1, 3); cmd(0xb8, 0x0707);
+        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        ram[cursor++] = 0; vertex(160, 60, 10000, 0xffffffff);
+        ram[cursor++] = 128<<16 | 128; vertex(288, 188, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
     if (mode==87) {
         /* A texture whose texels differ in alpha, with the alpha test the
          * GE applies to each fragment after texturing (ppsspp-ref
@@ -386,6 +408,10 @@ static void fixture(unsigned mode) {
 static const uint8_t *guest(void *p, uint32_t address, uint32_t size) {
     (void)p;
     if (probe_size) {
+        if (vram_held && address-0x04000000u < sizeof(vram_memory)) {
+            uint32_t offset=address-0x04000000u;
+            return size<=sizeof(vram_memory)-offset ? vram_memory+offset : NULL;
+        }
         uint32_t offset=address-RAM;
         return offset<=probe_size && size<=probe_size-offset ? probe_memory+offset : NULL;
     }
@@ -396,7 +422,7 @@ static const uint8_t *guest(void *p, uint32_t address, uint32_t size) {
 static int external_probes(Ge *ge) {
     SceUID f=sceIoOpen("ux0:data/gegpu0001.probes",SCE_O_RDONLY,0);
     if (f<0) return 0;
-    uint32_t header[4],table[256];
+    uint32_t header[5],table[256];
     for (unsigned i=0;i<256;i++) {
         unsigned v=i;
         for (int j=0;j<8;j++) v=(v>>1)^((v&1)?0xedb88320u:0);
@@ -404,13 +430,30 @@ static int external_probes(Ge *ge) {
     }
     unsigned failed=0,count=0;
     for (;;) {
-        int n=sceIoRead(f,header,sizeof(header));
+        int n=sceIoRead(f,header,4*sizeof(header[0]));
         if (!n) break;
         unsigned recorded = header[0]==0x44504547;
-        if (n!=sizeof(header) || (header[0]!=0x31504547 && !recorded) || header[1]>sizeof(probe_memory) ||
+        /* A recorded job carries a fifth word: how many bytes of video
+         * memory follow the list and the data it reads. */
+        if (recorded && sceIoRead(f,header+4,sizeof(header[0]))!=(int)sizeof(header[0])) { failed++; break; }
+        if (n!=4*(int)sizeof(header[0]) || (header[0]!=0x31504547 && !recorded) || header[1]>sizeof(probe_memory) ||
             !header[1] || !header[2] || header[2]>272 || count==512 ||
             sceIoRead(f,probe_memory,header[1])!=(int)header[1]) { failed++; break; }
         probe_size=header[1];
+        vram_held=0;
+        if (recorded && header[4]) {
+            memset(vram_memory,0,sizeof(vram_memory));
+            for (unsigned left=header[4]; left>=8; ) {
+                uint32_t chunk[2];
+                if (sceIoRead(f,chunk,sizeof(chunk))!=(int)sizeof(chunk)) { failed++; break; }
+                left-=8;
+                unsigned bytes=(chunk[1]+3)&~3u, offset=chunk[0]-0x04000000u;
+                if (bytes>left || offset>=sizeof(vram_memory) || bytes>sizeof(vram_memory)-offset) { failed++; break; }
+                if (sceIoRead(f,vram_memory+offset,bytes)!=(int)bytes) { failed++; break; }
+                left-=bytes;
+                vram_held=1;
+            }
+        }
         /* A recorded GE list (tools/ppplay.py) holds whatever the game set,
          * commands outside the documented paths included. Drop those, and say
          * how many: the fourth header word counts the list's words, and there
@@ -545,6 +588,13 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         static const unsigned pass[]={0,2,5,3,4,6};
         unsigned area = x>=20 && x<160 ? 1 : x>=170 && x<310 ? 2 : x>=320 && x<460 ? 4 : 0;
         return y>=43 && y<220 && (pass[mode-72] & area) ? GREEN : BLUE;
+    }
+    if (mode==88) {
+        /* The second buffer drawn one to one into the first: red with the
+         * green rectangle its own draw left in it. */
+        if (x < 160 || x >= 288 || y < 60 || y >= 188) return BLUE;
+        unsigned tx = x - 160, ty = y - 60;
+        return tx >= 16 && tx < 80 && ty >= 16 && ty < 80 ? GREEN : RED;
     }
     if (mode==87) {
         /* The same four blocks as the narrow texture case, but the two odd

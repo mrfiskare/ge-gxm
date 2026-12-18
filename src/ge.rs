@@ -25,6 +25,11 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Vertex { x: f32, y: f32, z: f32, rgba: u32, u: f32, v: f32, w: f32, fog: f32 }
 
+/// A buffer the GE draws into, as `GeSurface` in the C interface.
+#[repr(C)]
+#[derive(Clone,Copy,Default,PartialEq)]
+pub struct Surface { address: u32, stride: u32, format: u32, width: u32, height: u32, depth: u32 }
+
 #[repr(C)]
 pub struct Raster {
     clear: u32, depth_test: u32, depth_func: u32, depth_write: u32, color_write: u32, blend: u32,
@@ -33,7 +38,8 @@ pub struct Raster {
     stencil: [[f32;4];2], write: [f32;4], frame_read: u32, equation: u32,
     filter: u32, texture_func: u32, fog_color: u32, shader: u32,
     alpha: [f32;4], fixed_a: u32, fixed_b: u32,
-    planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4], feedback: u32, pixel: [[f32;4];25],
+    planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4],
+    target: Surface, source: Surface, source_row: u32, source_column: u32, pixel: [[f32;4];25],
 }
 
 type Read = extern "C" fn(*mut c_void, u32, u32) -> *const u8;
@@ -290,21 +296,34 @@ impl PspMemory for Memory<'_> {
 /// textures). Everything the backend cannot serve from the surface it drew
 /// is refused instead: a texture that reads the buffer at another stride or
 /// in another format than it was drawn in, or past its end.
-fn frame_texture(ge: &GeState) -> Result<Option<(u32,u32,u32)>,i32> {
+/// The buffer a draw would sample, out of the ones the list has drawn into,
+/// with the part of it the texture covers: the row and column it starts at,
+/// and its size clamped to what the buffer holds. A texture whose rows the
+/// buffer's own do not line up with is not one of these: the GE reads the
+/// memory for it, and so does the caller (ppsspp-ref TextureCacheCommon.cpp
+/// SetTextureFramebuffer, which leaves such a texture to the texture cache).
+fn frame_texture(ge: &GeState, drawn: &[Surface]) -> Option<(Surface,u32,u32,u32,u32)> {
     let address = (ge.register(0xa0)&0xff_fff0) | (ge.register(0xa8)&0xf_0000)<<8;
-    let format = ge.framebuffer_pixel_format();
-    let bytes = if format == 3 { 4 } else { 2 };
-    let (frame, stride) = (ge.framebuffer_address(), ge.framebuffer_stride());
-    let pitch = stride*bytes;
-    if !(frame..frame+pitch*272).contains(&address) { return Ok(None) }
+    let (format, bufw) = (ge.register(0xa1)&0xf, ge.register(0xa8)&0x7ff);
+    let buffer = *drawn.iter().find(|b| {
+        let bytes = if b.format == 3 { 4 } else { 2 };
+        (b.address..b.address + b.stride*bytes*b.height).contains(&address)
+            && b.format == format && b.stride == bufw
+    })?;
+    if ge.register(0xc2)>>8&1 != 0 { return None }
+    let bytes = if buffer.format == 3 { 4 } else { 2 };
+    let pitch = buffer.stride*bytes;
     let size = ge.register(0xb8);
     let (w,h) = (1u32<<(size&15), 1u32<<((size>>8)&15));
-    let offset = address - frame;
-    let row = offset/pitch;
-    if ge.register(0xa8)&0x7ff != stride || ge.register(0xc2)>>8&1 != 0 ||
-        ge.register(0xa1)&0xf != format || offset%pitch != 0 ||
-        w > stride || row+h > 272 { return Err(-25) }
-    Ok(Some((row,w,h)))
+    let offset = address - buffer.address;
+    if offset%bytes != 0 { return None }
+    let (row, column) = (offset/pitch, offset%pitch/bytes);
+    // A texture reaching past the buffer is drawn from what the buffer
+    // holds: the GE reads the memory beyond it, which a backend holding the
+    // pixels does not have.
+    let (w, h) = (w.min(buffer.stride.saturating_sub(column)), h.min(buffer.height.saturating_sub(row)));
+    if w == 0 || h == 0 { return None }
+    Some((buffer,row,column,w,h))
 }
 
 /// A vertex on the segment from `a` to `b`, `t` of the way along. The GE
@@ -364,10 +383,9 @@ impl Side {
 }
 
 struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, stopped: &'a core::cell::Cell<bool>, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
-    /// The draw and depth buffers this list has drawn into, or zero before
-    /// its first draw: one surface each, so a second address is refused
-    /// rather than quietly composited onto the first.
-    buffers: (u32, u32),
+    /// The buffers the list has drawn into, for a draw that samples one.
+    drawn: [Surface;8],
+    drawn_count: usize,
     /// The kind of primitive the list drew last, for a draw that keeps it.
     previous_prim: u32,
     /// Vertices given as registers rather than read from memory, the kind of
@@ -396,8 +414,10 @@ fn check(c: Command) -> bool {
         0x5d => d <= 255,
         0x5e => d == 0,
         0x5f..=0x62 => d & !0x303 == 0 && d>>8 <= 2 && d&3 <= 2,
+        // The region a list draws in starts at its buffer's own corner; the
+        // GE's scissor, not the region, moves the part that is drawn.
         0x15 => d == 0,
-        0x16 => d == (271 << 10 | 479),
+        0x16 => (d & 1023) < 1024 && (d >> 10) < 1024,
         0xd4 | 0xd5 => d & !0xfffff == 0 && (d & 1023) < 480 && (d >> 10) < 272,
         0xd6 | 0xd7 => d <= 65535,
         0x1c => d<=1,
@@ -420,9 +440,9 @@ fn check(c: Command) -> bool {
         0x55 => true,
         0x58 => d <= 255,
         // The draw and depth buffers are the caller's surfaces wherever a
-        // list puts them; a list that moves them is refused at the draw.
+        // list puts them, however many it moves between.
         0x9c | 0x9e => true,
-        0x9d | 0x9f => d == 512,
+        0x9d | 0x9f => d & 0x7ff <= 1024 && d & 0x7ff != 0 && d & 7 == 0,
         0xd2 => d <= 3,
         0xd3 => d == 0 || d & !0x700 == 1,
         0xdc => d & 0xf8 == 0,
@@ -748,12 +768,20 @@ impl Visitor<'_> {
         let through = f.is_through() || given.is_some();
         // Every draw buffer format is drawn: the narrow ones keep their own
         // precision in the native-color shader.
-        if !check(Command((u32::from(op::VERTEX_TYPE) << 24) | f.0)) ||
-            ge.framebuffer_stride() != 512 || ge.register(0x16) != (271 << 10 | 479) {
-            return Err(-21);
+        if !check(Command((u32::from(op::VERTEX_TYPE) << 24) | f.0)) { return Err(-21); }
+        // The buffer this draw draws into. Its region says how much of it is
+        // drawn in; the GE's own buffers are at most a thousand pixels
+        // across, and a backend has to hold every one a list draws into.
+        let region = ge.register(0x16);
+        let target = Surface { address: ge.framebuffer_address(), stride: ge.framebuffer_stride(),
+            format: ge.framebuffer_pixel_format(),
+            width: ge.framebuffer_stride().min((region & 1023) + 1),
+            height: (region >> 10) + 1, depth: ge.depth_buffer().0 };
+        if target.stride == 0 || target.stride > 1024 || target.height > 1024 { return Err(-21) }
+        if !self.drawn[..self.drawn_count].contains(&target) {
+            *self.drawn.get_mut(self.drawn_count).ok_or(-21)? = target;
+            self.drawn_count += 1;
         }
-        let buffers = (ge.framebuffer_address(), ge.depth_buffer().0);
-        if self.buffers == (0,0) { self.buffers = buffers } else if self.buffers != buffers { return Err(-21) }
         let (left, top, right, bottom) = ge.scissor();
         if left > right || top > bottom { return Ok(0); }
         let clear = ge.is_clear_mode();
@@ -849,12 +877,23 @@ impl Visitor<'_> {
             Ok(Vertex {x:xy(c.x,0)?,y:xy(c.y,1)?,z:if ge.register(0x1c)==0 && !(0.0..65536.0).contains(&z) {-1.0} else {z.clamp(0.0,65535.0) as u32 as f32/65535.0},
                 rgba:c.color,u:c.u,v:c.v,w:c.w,fog:c.fog})
         };
-        let (tw, th) = if textured {
+        // The buffer this draw samples, if it samples one the list has drawn
+        // into; its size is what the buffer holds rather than what the
+        // texture declares, so the coordinates below are normalized by it.
+        let frame_source = if textured { frame_texture(ge, &self.drawn[..self.drawn_count]) } else { None };
+        let declared = {
             let size = ge.register(0xb8);
-            let w = 1 << (size & 15);
-            let h = 1 << (size >> 8);
-            (w, h)
-        } else { (0, 0) };
+            (1u32 << (size & 15), 1u32 << (size >> 8))
+        };
+        let (tw, th) = match (textured, frame_source) {
+            (true, Some((_,_,_,w,h))) => (w,h),
+            (true, None) => declared,
+            (false, _) => (0, 0),
+        };
+        // Coordinates a transform-mode draw gives are a fraction of the
+        // texture it declares: of the part of the buffer there is, they are
+        // this much more.
+        let (uscale, vscale) = (declared.0 as f32/tw.max(1) as f32, declared.1 as f32/th.max(1) as f32);
         let mut raster = Raster { clear: clear as u32, depth_test: (!clear && ge.register(0x23) != 0) as u32,
             depth_func: ge.register(0xde), depth_write: if clear { ge.clear_writes_depth() } else {
                 ge.register(0x23) != 0 && ge.register(0xe7) == 0
@@ -866,7 +905,8 @@ impl Visitor<'_> {
             frame_read: read as u32, equation: ge.register(0xdf),filter:ge.register(0xc6),
             texture_func:if textured {ge.register(0xc9)} else {0},fog_color:ge.register(0xcf),shader:if generic {3} else {shader as u32},
             alpha, fixed_a:ge.register(0xe0), fixed_b:ge.register(0xe1), planes:[[0.0;4];4], depth_fail:0, texture_serial:0,
-            scissor:[left as u32,top as u32,right as u32,bottom as u32], feedback:0, pixel:[[0.0;4];25] };
+            scissor:[left as u32,top as u32,right as u32,bottom as u32], target,
+            source:Surface::default(), source_row:0, source_column:0, pixel:[[0.0;4];25] };
         if generic {
             let packed = |v:u32| [(v&255) as f32,((v>>8)&255) as f32,((v>>16)&255) as f32,0.0];
             raster.pixel[0] = [tw as f32,th as f32,
@@ -915,11 +955,11 @@ impl Visitor<'_> {
         let mut submit = |v: &[Vertex], sprite: Option<([[f32;4];6],f32)>| -> Result<(), i32> {
             if textured {
                 stage.set(4);
-                match frame_texture(ge)? {
-                    Some((row,w,h)) => {
+                match frame_source {
+                    Some((buffer,row,column,w,h)) => {
                         // The pixels this samples are the ones the backend
                         // has drawn, not anything guest memory holds.
-                        raster.feedback=row+1;
+                        (raster.source,raster.source_row,raster.source_column)=(buffer,row,column);
                         (raster.texture_width,raster.texture_height,raster.texture_levels,raster.texture)=
                             (w,h,1,core::ptr::null());
                         raster.texture_serial=0;
@@ -1088,8 +1128,8 @@ impl Visitor<'_> {
             let subpixel = |value: f32| ((value*16.0) as i32) as f32/16.0;
             Ok((Vertex { x: subpixel(v.x), y: subpixel(v.y), z: (v.z as u32) as f32 / 65535.0,
                         rgba: v.color.unwrap_or(ge.material_color()), w:1.0,fog:1.0,
-                        u: if textured && through { v.u/tw as f32 } else { v.u },
-                        v: if textured && through { v.v/th as f32 } else { v.v } },clip))
+                        u: if !textured { v.u } else if through { v.u/tw as f32 } else { v.u*uscale },
+                        v: if !textured { v.v } else if through { v.v/th as f32 } else { v.v*vscale } },clip))
         };
         let mut batch = [Vertex::default(); 192];
         let mut n = 0;
@@ -1404,7 +1444,7 @@ pub unsafe extern "C" fn ge_run_memory(ge: *mut Ge, stall: u32, budget: u32, rea
     if !ge.active || budget == 0 || stall & 3 != 0 { return -1; }
     let stopped = core::cell::Cell::new(false);
     let mut memory = Memory { read, user, stopped: &stopped };
-    let mut visitor = Visitor { draw, read, write, user, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, buffers: (0,0), previous_prim: 0, immediate: ([Vertex::default();128],0,8,0) };
+    let mut visitor = Visitor { draw, read, write, user, stopped: &stopped, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, drawn: [Surface::default();8], drawn_count: 0, previous_prim: 0, immediate: ([Vertex::default();128],0,8,0) };
     ge.list.set_stall(stall);
     let result = walk(&mut ge.list, &mut ge.state, &mut memory, &mut visitor, budget, &mut 0);
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }
@@ -1660,9 +1700,14 @@ mod tests {
     // Host probe harness: load a .gep snapshot (tools/geprobe.py --export) and
     // report the draws our front end produces. Set GEP to the file, e.g.
     // GEP=build/jobs/lighting-0.gep cargo test probe_dump -- --nocapture
-    struct Probe { memory: Vec<u8>, draws: Vec<(Vec<Vertex>, u32, u32, [[f32;4];4], [f32;4], [f32;4], u32, u32, [f32;4], u32)> }
+    struct Probe { memory: Vec<u8>, vram: Vec<u8>, draws: Vec<(Vec<Vertex>, u32, u32, [[f32;4];4], [f32;4], [f32;4], u32, u32, [f32;4], u32)> }
     extern "C" fn probe_read(p: *mut c_void, addr: u32, n: u32) -> *const u8 {
         let r = unsafe { &mut *p.cast::<Probe>() };
+        if let Some(start) = addr.checked_sub(0x0400_0000).map(|a| a as usize) {
+            if start < r.vram.len() {
+                return r.vram.get(start..start + n as usize).map_or(core::ptr::null(), |s| s.as_ptr());
+            }
+        }
         let Some(start) = addr.checked_sub(BASE).map(|a| a as usize) else { return core::ptr::null() };
         r.memory.get(start..start + n as usize).map_or_else(|| {
             if std::env::var("GEPTRACE").is_ok() { println!("read miss {addr:08x} +{n}"); }
@@ -1693,7 +1738,7 @@ mod tests {
             let bytes = std::fs::read(format!("{jobs}/{name}.gep")).unwrap();
             let size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
             let rows = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-            let mut probe = Probe { memory: bytes[16..16 + size].to_vec(), draws: Vec::new() };
+            let mut probe = Probe { memory: bytes[16..16 + size].to_vec(), vram: Vec::new(), draws: Vec::new() };
             let mut ge = Ge::new();
             assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
             let rc = unsafe { ge_run(&mut ge, 0, 2_000_000, Some(probe_read), Some(probe_draw), (&mut probe as *mut Probe).cast()) };
@@ -1731,7 +1776,22 @@ mod tests {
         let size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
         let rows = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let crc = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-        let mut probe = Probe { memory: bytes[16..16 + size].to_vec(), draws: Vec::new() };
+        let head = if dump { 20 } else { 16 };
+        let mut probe = Probe { memory: bytes[head..head + size].to_vec(),
+            vram: std::vec![0u8; 2*1024*1024], draws: Vec::new() };
+        // A recorded job carries the pixels a buffer in video memory had,
+        // each lot at its own address, after the list and the data it reads.
+        if dump {
+            let mut at = head + size;
+            let end = at + u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+            while at + 8 <= end {
+                let address = u32::from_le_bytes(bytes[at..at+4].try_into().unwrap()) as usize;
+                let length = u32::from_le_bytes(bytes[at+4..at+8].try_into().unwrap()) as usize;
+                let offset = address - 0x0400_0000;
+                probe.vram[offset..offset+length].copy_from_slice(&bytes[at+8..at+8+length]);
+                at += 8 + (length + 3)/4*4;
+            }
+        }
         // A recorded list (tools/ppplay.py) holds whatever the game set,
         // commands outside the documented paths included: drop those, as the
         // replay in the conformance application does, and say how many.

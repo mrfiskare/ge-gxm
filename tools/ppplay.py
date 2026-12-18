@@ -65,9 +65,9 @@ def build(frame, limit, start=0):
     be built. Returns (list words, window bytes, counts). The data follows the
     list, so this runs twice: once to measure the list, once with the data
     where it will be."""
-    commands, queued = [], []
-    counts = {'registers': 0, 'resources': 0, 'skipped-framebuf': 0, 'skipped-memory': 0,
-              'skipped-display': 0, 'skipped-edram': 0}
+    commands, queued, chunks = [], [], []
+    counts = {'registers': 0, 'resources': 0, 'framebuf': 0, 'skipped-framebuf': 0,
+              'skipped-memory': 0, 'skipped-display': 0, 'skipped-edram': 0}
     # The recorded low halves of the registers whose upper address bits a
     # resource packet rewrites, as PPSSPP keeps them.
     bufw = [0]*8
@@ -119,8 +119,20 @@ def build(frame, limit, start=0):
             at = window.place(payload)
             pointer(0xa0 + level, BASE + at, 0xa8 + level, bufw[level])
             counts['resources'] += 1
-        elif 0x20 <= kind <= 0x29:
-            counts['skipped-framebuf'] += 1
+        elif 0x18 <= kind <= 0x1f:
+            # A texture the recording found in video memory: the pixels as
+            # they were, at the address the game read them from, so a replay
+            # that has drawn that buffer itself can use what it drew and one
+            # that has not still has something to read (ppsspp-ref
+            # Playback.cpp DumpExecute::Framebuf).
+            level = kind - 0x18
+            address, width, flags = struct.unpack_from('<IiI', payload)
+            pointer(0xa0 + level, address, 0xa8 + level, width & 0xffff)
+            if not flags & 2 and len(payload) > 16:
+                chunks.append((address, bytes(payload[16:])))
+                counts['framebuf'] += 1
+            else:
+                counts['skipped-framebuf'] += 1
         elif kind in (6, 7, 8):
             counts['skipped-memory'] += 1
         elif kind == 9:
@@ -145,7 +157,13 @@ def build(frame, limit, start=0):
     image += bytes(64*1024)
     if len(image) > limit:
         return None, None, counts, f'needs {len(image)} bytes'
-    return commands, image, counts, None
+    # The pixels of video memory the recording holds, each at its own
+    # address, after the list and the data it reads.
+    pixels = bytearray()
+    for address, payload in chunks:
+        pixels += struct.pack('<II', address, len(payload)) + payload
+        pixels += bytes(-len(payload) % 4)
+    return commands, (bytes(image), bytes(pixels)), counts, None
 
 
 def main():
@@ -179,11 +197,14 @@ def main():
             if image is not None:
                 job = f'dump-{short}-{index}'
                 # 'GEPD': like a probe job, but the fourth word counts the
-                # list's words instead of an expected checksum.
+                # list's words instead of an expected checksum, and a fifth
+                # says how many bytes of video memory follow the list's own.
+                memory, pixels = image
                 (args.export/f'{job}.gep').write_bytes(
-                    struct.pack('<4sIII', b'GEPD', len(image), 272, len(words)) + bytes(image))
+                    struct.pack('<4sIIII', b'GEPD', len(memory), 272, len(words), len(pixels))
+                    + memory + pixels)
                 entry['job'] = job
-                entry['bytes'] = len(image)
+                entry['bytes'] = len(memory) + len(pixels)
             report.append(entry)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2))
