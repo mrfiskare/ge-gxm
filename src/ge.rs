@@ -116,6 +116,19 @@ impl Textures {
         let mut palette_offset=0;
         if filter&4!=0 && max!=0 && ge.register(0xc8)&3==1 {
             let lod=ge.register(0xc8);
+            // Const mode's level is the bias alone, in 1/16 levels. Mip
+            // filtering keeps the fraction and mixes the two levels it lies
+            // between; without it the level rounds up at one half
+            // (ppsspp-ref Rasterizer.cpp CalculateSamplingParams).
+            let detail=((lod>>16) as u8 as i8 as i32).clamp(0,max as i32*16);
+            if filter&2!=0 && detail&15!=0 {
+                if let Some(mip)=texture::describe_levels(ge,&desc) {
+                    let level=(detail>>4) as usize;
+                    if level+1 < mip.count as usize {
+                        return self.decode_blend(ge,&desc,&mip,level,(detail&15) as u32,read,user);
+                    }
+                }
+            }
             let level=(((lod>>16) as i8 as i32+8)>>4).clamp(0,max as i32) as u8;
             let size=ge.register(0xb8+level);
             palette_offset=if level!=0 && texture::is_palette_format(desc.format) && ge.register(0xc2)&0x100!=0 {
@@ -161,6 +174,62 @@ impl Textures {
         let data = &raw[..];
         let out = unsafe { slice::from_raw_parts_mut(self.pixels,count) };
         texture::decode_texture(data,&desc,&self.palette[palette_offset..],out,w as usize).map_err(|_| -2)?;
+        Ok((w,h,1,self.pixels.cast()))
+    }
+
+    /// Const mode's two levels mixed into one texture. With mip filtering
+    /// on and a bias between two levels, the GE mixes a sample from each; the
+    /// level is the same for every pixel of the draw, so the mix happens
+    /// here rather than in the fragment program, whose texture address path
+    /// this shader compiler will not follow per pixel (see
+    /// docs/validation.md). Point filtering fetches texel floor(uv*size) from
+    /// each level, and the smaller level's is the larger's halved, so mixing
+    /// the levels texel by texel gives the GE's mixed sample
+    /// (ppsspp-ref Sampler.cpp, `(c1*frac + c0*(16-frac)) >> 4`).
+    fn decode_blend(&mut self, ge:&GeState, base:&frame::TextureDescriptor, mip:&texture::MipLevels,
+        level:usize, frac:u32, read:Read, user:*mut c_void) -> Result<(u32,u32,u32,*const u8),i32> {
+        let near=texture::level_descriptor(base,&mip.levels,level);
+        let far=texture::level_descriptor(base,&mip.levels,level+1);
+        let (w,h)=(near.width as u32,near.height as u32);
+        let (fw,fh)=(far.width as u32,far.height as u32);
+        let count=(w*h) as usize;
+        let total=count+(fw*fh) as usize;
+        if total > self.capacity {
+            let p = unsafe { malloc(total*4).cast::<u32>() };
+            if p.is_null() { return Err(-6); }
+            unsafe { free(self.pixels.cast()); p.write_bytes(0,total); }
+            self.pixels = p;
+            self.capacity = total;
+        }
+        for (which,desc) in [(0usize,&near),(1,&far)] {
+            // A palette format's levels share the CLUT, with the per level
+            // offset the GE applies (TEXTURE_MODE bit 8).
+            let n=level+which;
+            let palette_offset=if n!=0 && texture::is_palette_format(desc.format) && ge.register(0xc2)&0x100!=0 {
+                let entries=if desc.format==4 {16*n} else {256*(n&1)};
+                if desc.clut_format&3==3 {entries} else {entries/2}
+            } else {0};
+            let data=self.level_bytes(desc,read,user)?;
+            let (offset,pitch)=if which==0 {(0,w)} else {(count,fw)};
+            let out=unsafe{slice::from_raw_parts_mut(self.pixels.add(offset),total-offset)};
+            texture::decode_texture(data,desc,&self.palette[palette_offset..],out,pitch as usize).map_err(|_| -2)?;
+        }
+        let mix=|a:u32,b:u32| {
+            let mut out=0u32;
+            for shift in [0,8,16,24] {
+                let (p,q)=((a>>shift)&255,(b>>shift)&255);
+                out |= ((p*(16-frac)+q*frac)>>4)<<shift;
+            }
+            out
+        };
+        let pixels=unsafe{slice::from_raw_parts_mut(self.pixels,total)};
+        for y in 0..h {
+            for x in 0..w {
+                let far_texel=pixels[count+((y/2).min(fh-1)*fw+(x/2).min(fw-1)) as usize];
+                let i=(y*w+x) as usize;
+                pixels[i]=mix(pixels[i],far_texel);
+            }
+        }
         Ok((w,h,1,self.pixels.cast()))
     }
 
@@ -1997,24 +2066,3 @@ mod plane_tests {
     }
 }
 
-#[cfg(test)]
-mod projective_probe {
-    use super::*;
-    #[test]
-    fn planes() {
-        let v=|x:f32,y:f32,u:f32,t:f32,q:f32| Vertex{x,y,z:0.0,rgba:0,u,v:t,w:1.0,fog:1.0,q};
-        let tri=[v(96.125,81.125,0.0,0.5,1.0),v(224.125,81.125,2.0,1.0,2.0),v(96.125,209.125,0.0,0.5,1.0)];
-        let (parts,gradient)=tri_uv_planes(&tri,4,4,false).expect("planes");
-        std::println!("gradient {gradient}");
-        for (name,p) in [("s",&parts[0..2]),("t",&parts[2..4]),("q",&parts[4..6])] {
-            std::println!("{name} {:?} {:?}",p[0],p[1]);
-        }
-        let at=|p:&[[f32;4]],px:f32,py:f32| {
-            (p[0][0]+p[0][1]*px+p[0][2]*py+((p[1][0]+p[1][1]*px+p[1][2]*py)*(1.0/16384.0)).floor())*p[0][3]
-        };
-        for px in [96.0f32,128.0,138.0,139.0,160.0,223.0] {
-            let (s,t,q)=(at(&parts[0..2],px,81.0),at(&parts[2..4],px,81.0),at(&parts[4..6],px,81.0));
-            std::println!("px {px} s {s} t {t} q {q} u {} v {}",s/q,t/q);
-        }
-    }
-}

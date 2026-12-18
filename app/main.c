@@ -18,6 +18,7 @@ static uint8_t vram_memory[2*1024*1024];
 static unsigned vram_held;
 static uint32_t commands, cursor;
 static unsigned mismatches;
+static const unsigned other_logic[]={0,2,3,4,5,7,8,9,10,11,13,14,15};
 static const char *names[] = {"clear", "rectangle", "depth less", "depth write disabled", "color mask", "scissor", "triangle", "transfer to vertices", "texture replace", "matrix transform", "alpha blend",
     "bgr565", "abgr5551", "abgr4444", "swizzled 8888", "clut4", "clut8", "clut16", "clut32", "dxt1", "dxt3", "dxt5", "fixed mip 1",
     "stencil replace", "stencil mask", "stencil zero", "rgb mask", "blend min", "blend max", "blend subtract", "blend reverse",
@@ -31,7 +32,10 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "stencil depth fail replace", "stencil depth fail increment", "stencil depth fail decrement", "stencil depth fail invert",
     "depth never", "depth equal", "depth different", "depth lequal", "depth greater", "depth gequal",
     "texture repeat", "texture clamp edge",
-    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer", "textured colour test", "textured line", "textured point", "indexed patch", "skinned patch", "texture matrix uv", "shade mapped uv", "projective texture matrix"};
+    "frame 565", "frame 5551", "frame 4444", "frame buffer texture", "texture four wide", "depth range", "immediate vertices", "textured alpha test", "second draw buffer", "textured colour test", "textured line", "textured point", "indexed patch", "skinned patch", "texture matrix uv", "shade mapped uv", "projective texture matrix",
+    "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
+    "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
+    "logic set", "mip interpolation"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -148,6 +152,21 @@ static void fixture(unsigned mode) {
         vertex_float(200.25f, 50.125f, 10000, RED);
         vertex_float(50.25f, 200.125f, 10000, GREEN);
         cmd(0x04, 3 << 16 | 3);
+    }
+    /* Two mip levels of one colour each, mixed half and half by a constant
+     * level of one half: the GE mixes the levels its bias falls between. */
+    if (mode==110) {
+        for (unsigned i=0;i<64;i++) ram[TEXELS/4+i]=0xff000000|0x80c0e0;
+        for (unsigned i=0;i<256;i++) ram[TEXELS/4+128+i]=0xff000000|0x204060;
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xc3,3); cmd(0xc7,0x101); cmd(0xc9,0x103);
+        cmd(0xa0,TEXELS+512); cmd(0xa8,0x080010); cmd(0xb8,0x0404);
+        cmd(0xa1,TEXELS); cmd(0xa9,0x080008); cmd(0xb9,0x0303);
+        cmd(0xc2,0x10000); cmd(0xc6,6); cmd(0xc8,0x080001);
+        cmd(0xcb,0); cmd(0x1e,1);
+        ram[cursor++]=0; vertex(64,64,10000,0xffffffff);
+        ram[cursor++]=0x100010; vertex(320,192,10000,0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
     }
     if (mode == 8 || (mode >= 11 && mode <= 22) || mode==59) {
         for (unsigned y=0; y<8; ++y) for (unsigned x=0; x<8; ++x)
@@ -340,6 +359,12 @@ static void fixture(unsigned mode) {
     if (mode>=52 && mode<=54) {
         static const unsigned op[]={6,1,12};
         cmd(0xe6,op[mode-52]); cmd(0x28,1);
+        rect(75,43,320,220,10000,GREEN);
+    }
+    /* The thirteen logic operations the three cases above leave out, over
+     * the same green on blue. */
+    if (mode>=97 && mode<=109) {
+        cmd(0xe6,other_logic[mode-97]); cmd(0x28,1);
         rect(75,43,320,220,10000,GREEN);
     }
     if (mode>=55 && mode<=58) {
@@ -663,6 +688,31 @@ static uint32_t to_format(uint32_t color, unsigned format) {
     return out;
 }
 
+/* The GE's sixteen logic operations over a source and a destination colour
+ * (ppsspp-ref ge_constants.h GE_LOGIC_*). */
+static uint32_t logic_colour(unsigned op, uint32_t s, uint32_t d) {
+    uint32_t r;
+    switch (op) {
+    case 0: r=0; break;
+    case 1: r=s&d; break;
+    case 2: r=s&~d; break;
+    case 3: r=s; break;
+    case 4: r=~s&d; break;
+    case 5: r=d; break;
+    case 6: r=s^d; break;
+    case 7: r=s|d; break;
+    case 8: r=~(s|d); break;
+    case 9: r=~(s^d); break;
+    case 10: r=~d; break;
+    case 11: r=s|~d; break;
+    case 12: r=~s; break;
+    case 13: r=~s|d; break;
+    case 14: r=~(s&d); break;
+    default: r=0xffffffu; break;
+    }
+    return r & 0xffffffu;
+}
+
 static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale) {
     unsigned x = px/scale, y = py/scale;
     if (mode == 6 || mode==50) {
@@ -676,6 +726,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         return primary[(x>=192) + 2*(y>=128)] & (mode>=19 ? 0xf8fcf8 : 0xffffff);
     if (mode==59 && x>=336 && x<464 && y>=64 && y<192)
         return tex_colors[(x>=400) + 2*(y>=128)];
+    if (mode==110 && x>=64 && x<320 && y>=64 && y<192) return 0x5080a0;
     if ((mode == 8 || mode == 22 || mode==59) && x >= 64 && x < 320 && y >= 64 && y < 192)
         return tex_colors[(x>=192) + 2*(y>=128)];
     if (mode==67) {
@@ -740,6 +791,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (green && mode==52) return GREEN^BLUE;
     if (green && mode==53) return GREEN&BLUE;
     if (green && mode==54) return GREEN^0xffffff;
+    if (green && mode>=97 && mode<=109) return logic_colour(other_logic[mode-97],GREEN,BLUE);
     if (mode>=55 && mode<=58) {
         static const unsigned a[]={0xed,0x13,0x11,0x17};
         return BLUE | ((green ? a[mode-55] : 0x12u)<<24);

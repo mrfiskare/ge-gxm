@@ -6,8 +6,8 @@
   "disable_surface_sync": false,
   "cold_shaders": true,
   "guest_oracle": "ux0/data/gegpu0001.log",
-  "guest_ready_marker": "SUITE cases=136",
-  "guest_success_marker": "SUITE cases=136 failed=0",
+  "guest_ready_marker": "SUITE cases=194",
+  "guest_success_marker": "SUITE cases=194 failed=0",
   "guest_final_marker": "DONE rc=0 cleanup=0",
   "exit_scenario": "tests/vita3k-exit.json"
 }

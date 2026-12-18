@@ -131,15 +131,6 @@ __nativecolor __regformat unsigned char4 main(
             }
         }
         // How much the GE's mip level grows from this pixel's 1/w, in 1/16
-        // levels: the exponent and top four mantissa bits of q = 1/w
-        // (ppsspp-ref GEMath.h GELog16), taken from w's own log2, since a
-        // reciprocal of a varying comes out as one value per primitive. The
-        // mantissa goes through a polynomial rather than exp2: anything in a
-        // fragment's texture address path that the compiler cannot iterate,
-        // exp2 and reciprocals among them, it hoists, and the level then
-        // stops following the pixel. The polynomial is within 7e-9 of 2^f
-        // over [0,1), which no 1/16 level boundary can tell apart.
-        // How much the GE's mip level grows from this pixel's 1/w, in 1/16
         // levels: 16*log2(w), where w is this fragment's own. The GE takes
         // q = 1/w apart instead, into its exponent and the top four bits of
         // its mantissa (ppsspp-ref GEMath.h GELog16), which reads the
