@@ -62,7 +62,7 @@ void ge_gxm_destroy(GeGxm *g) {
     if (!g) return;
     for (unsigned i = 0; i < 8; ++i)
         if (g->fs[i]) sceGxmShaderPatcherReleaseFragmentProgram(g->patch, g->fs[i]);
-    for (unsigned i = 0; i < 3; ++i)
+    for (unsigned i = 0; i < sizeof(g->vs)/sizeof(g->vs[0]); ++i)
         if (g->vs[i]) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->vs[i]);
     while (g->registered) sceGxmShaderPatcherUnregisterProgram(g->patch, g->ids[--g->registered]);
     free(g);
