@@ -170,7 +170,10 @@ int gpu_init(void) {
      * for one of those rather than for the built-in fixtures. */
     unsigned arena_size = ARENA_BYTES;
     void *arena = alloc("ge-upload", arena_size, 0, NULL);
-    completion = alloc("ge-completion", 4096, 0, NULL);
+    /* A scene's notification has to lie in the region GXM sets aside for them:
+     * a console refuses to end the scene with any other address. */
+    completion = sceGxmGetNotificationRegion();
+    if (!completion) return -1;
     /* Room for the buffers a list draws into besides the frame's own: a slot
      * each for three of 512 by 272 at twice the resolution, with depth and
      * stencil. */
