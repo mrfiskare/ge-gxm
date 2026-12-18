@@ -15,6 +15,9 @@
  * enforce the budget, so the build checks it. */
 #define MIB (1024u*1024u)
 #define USER_BUDGET (240*MIB)
+/* What the program's own data already took of that: the job memory, less the
+ * 6 MiB it was when the figure above was read. */
+#define JOB_GROWTH (JOB_MEMORY - 6*MIB)
 #define HEAP_BYTES (64*MIB)
 #define VDM_RING (32u*SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE)
 #define VERTEX_RING (32u*SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE)
@@ -22,7 +25,7 @@
 #define ARENA_BYTES (16*MIB)
 /* The frame surfaces at both resolutions, the readback and the small blocks. */
 #define OTHER_BYTES (16*MIB)
-_Static_assert(HEAP_BYTES + VDM_RING + VERTEX_RING + FRAGMENT_RING + ARENA_BYTES + OTHER_BYTES <= USER_BUDGET,
+_Static_assert(HEAP_BYTES + VDM_RING + VERTEX_RING + FRAGMENT_RING + ARENA_BYTES + OTHER_BYTES + JOB_GROWTH <= USER_BUDGET,
     "the conformance app does not fit in a console's main memory");
 unsigned int _newlib_heap_size_user = HEAP_BYTES;
 
@@ -195,7 +198,7 @@ int gpu_init(void) {
  * pool, each kept for as long as the address it holds is asked for again, so
  * a frame that draws into the same buffers as the last allocates nothing. */
 static struct Buffer {
-    uint32_t address, stride, height, pitch;
+    uint32_t address, stride, height, pitch, format;
     /* Which part of the pool the buffer's pixels are in, and when a draw
      * last wanted it. */
     unsigned slot, wanted;
@@ -208,6 +211,8 @@ static struct Buffer {
  * list draws into besides that one outlive the frame, so a frame that draws
  * into the same ones allocates nothing. */
 static unsigned buffer_count, open_buffer, buffer_clock;
+/* How many buffers lost their slot, and with it their pixels, to another. */
+static unsigned buffers_lost;
 static int own_bound;
 /* The resolution the held buffers were made for: they are surfaces of that
  * size, so a frame at another resolution starts again. */
@@ -223,7 +228,7 @@ static unsigned scene_scale;
 static struct Buffer *buffer_for(const GeSurface *want, unsigned scale) {
     for (unsigned i = 0; i < buffer_count; ++i)
         if (buffers[i].address == want->address && buffers[i].stride == want->stride &&
-            buffers[i].height >= want->height) { buffers[i].wanted = ++buffer_clock; return &buffers[i]; }
+            buffers[i].height >= want->height) { buffers[i].format = want->format; buffers[i].wanted = ++buffer_clock; return &buffers[i]; }
     struct Buffer *b = NULL;
     if (buffer_count < sizeof(buffers)/sizeof(buffers[0])) b = &buffers[buffer_count];
     else {
@@ -232,6 +237,7 @@ static struct Buffer *buffer_for(const GeSurface *want, unsigned scale) {
             if (i != open_buffer-1 && (!b || buffers[i].wanted < b->wanted)) b = &buffers[i];
         if (!b) return NULL;
         if (b->target) sceGxmDestroyRenderTarget(b->target);
+        buffers_lost++;
         unsigned slot = b->slot;
         memset(b, 0, sizeof *b);
         b->slot = slot;
@@ -254,7 +260,7 @@ static struct Buffer *buffer_for(const GeSurface *want, unsigned scale) {
     sceGxmDepthStencilSurfaceSetBackgroundStencil(&b->depth, 0);
     sceGxmDepthStencilSurfaceSetForceLoadMode(&b->depth, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
     sceGxmDepthStencilSurfaceSetForceStoreMode(&b->depth, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
-    b->address = want->address; b->stride = want->stride; b->height = want->height; b->pitch = stride;
+    b->address = want->address; b->stride = want->stride; b->height = want->height; b->pitch = stride; b->format = want->format;
     b->wanted = ++buffer_clock;
     if (b == &buffers[buffer_count]) buffer_count++;
     return b;
@@ -274,8 +280,8 @@ static const uint32_t *scene(void *user, const GeSurface *want, int begin, uint3
         struct Buffer *b = &buffers[0];
         own_bound = 1;
         if (!buffer_count) buffer_count = 1;
-        b->address = want->address; b->stride = want->stride; b->height = want->height;
-        b->pitch = targets[i].stride;
+        b->address = want->address; b->stride = want->stride; b->height = want->height; b->format = want->format;
+        b->pitch = targets[i].stride; b->wanted = ++buffer_clock;
         b->target = targets[i].target; b->color = targets[i].color; b->depth = targets[i].depth;
         open_buffer = 1;
         *pitch = b->pitch;
@@ -300,21 +306,60 @@ static const uint32_t *scene(void *user, const GeSurface *want, int begin, uint3
     return pixels;
 }
 
-int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, const uint32_t **pixels, uint32_t *stride) {
+static void forget_buffers(void) {
+    for (unsigned b = 1; b < buffer_count; ++b)
+        if (buffers[b].target) sceGxmDestroyRenderTarget(buffers[b].target);
+    memset(buffers, 0, sizeof buffers);
+    buffer_count = 0;
+}
+
+static int copy_back(const SceGxmColorSurface *from, unsigned pitch, unsigned x, unsigned y, unsigned w, unsigned h) {
+    /* A render-to-linear transfer is also an explicit read barrier for
+     * emulator surface caches that do not track the first CPU read. */
+    CALL(step("transfer", sceGxmTransferCopy(w, h, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+        SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR,
+        sceGxmColorSurfaceGetData(from), x, y, pitch*4,
+        SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR, readback,
+        0, 0, targets[scene_scale - 1].stride*4, NULL, 0, NULL)));
+    return step("transfer finish", sceGxmTransferFinish());
+}
+
+/* The held buffer that has the row a display shows first, if any does. */
+static const struct Buffer *shown(const GpuJob *job, unsigned *x, unsigned *y) {
+    unsigned bytes = job->format == 3 ? 4 : 2;
+    const struct Buffer *best = NULL;
+    for (unsigned i = 0; i < buffer_count; ++i) {
+        const struct Buffer *b = &buffers[i];
+        uint32_t from = (job->address & 0x1fffffu) - (b->address & 0x1fffffu);
+        if (b->stride != job->stride || b->format != job->format || (job->address & 0x1fffffu) < (b->address & 0x1fffffu)
+            || from/(b->stride*bytes) >= b->height) continue;
+        /* Of two, the one drawn into last. */
+        if (best && best->wanted > b->wanted) continue;
+        best = b; *y = from/(b->stride*bytes); *x = from%(b->stride*bytes)/bytes;
+    }
+    return best;
+}
+
+int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, GpuJob *job, const uint32_t **pixels, uint32_t *stride) {
     if (scale != 1 && scale != 2) return -1;
     unsigned i = scale - 1;
     scene_scale = scale;
     own_bound = 0; open_buffer = 0;
-    if (buffer_scale != scale) {
-        for (unsigned b = 1; b < buffer_count; ++b)
-            if (buffers[b].target) sceGxmDestroyRenderTarget(buffers[b].target);
-        memset(buffers, 0, sizeof buffers);
-        buffer_count = 0; buffer_scale = scale;
-    }
+    /* A recorded job starts with no buffers, whatever the last one drew. */
+    if (buffer_scale != scale || job) forget_buffers();
+    buffer_scale = scale;
+    buffers_lost = 0;
     ge_gxm_recycle(backend);
     CALL(step("begin scene", sceGxmBeginScene(ctx, 0, targets[i].target, NULL, NULL, targets[i].sync, &targets[i].color, &targets[i].depth)));
     int rc = ge_gxm_begin(backend, scale);
-    if (!rc) rc = step("run", ge_gxm_run_memory(backend, ge, 0, 1u<<20, read, write, user));
+    /* A job's list stops wherever the CPU wrote to memory between draws. */
+    uint32_t stall = job ? job->next(job->user) : 0;
+    if (!rc) do {
+        rc = ge_gxm_run_memory(backend, ge, stall, 1u<<20, read, write, user);
+        if (rc != 1 || !job) break;
+        stall = job->next(job->user);
+    } while (1);
+    step("run", rc);
     /* What is shown is the frame's own buffer, so the list's last scene,
      * which may be on another, ends here and that one is opened again. */
     if (!rc && open_buffer > 1) {
@@ -326,19 +371,29 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, c
     }
     SceGxmNotification notify = {.address = completion, .value = ++sequence};
     int end = step("end scene", sceGxmEndScene(ctx, NULL, &notify));
-    scene_scale = 0;
     if (!end) end = sceGxmNotificationWait(&notify);
     sceGxmFinish(ctx);
     *stride = targets[i].stride;
-    if (rc || end) return rc ? rc : end;
-    /* A render-to-linear transfer is also an explicit read barrier for
-     * emulator surface caches that do not track the first CPU read. */
-    CALL(step("transfer", sceGxmTransferCopy(480*scale, 272*scale, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
-        SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR,
-        sceGxmColorSurfaceGetData(&targets[i].color), 0, 0, *stride*4,
-        SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR, readback,
-        0, 0, *stride*4, NULL, 0, NULL)));
-    CALL(step("transfer finish", sceGxmTransferFinish()));
+    if (!rc) rc = end;
+    if (!rc && !job) rc = copy_back(&targets[i].color, *stride, 0, 0, 480*scale, 272*scale);
+    if (job) {
+        job->lost = buffers_lost;
+        job->rows = 0;
+        unsigned x = 0, y = 0;
+        const struct Buffer *b = rc ? NULL : shown(job, &x, &y);
+        if (b) {
+            /* The frame's own surface is only as large as the screen. */
+            unsigned across = b == &buffers[0] ? 480 : b->stride, down = b == &buffers[0] ? 272 : b->height;
+            if (down > b->height) down = b->height;
+            if (x < across && y < down) {
+                job->columns = across - x < 480 ? across - x : 480;
+                job->rows = down - y < 272 ? down - y : 272;
+                rc = copy_back(&b->color, b->pitch, x*scale, y*scale, job->columns*scale, job->rows*scale);
+            }
+        }
+    }
+    scene_scale = 0;
+    if (rc) return rc;
     *pixels = readback;
     return 0;
 }

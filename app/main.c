@@ -11,7 +11,7 @@
 
 enum { RAM = 0x08000000, VERTICES = 2048, TRANSFER = 4096, TEXELS = 6144, CLUT = 8192, REPEAT = 4 };
 static uint32_t ram[4096];
-static uint8_t probe_memory[6*1024*1024];
+static uint8_t probe_memory[JOB_MEMORY];
 static unsigned probe_size;
 /* Video memory, for a recorded job that holds the pixels a buffer had. */
 static uint8_t vram_memory[2*1024*1024];
@@ -585,10 +585,119 @@ static const uint8_t *guest(void *p, uint32_t address, uint32_t size) {
 }
 
 static uint8_t *guest_write(void *p, uint32_t address, uint32_t size);
+/* A recorded frame (tools/ppplay.py): its header, and the video memory writes
+ * that belong between its draws, read from the file as the list gets there. */
+typedef struct { uint32_t magic, memory, rows, words, writes, blobs, address, display; } Recorded;
+typedef struct { uint32_t at, to, size, pitch, rows, from; } Write;
+static struct { SceUID file; SceOff table, blobs; uint32_t count, done, blob_bytes; Write next; int loaded, error; } feed;
+
+static int feed_load(void) {
+    feed.loaded = 0;
+    if (feed.done == feed.count) return 0;
+    if (sceIoLseek(feed.file, feed.table + (SceOff)feed.done*sizeof(Write), SCE_SEEK_SET) < 0 ||
+        sceIoRead(feed.file, &feed.next, sizeof(Write)) != (int)sizeof(Write)) return feed.error = -60;
+    feed.loaded = 1;
+    return 0;
+}
+static int feed_write(const Write *w) {
+    if (!w->rows || w->to > sizeof(vram_memory) ||
+        (uint64_t)w->to + (uint64_t)(w->rows-1)*w->pitch + w->size > sizeof(vram_memory)) return -61;
+    if (w->from >= 0xffffff00u) {
+        for (unsigned y=0; y<w->rows; y++) memset(vram_memory + w->to + y*w->pitch, (int)(w->from & 255), w->size);
+        return 0;
+    }
+    if ((uint64_t)w->from + (uint64_t)(w->rows-1)*w->pitch + w->size > feed.blob_bytes) return -61;
+    for (unsigned y=0; y<w->rows; y++)
+        if (sceIoLseek(feed.file, feed.blobs + w->from + y*w->pitch, SCE_SEEK_SET) < 0 ||
+            sceIoRead(feed.file, vram_memory + w->to + y*w->pitch, w->size) != (int)w->size) return -60;
+    return 0;
+}
+/* GpuJob.next: the first call has nothing due, each later one comes when the
+ * list has reached the address the one before returned. */
+static uint32_t feed_next(void *reached) {
+    uint32_t *at = reached;
+    while (!feed.error && feed.loaded && feed.next.at == *at) {
+        feed.error = feed_write(&feed.next);
+        feed.done++;
+        if (!feed.error) feed_load();
+    }
+    *at = !feed.error && feed.loaded ? feed.next.at : ~0u;
+    return *at == ~0u ? 0 : RAM + *at;
+}
+
+/* A pixel of video memory as the display shows it. */
+static uint32_t shown_pixel(const Recorded *r, unsigned x, unsigned y) {
+    unsigned stride = r->display & 0xffff, format = r->display >> 16, bytes = format == 3 ? 4 : 2;
+    const uint8_t *p = vram_memory + ((r->address + (y*stride + x)*bytes) & 0x1fffffu & ~(bytes-1));
+    if (format == 3) return p[0] | p[1]<<8 | p[2]<<16;
+    unsigned v = p[0] | p[1]<<8, red, green, blue;
+    if (format == 0) { red = v&31; green = v>>5&63; blue = v>>11&31; return (red<<3|red>>2) | (green<<2|green>>4)<<8 | (blue<<3|blue>>2)<<16; }
+    if (format == 1) { red = v&31; green = v>>5&31; blue = v>>10&31; return (red<<3|red>>2) | (green<<3|green>>2)<<8 | (blue<<3|blue>>2)<<16; }
+    return (v&15)*17 | (v>>4&15)*17<<8 | (v>>8&15)*17<<16;
+}
+
+/* Replays one recorded frame and leaves the file at the job after it. */
+static int recorded_frame(Ge *ge, SceUID f, unsigned index, const Recorded *r) {
+    static uint32_t line[480];
+    SceOff start = sceIoLseek(f, 0, SCE_SEEK_CUR);
+    /* Named before it runs, so that a crash says which one it was. */
+    record("JOB %u\n", index);
+    int rc = 0;
+    if (r->memory > sizeof(probe_memory) || !r->memory || (r->memory & 3) || 4ull*r->words > r->memory || r->rows != 272) rc = -62;
+    if (!rc && sceIoRead(f, probe_memory, r->memory) != (int)r->memory) rc = -60;
+    probe_size = r->memory;
+    vram_held = 1;
+    memset(vram_memory, 0, sizeof(vram_memory));
+    memset(&feed, 0, sizeof(feed));
+    feed.file = f; feed.table = start + r->memory; feed.blobs = feed.table + (SceOff)r->writes*sizeof(Write);
+    feed.count = r->writes; feed.blob_bytes = r->blobs;
+    if (!rc) rc = feed_load();
+    /* A recorded list holds whatever the game set, commands outside the
+     * documented paths included. Drop those, and say which they were. */
+    unsigned dropped = 0;
+    uint32_t kinds[8] = {0};
+    uint32_t *list = (uint32_t *)probe_memory;
+    if (!rc) for (unsigned i=0; i<r->words; i++) if (!ge_accepts(list[i])) {
+        kinds[list[i]>>29] |= 1u << (list[i]>>24 & 31);
+        list[i] = 0; dropped++;
+    }
+    const uint32_t *pixels = NULL;
+    uint32_t stride = 0, reached = ~0u;
+    GpuJob job = {.next=feed_next, .user=&reached, .address=r->address, .stride=r->display & 0xffff, .format=r->display >> 16};
+    ge_reset(ge);
+    if (!rc) rc = ge_start(ge, RAM);
+    uint64_t began = sceKernelGetProcessTimeWide();
+    if (!rc) rc = gpu_render(ge, 1, guest, guest_write, NULL, &job, &pixels, &stride);
+    unsigned elapsed = (unsigned)(sceKernelGetProcessTimeWide() - began);
+    if (!rc) rc = feed.error;
+    char names[160];
+    unsigned n = 0;
+    for (unsigned op=0; op<256 && n+4<sizeof(names); op++)
+        if (kinds[op>>5] >> (op&31) & 1) n += snprintf(names+n, sizeof(names)-n, "%s%02x", n ? "," : "", op);
+    if (!n) memcpy(names, "-", 2);
+    if (!rc) {
+        uint32_t header[4] = {0x46584950, index, 272, job.rows};
+        SceUID out = sceIoOpen("ux0:data/gegpu0001.pixels", SCE_O_WRONLY|SCE_O_CREAT|SCE_O_APPEND, 0666);
+        if (out < 0 || sceIoWrite(out, header, sizeof(header)) != (int)sizeof(header)) rc = -63;
+        for (unsigned y=0; y<272 && !rc; y++) {
+            /* What no draw reached is still what video memory holds. */
+            for (unsigned x=0; x<480; x++)
+                line[x] = (y<job.rows && x<job.columns ? pixels[y*stride+x] & 0xffffffu : shown_pixel(r, x, y)) | 0xff000000u;
+            if (sceIoWrite(out, line, sizeof(line)) != (int)sizeof(line)) rc = -63;
+        }
+        if (out >= 0) sceIoClose(out);
+    }
+    record("DUMP %u rc=%d fault=%08x stage=%u words=%u dropped=%u ops=%s rows=%u columns=%u lost=%u elapsed_us=%u\n",
+        index, rc, (unsigned)ge_fault(ge), (unsigned)ge_stage(ge), (unsigned)r->words, dropped, names,
+        job.rows, job.columns, job.lost, elapsed);
+    sceIoLseek(f, feed.blobs + r->blobs, SCE_SEEK_SET);
+    return rc;
+}
+
 static int external_probes(Ge *ge) {
     SceUID f=sceIoOpen("ux0:data/gegpu0001.probes",SCE_O_RDONLY,0);
     if (f<0) return 0;
-    uint32_t header[5],table[256];
+    uint32_t header[8],table[256];
     for (unsigned i=0;i<256;i++) {
         unsigned v=i;
         for (int j=0;j<8;j++) v=(v>>1)^((v&1)?0xedb88320u:0);
@@ -598,62 +707,31 @@ static int external_probes(Ge *ge) {
     for (;;) {
         int n=sceIoRead(f,header,4*sizeof(header[0]));
         if (!n) break;
-        unsigned recorded = header[0]==0x44504547;
-        /* A recorded job carries a fifth word: how many bytes of video
-         * memory follow the list and the data it reads. */
-        if (recorded && sceIoRead(f,header+4,sizeof(header[0]))!=(int)sizeof(header[0])) { failed++; break; }
-        if (n!=4*(int)sizeof(header[0]) || (header[0]!=0x31504547 && !recorded) || header[1]>sizeof(probe_memory) ||
-            !header[1] || !header[2] || header[2]>272 || count==512 ||
+        /* As in run_all: an idle console would stop the app partway. */
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+        if (n==4*(int)sizeof(header[0]) && header[0]==0x46504547) {
+            if (sceIoRead(f,header+4,4*sizeof(header[0]))!=4*(int)sizeof(header[0])) { failed++; break; }
+            Recorded r;
+            memcpy(&r,header,sizeof(r));
+            failed+=recorded_frame(ge,f,count++,&r)!=0;
+            continue;
+        }
+        if (n!=4*(int)sizeof(header[0]) || header[0]!=0x31504547 || header[1]>sizeof(probe_memory) ||
+            !header[1] || !header[2] || header[2]>272 ||
             sceIoRead(f,probe_memory,header[1])!=(int)header[1]) { failed++; break; }
         probe_size=header[1];
-        /* A recorded job reads video memory whether or not the recording
-         * holds any of it, as PPSSPP's own replay does. */
-        vram_held=recorded;
-        if (recorded) {
-            memset(vram_memory,0,sizeof(vram_memory));
-            for (unsigned left=header[4]; left>=8; ) {
-                uint32_t chunk[2];
-                if (sceIoRead(f,chunk,sizeof(chunk))!=(int)sizeof(chunk)) { failed++; break; }
-                left-=8;
-                unsigned bytes=(chunk[1]+3)&~3u, offset=chunk[0]&0x1fffffu;
-                if (bytes>left) { failed++; break; }
-                unsigned room=bytes<sizeof(vram_memory)-offset ? bytes : sizeof(vram_memory)-offset;
-                if (sceIoRead(f,vram_memory+offset,room)!=(int)room ||
-                    (bytes>room && sceIoLseek(f,bytes-room,SCE_SEEK_CUR)<0)) { failed++; break; }
-                left-=bytes;
-                vram_held=1;
-            }
-        }
-        /* A recorded GE list (tools/ppplay.py) holds whatever the game set,
-         * commands outside the documented paths included. Drop those, and say
-         * how many: the fourth header word counts the list's words, and there
-         * is no recorded image to compare against. */
-        unsigned dropped=0;
-        if (recorded) {
-            uint32_t *list=(uint32_t *)probe_memory;
-            for (unsigned i=0;i<header[3] && 4*i<probe_size;i++)
-                if (!ge_accepts(list[i])) { list[i]=0; dropped++; }
-        }
+        vram_held=0;
         ge_reset(ge);
         int rc=ge_start(ge,RAM);
         const uint32_t *pixels=NULL;
         uint32_t stride=0,crc=~0u;
-        /* How long the frame took to translate and draw, which is the one
-         * workload here with a frame's worth of draws in it. It is guest
-         * time on an emulator, not a Vita's. */
-        uint64_t start=sceKernelGetProcessTimeWide();
-        if (!rc) rc=gpu_render(ge,1,guest,guest_write,NULL,&pixels,&stride);
-        unsigned elapsed=(unsigned)(sceKernelGetProcessTimeWide()-start);
+        if (!rc) rc=gpu_render(ge,1,guest,guest_write,NULL,NULL,&pixels,&stride);
         if (!rc) for (unsigned y=0;y<header[2];y++) {
             const uint8_t *src=(const uint8_t *)(pixels+y*stride);
             for (unsigned i=0;i<480*4;i++) crc=table[(crc^src[i])&255]^(crc>>8);
         }
         crc=~crc;
-        if (recorded)
-            record("DUMP %u rc=%d fault=%08x crc=%08x words=%u dropped=%u stage=%u elapsed_us=%u\n",
-                count,rc,(unsigned)ge_fault(ge),(unsigned)crc,(unsigned)header[3],dropped,(unsigned)ge_stage(ge),elapsed);
-        else
-            record("PROBE %u rc=%d fault=%08x crc=%08x expected=%08x stage=%u\n",count,rc,(unsigned)ge_fault(ge),(unsigned)crc,(unsigned)header[3],(unsigned)ge_stage(ge));
+        record("PROBE %u rc=%d fault=%08x crc=%08x expected=%08x stage=%u\n",count,rc,(unsigned)ge_fault(ge),(unsigned)crc,(unsigned)header[3],(unsigned)ge_stage(ge));
         if (!rc && crc!=header[3] && pixels) {
             SceUID out=sceIoOpen("ux0:data/gegpu0001.pixels",SCE_O_WRONLY|SCE_O_CREAT|SCE_O_APPEND,0666);
             if (out>=0) {
@@ -667,6 +745,7 @@ static int external_probes(Ge *ge) {
     }
     sceIoClose(f);
     probe_size=0;
+    vram_held=0;
     record("PROBES count=%u failed=%u\n",count,failed);
     return failed || !count ? -9 : 0;
 }
@@ -925,7 +1004,7 @@ static int render(Ge *ge, unsigned mode, unsigned scale, unsigned repeats, const
         if (mode == 67) for (unsigned j=0;j<64;j++) ram[TEXELS/4+j]=0xffff0000;
         ge_reset(ge);
         rc = ge_start(ge, RAM);
-        if (!rc) rc = gpu_render(ge, scale, guest, guest_write, NULL, actual, stride);
+        if (!rc) rc = gpu_render(ge, scale, guest, guest_write, NULL, NULL, actual, stride);
         if (!rc && mode == 7 && memcmp((const uint8_t *)ram + TRANSFER, (const uint8_t *)ram + 0x818, 24)) rc = -8;
     }
     unsigned elapsed = (unsigned)(sceKernelGetProcessTimeWide() - start);
