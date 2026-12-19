@@ -7,7 +7,8 @@ root, output = map(pathlib.Path, sys.argv[1:])
 lines = ["/* NativeRes shader assets, GPL-3.0-or-later. See THIRD_PARTY.md. */"]
 for name in ("nativeres_color_v", "nativeres_color_f", "nativeres_texture_v", "nativeres_texture_tint_f",
              "nativeres_color_read_f", "nativeres_textured_v", "nativeres_textured_fix_ge_f",
-             "nativeres_textured_read_nodepth_f", "planes_f", "pixel_f", "pixel_v", "depth_f", "pixel_depth_f"):
+             "nativeres_textured_read_nodepth_f", "planes_f", "pixel_f", "pixel_v", "depth_f", "pixel_depth_f",
+             "pixel_fixed_f", "pixel_fixed_depth_f"):
     folder = root if name.startswith('nativeres_') else pathlib.Path('shaders')
     data = (folder / f"{name}.gxp").read_bytes()
     if data[:4] != b"GXP\0":

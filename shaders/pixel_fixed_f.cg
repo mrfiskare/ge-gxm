@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// shacc: precise
+// shacc: exact-math
+#define FIXED_LOD
+#include "pixel_f.cg"

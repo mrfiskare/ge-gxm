@@ -113,8 +113,10 @@ float4 sampleGE(sampler2D tex, float2 uv, float4 size, float4 lod, float4 mips, 
     float mag=code-held.x*2;
     // The sampler repeats a texture of its own itself.
     if (lod.z<=0) return sampleLevel(tex,uv,size.xy,nearer>1 ? size.w : mag,lod,max(held,1-lod.w));
+#ifdef FIXED_LOD
     // A fixed two-level atlas carries its fraction directly in lod.x.
-    detail=lod.y < -0.5 ? lod.x : detail;
+    detail=lod.x;
+#endif
     // A whole number of sixteenths: the GE's logarithm is one, and it never
     // rounds up, which makes the level it is taken from the next one up. Two
     // texels of 255 mixed by any other weight may come out as 254.

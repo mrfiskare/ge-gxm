@@ -19,11 +19,11 @@ static const struct { const char *name; float value[4]; } blend_state[] = {
 struct GeGxm {
     SceGxmContext *ctx;
     SceGxmShaderPatcher *patch;
-    SceGxmShaderPatcherId ids[13];
+    SceGxmShaderPatcherId ids[15];
     SceGxmVertexProgram *vs[4];
-    SceGxmFragmentProgram *fs[10];
-    /* Of pixel_f.cg and of the same writing depth. */
-    const SceGxmProgramParameter *pixel_params[2][PIXEL];
+    SceGxmFragmentProgram *fs[12];
+    /* General and fixed LOD fragment programs, with and without depth. */
+    const SceGxmProgramParameter *pixel_params[4][PIXEL];
     const SceGxmProgramParameter *planes[5];
     unsigned scale;
     const SceGxmProgramParameter *wvp[4], *tint, *fog_scale[2], *tex_size[2], *fix[2], *alpha;
@@ -102,7 +102,8 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         (const SceGxmProgram *)nativeres_texture_tint_f, (const SceGxmProgram *)nativeres_color_read_f,
         (const SceGxmProgram *)nativeres_textured_v, (const SceGxmProgram *)nativeres_textured_fix_ge_f,
         (const SceGxmProgram *)nativeres_textured_read_nodepth_f,(const SceGxmProgram *)planes_f,(const SceGxmProgram *)pixel_f,
-        (const SceGxmProgram *)pixel_v, (const SceGxmProgram *)depth_f, (const SceGxmProgram *)pixel_depth_f};
+        (const SceGxmProgram *)pixel_v, (const SceGxmProgram *)depth_f, (const SceGxmProgram *)pixel_depth_f,
+        (const SceGxmProgram *)pixel_fixed_f, (const SceGxmProgram *)pixel_fixed_depth_f};
     int rc;
     /* A scene's notification has to lie in the region GXM sets aside for
      * them: a console refuses to end the scene with any other address. */
@@ -182,15 +183,16 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     const char *pixel_names[]={"sizeInfo","texMode","env","fogColor","blendMode","fixA","fixB","writeMask",
         "d0","d1","d2","d3","state","test","stencil","alphaOp","colorRef","colorMask","failOp",
         "uvS0","uvS1","uvT0","uvT1","uvLod","frame","depth0","depth1","uvQ0","uvQ1","mips","edgeX","edgeY","edgeC","scissor"};
-    for (unsigned j=0;j<2;j++) for (unsigned i=0;i<PIXEL;i++) {
-        g->pixel_params[j][i]=sceGxmProgramFindParameterByName(programs[j?12:9],pixel_names[i]);
-        if (!g->pixel_params[j][i] && (j || (i!=25 && i!=26))) { rc=-5; goto fail; }
+    static const unsigned pixel_programs[] = {9, 12, 13, 14};
+    for (unsigned j=0;j<4;j++) for (unsigned i=0;i<PIXEL;i++) {
+        g->pixel_params[j][i]=sceGxmProgramFindParameterByName(programs[pixel_programs[j]],pixel_names[i]);
+        if (!g->pixel_params[j][i] && j<2 && (j || (i!=25 && i!=26))) { rc=-5; goto fail; }
     }
-    static const unsigned fragment_id[] = {1, 1, 3, 4, 6, 7, 8, 9, 11, 12};
+    static const unsigned fragment_id[] = {1, 1, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14};
     for (unsigned i = 0; i < sizeof(fragment_id)/sizeof(fragment_id[0]); ++i) {
         SceGxmBlendInfo blend = {.colorMask = i ? SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B : 0,
             .colorFunc = SCE_GXM_BLEND_FUNC_NONE, .alphaFunc = SCE_GXM_BLEND_FUNC_NONE};
-        if (i == 3 || i == 5 || i == 7 || i == 8 || i == 9) blend.colorMask |= SCE_GXM_COLOR_MASK_A;
+        if (i == 3 || i == 5 || i >= 7) blend.colorMask |= SCE_GXM_COLOR_MASK_A;
         rc = sceGxmShaderPatcherCreateFragmentProgram(patch, g->ids[fragment_id[i]], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
             SCE_GXM_MULTISAMPLE_NONE, &blend,
             /* Pair each fragment program with the vertex program it runs
@@ -653,8 +655,11 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     unsigned vs = r->shader==3 || planes ? 3 : advanced ? 2 : textured;
     unsigned fragment = advanced ? 4+r->frame_read : r->frame_read ? 3 : !r->color_write ? 0 : textured ? 2 : 1;
     if (planes) fragment=6;
-    if (r->shader==3) fragment=slopes(vertices, count, r) ? 9 : 7;
-    unsigned generic = fragment==7 || fragment==9;
+    if (r->shader==3) {
+        unsigned writes_depth=slopes(vertices, count, r);
+        fragment=r->pixel[23][1]<0 ? 10+writes_depth : writes_depth ? 9 : 7;
+    }
+    unsigned generic = r->shader==3;
     void *f = NULL;
     /* The GE's scissor, which it applies to every primitive: inclusive, in
      * PSP pixels, so each end scales with the target. */
@@ -839,7 +844,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
          * them: reserving a buffer means filling all of it again. */
         if (!g->state.pixels || memcmp(g->state.pixel,pixel,sizeof(pixel))) {
             int rc=f?0:sceGxmReserveFragmentDefaultUniformBuffer(ctx,&f);
-            const SceGxmProgramParameter *const *params=g->pixel_params[fragment==9];
+            const SceGxmProgramParameter *const *params=g->pixel_params[fragment>=10 ? fragment-8 : fragment==9];
             for (unsigned i=0;i<PIXEL && !rc;i++)
                 if (params[i]) rc=sceGxmSetUniformDataF(f,params[i],0,4,pixel[i]);
             if (rc) return rc;
