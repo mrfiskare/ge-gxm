@@ -1699,8 +1699,7 @@ impl Visitor<'_> {
                     let end=nativeres_core::ge_state::float24(ge.used(0xcd));
                     let slope=nativeres_core::ge_state::float24(ge.used(0xce));
                     let z=ge_math::clip_component(model,view_z,2);
-                    let sum=ge_math::truncate24(ge_math::add(z,end));
-                    clip.fog=nativeres_core::transform::ge_fog_factor(ge_math::product_to_f24(sum as f64*slope as f64));
+                    clip.fog=fog_factor(z,end,slope);
                 }
                 let corner = geclip::Corner { v: clip, q: texgen_q, specular };
                 if clip.w>0.0 { return Ok((Vertex{q:texgen_q,specular,..screen(&clip)},corner)); }
@@ -2009,6 +2008,23 @@ impl TallEdges {
         let extra=if a!=0 && x>=lo && x<=hi && !(l..=h).contains(&x) { (x,x+1) } else {(0,0)};
         [(lo.max(l),hi.min(h)+1),extra]
     }
+}
+
+/// How much of a vertex's own colour its fog leaves, from its depth in view
+/// space. The registers may hold infinity or NaN. The GE has neither and takes
+/// them for very large numbers, so then the signs decide (PPSSPP
+/// GPU/Software/TransformUnit.cpp; a PSP draws Ghost in the Shell's briefing
+/// model solid black this way).
+fn fog_factor(z:f32,end:f32,slope:f32) -> f32 {
+    let f=if !end.is_finite() {
+        if slope==0.0 || end.is_sign_negative()!=slope.is_sign_negative() {0.0} else {1.0}
+    } else {
+        let slope=if slope.is_finite() {slope}
+            else if slope.is_sign_negative() {-262144.0} else {262144.0};
+        let sum=ge_math::truncate24(ge_math::add(z,end));
+        ge_math::product_to_f24(sum as f64*slope as f64)
+    };
+    nativeres_core::transform::ge_fog_factor(f)
 }
 
 // Translated from PPSSPP GPU/Software/Rasterizer.cpp ComputePlane, FixedPlane
@@ -2454,6 +2470,22 @@ mod tests {
             assert_eq!(r.draws.len(), 8*6);
             assert!(r.draws.iter().all(|v| v.rgba == (expected_alpha<<24)|0x123456));
         }
+    }
+
+    #[test]
+    fn fog_registers_past_the_finite_numbers_count_by_their_signs() {
+        let float24=|bits:u32| nativeres_core::ge_state::float24(bits);
+        let (inf,minus_nan)=(float24(0x7f8000),float24(0xffc000));
+        let none=fog_factor(0.0,0.0,0.0);
+        let full=fog_factor(-1.0,0.0,1.0);
+        let most=fog_factor(1.0,1.0,1.0);
+        assert_eq!(none,0.0);
+        assert_eq!(full,0.0);
+        assert_eq!(fog_factor(-5.0,inf,minus_nan),0.0);
+        assert_eq!(fog_factor(-5.0,inf,inf),most);
+        assert_eq!(fog_factor(-5.0,inf,0.0),0.0);
+        assert_eq!(fog_factor(-5.0,10.0,inf),most);
+        assert_eq!(fog_factor(-5.0,10.0,minus_nan),0.0);
     }
 
     #[test]
