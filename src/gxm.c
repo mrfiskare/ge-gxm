@@ -580,9 +580,10 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
          * cache does: only what earlier ones have drawn since calls for a new
          * one. A mesh may sample its buffer ten thousand times. */
         int usable = g->aside.valid && g->surfaces.shade.bytes && same_buffer(&g->aside.of, &r->target)
-            && g->aside.of.height >= r->target.height && (part[0] >= drawn[2] || part[2] <= drawn[0] || part[1] >= drawn[3] || part[3] <= drawn[1]);
+            && g->aside.of.height >= r->source.height && (part[0] >= drawn[2] || part[2] <= drawn[0] || part[1] >= drawn[3] || part[3] <= drawn[1]);
         if (!usable) {
-            int rc = copy_aside(g, &r->target);
+            /* All of it: this draw may cover fewer rows than it samples. */
+            int rc = copy_aside(g, &r->source);
             if (!rc) rc = begin(g, &r->target);
             if (rc) return rc;
         }
