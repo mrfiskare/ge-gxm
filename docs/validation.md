@@ -228,7 +228,7 @@ accepted all of the following, and a console did not:
 
 | Platform | Probe(s) | Result and status |
 |---|---|---|
-| Vita3K 4691 and physical Vita | `pixel-14`, `pixel-15` | CRC mismatch with `rc=0`; unresolved. The five `coverage` probes that differed on the console now match. |
+| Vita3K 4691 and physical Vita | `pixel-14`, `pixel-15` | External `pspautotests` cross-job state leak (not a renderer defect). `ge-gxm` produces `a9c4b200` (`pixel-14`) and `cf7abd04` (`pixel-15`) on both Vita3K 4691 and physical Vita, bit-identical to PPSSPP's software renderer under clean state. In `pspautotests/tests/gpu/exact/jobs.cpp`, `runJobs()` runs jobs 0..15 without resetting `FRAMEBUFPIXFORMAT`, `REGION`, or `SCISSOR` between jobs; job 13 (`exp174 texture cache, job 1`) leaves `GU_PSM_4444` (`0xd2=2`), `REGION=(0..15, 0..15)`, and `SCISSOR=(1..14, 1..14)` across `sceGuStart`, so the reference PSP run that generated `pixel.expected` wrote 16-bit RGBA4444 pixels clipped to `(1..14, 1..14)` into `fbp0` before reading back as 32-bit `GU_PSM_8888`, yielding `68eaaa85` and `2ca7b8d7`. The five `coverage` probes that differed on the console now match. |
 
 Expected CRCs were left unchanged.
 
