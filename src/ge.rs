@@ -237,8 +237,12 @@ impl Textures {
             desc.height=1<<(size>>8).min(9);
         }
         let (w,h) = (desc.width as u32,desc.height as u32);
-        let len = source_extent(&desc, texture::data_size(&desc).ok_or(-28)?);
+        let size = texture::data_size(&desc).ok_or(-28)?;
         let address = desc.address;
+        let mut len = source_extent(&desc, size);
+        if address >= 0x0800_0000 && address < 0x0c00_0000 {
+            len = len.min(0x0c00_0000 - address).max(size);
+        }
         if !matches!(address, 0x08000000..=0x0bffffff | 0x04000000..=0x047fffff) { return Err(-29); }
         let raw = self.guest_bytes(address,len,vram,host)?;
         if desc.format == 3 && desc.swizzled == 0 && desc.buffer_width == w { return Ok((w,h,1,self.raw)); }
@@ -260,7 +264,11 @@ impl Textures {
     /// The guest bytes of one mip level, through the texture cache.
     fn level_bytes(&mut self, desc:&frame::TextureDescriptor, vram:&mut Vram, host:&Host)
         -> Result<&'static [u8],i32> {
-        let len = source_extent(desc, texture::data_size(desc).ok_or(-2)?);
+        let size = texture::data_size(desc).ok_or(-2)?;
+        let mut len = source_extent(desc, size);
+        if desc.address >= 0x0800_0000 && desc.address < 0x0c00_0000 {
+            len = len.min(0x0c00_0000 - desc.address).max(size);
+        }
         if !matches!(desc.address, 0x08000000..=0x0bffffff | 0x04000000..=0x047fffff) { return Err(-2); }
         self.guest_bytes(desc.address,len,vram,host)
     }
@@ -549,8 +557,20 @@ fn texture_stride(word: u32, format: u8) -> u32 {
 /// (ppsspp-ref TextureCacheCommon.cpp SourceExtent).
 fn source_extent(desc: &frame::TextureDescriptor, size: u32) -> u32 {
     let bits = match desc.format { 4 => 4, 5 => 8, 0|1|2|6 => 16, 3|7 => 32, _ => return size };
-    let (w, bufw) = (desc.width as u32, desc.buffer_width);
-    if bufw >= w || bufw == 0 { return size }
+    let (w, h, bufw) = (desc.width as u32, desc.height as u32, desc.buffer_width);
+    if bufw >= w || bufw == 0 || h == 0 { return size }
+    if desc.swizzled != 0 {
+        // Swizzled textures live in 16-byte x 8-row blocks (nativeres_core
+        // texture::read_row). Horizontal pieces step by 128 bytes, so a row
+        // wider than `buffer_width` reaches into later block rows.
+        let blocks_per_row = (bufw * bits / 8).max(16) / 16;
+        let last_y = h - 1;
+        let block_row_start = (last_y / 8) * blocks_per_row * 128 + (last_y % 8) * 16;
+        let out_bytes = (w * bits).div_ceil(8);
+        let pieces = out_bytes.div_ceil(16);
+        let tail = ((out_bytes - 1) % 16) + 1;
+        return size.max(block_row_start + (pieces - 1) * 128 + tail);
+    }
     size + ((w - bufw)*bits + 7)/8
 }
 
@@ -3729,6 +3749,41 @@ mod tests {
         cache.cache_read(0x0400_1080,&first,&mut out);
         assert_eq!(&out[..128],&second[128..]);
         assert_eq!(&out[128..],&first[128..]);
+    }
+
+    #[test]
+    fn swizzled_narrow_pitch_texture_reads_full_extent() {
+        let mut ge = GeState::new();
+        // 512x256 swizzled CLUT8 with buffer_width=16 (data_size=4096).
+        // Row 255, piece 31 reads offset 31*128 + 7*16 + 31*128 + 15 = 8063 (extent 8064).
+        let addr = 0x0800_1000u32;
+        ge.set_register(Command((0xa0 << 24) | (addr & 0x00ff_fff0)));
+        ge.set_register(Command((0xa8 << 24) | ((addr >> 8) & 0x000f_0000) | 16));
+        ge.set_register(Command((0xb8 << 24) | (8 << 8) | 9)); // 512x256
+        ge.set_register(Command((0xc2 << 24) | 1)); // swizzled
+        ge.set_register(Command((0xc3 << 24) | 5)); // CLUT8
+        ge.set_register(Command((0xc5 << 24) | 0xff03)); // CLUT 32-bit, mask 0xff
+        let desc = texture::describe_current_texture(&ge);
+        let size = texture::data_size(&desc).unwrap();
+        assert_eq!(size, 4096);
+        assert_eq!(source_extent(&desc, size), 8064);
+
+        let mut ram = vec![0u8; 0x4000];
+        ram[0x1000 + 8063] = 7;
+        extern "C" fn read_ram(p: *mut c_void, at: u32, n: u32) -> *const u8 {
+            let ram = unsafe { &*p.cast::<Vec<u8>>() };
+            let off = (at - 0x0800_0000) as usize;
+            ram.get(off..off + n as usize).map_or(core::ptr::null(), |b| b.as_ptr())
+        }
+        let mut textures = Textures::new();
+        textures.palette[0] = 0xff00_00ff;
+        textures.palette[7] = 0xff12_3456;
+        let mut vram = Vram::new();
+        let host = Host { read: read_ram, write: None, draw: None, buffers: None, user: (&mut ram as *mut Vec<u8>).cast() };
+        let (w, h, levels, ptr) = textures.decode(&ge, &mut vram, &host).expect("decode");
+        assert_eq!((w, h, levels), (512, 256, 1));
+        let last = unsafe { ptr.cast::<u32>().add(255 * 512 + 511).read() };
+        assert_eq!(last, 0xff12_3456);
     }
 }
 
