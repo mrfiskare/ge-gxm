@@ -4,7 +4,7 @@
 #define SURFACES_H
 #include "ge_gxm.h"
 
-enum { COLORS = 32, DEPTHS = 16, SHAPES = 16 };
+enum { COLORS = 32, DEPTHS = 16, SHAPES = 16, PLACES = 64 };
 /* Pixels of one buffer, at the resolution drawn. */
 typedef struct {
     GeSurface is;
@@ -33,6 +33,10 @@ typedef struct {
     /* What a draw that samples its own buffer reads: a copy of that buffer. */
     Color shade;
     Shape shapes[SHAPES];
+    /* Where color surfaces have begun, and how far the largest there went,
+     * whether or not they are still held (find()). */
+    struct { uint32_t at, bytes; } places[PLACES];
+    unsigned place;
 } Surfaces;
 
 /* Room for a buffer and its depth: 0, 1 if there is none, or an error. */
@@ -42,7 +46,8 @@ void surfaces_forget_all(Surfaces *);
 void surfaces_destroy(Surfaces *);
 Color *surfaces_color(Surfaces *, const GeSurface *);
 Depth *surfaces_depth(Surfaces *, const GeSurface *);
-/* The depth buffer at this address, however large. */
+/* The depth buffer at this place in video memory, whichever of its mirrors
+ * names it and however large it is. */
 const Depth *surfaces_depth_at(const Surfaces *, uint32_t address, uint32_t stride);
 /* Somewhere to copy this buffer to, or NULL if there is no room. */
 Color *surfaces_shade(Surfaces *, const GeSurface *);

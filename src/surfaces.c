@@ -4,8 +4,10 @@
 
 enum { ALIGN = 4096 };
 
-/* The lowest place with this much room between what is already held. */
-static int place(const Surfaces *s, uint32_t bytes, uint32_t *at) {
+/* The lowest place with this much room between what is already held. A color
+ * surface also does not begin inside an earlier one that is gone: Vita3K 4691
+ * keeps that one, and takes the new one for a part of it. */
+static int find(const Surfaces *s, uint32_t bytes, int clear, uint32_t *at) {
     uint32_t from = 0;
     for (int moved = 1; moved;) {
         moved = 0;
@@ -15,9 +17,25 @@ static int place(const Surfaces *s, uint32_t bytes, uint32_t *at) {
             uint32_t start = d ? d->at : c->at, size = d ? d->bytes : c->bytes;
             if (size && from < start + size && start < from + bytes) { from = start + size; moved = 1; }
         }
+        for (unsigned i = 0; clear && i < PLACES; ++i) {
+            uint32_t start = s->places[i].at, end = start + s->places[i].bytes;
+            if (start < from && from < end) { from = end; moved = 1; }
+        }
     }
     if (bytes > s->bytes || from > s->bytes - bytes) return 0;
     *at = from;
+    return 1;
+}
+static int place(const Surfaces *s, uint32_t bytes, uint32_t *at) { return find(s, bytes, 0, at); }
+/* The same for a color surface. It is better begun inside an old one than not
+ * at all. */
+static int place_color(Surfaces *s, uint32_t bytes, uint32_t *at) {
+    if (!find(s, bytes, 1, at) && !find(s, bytes, 0, at)) return 0;
+    unsigned i = 0;
+    while (i < PLACES && !(s->places[i].bytes && s->places[i].at == *at)) ++i;
+    if (i == PLACES) { i = s->place; s->place = (s->place + 1) % PLACES; s->places[i].bytes = 0; }
+    s->places[i].at = *at;
+    if (s->places[i].bytes < bytes) s->places[i].bytes = bytes;
     return 1;
 }
 
@@ -49,7 +67,7 @@ Depth *surfaces_depth(Surfaces *s, const GeSurface *want) {
 const Depth *surfaces_depth_at(const Surfaces *s, uint32_t address, uint32_t stride) {
     for (unsigned i = 0; i < DEPTHS; ++i) {
         const Depth *d = &s->depths[i];
-        if (d->bytes && d->address == address && d->stride == stride) return d;
+        if (d->bytes && !((d->address ^ address) & 0x1ffff0) && d->stride == stride) return d;
     }
     return NULL;
 }
@@ -103,7 +121,7 @@ static int add_depth(Surfaces *s, const GeSurface *want) {
 static int make_color(Surfaces *s, Color *c, const GeSurface *want) {
     uint32_t width = want->stride*s->scale, height = want->height*s->scale, at;
     uint32_t bytes = (width*height*4 + ALIGN-1) & ~(ALIGN-1u);
-    if (!place(s, bytes, &at)) return 1;
+    if (!place_color(s, bytes, &at)) return 1;
     int rc = sceGxmColorSurfaceInit(&c->surface, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
         SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, width, height, width, s->memory + at);
     if (rc) return rc;
