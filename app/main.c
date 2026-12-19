@@ -1217,21 +1217,41 @@ static int recorded_frame(Ge *ge, SceUID f, unsigned index, const Recorded *r) {
             for (unsigned x=0; x<480; x++) line[x] = shown_pixel(r, x, y) | 0xff000000u;
             if (sceIoWrite(out, line, sizeof(line)) != (int)sizeof(line)) rc = -63;
         }
-        /* Then the depth buffer the list named last, as the PSP's was saved. */
+        /* Match the PSP recorder: read the final Z address/stride through
+         * the mirror for the last depth-writing draw's colour format. A
+         * backend surface alone may contain its private depth initialization,
+         * or may have been evicted or overwritten by aliased colour/CPU data. */
         uint32_t address = 0, across = 0;
-        unsigned width = 0, height = 0;
+        unsigned format = 0, depth_format = 0, have_depth_format = 0;
+        unsigned clear = 0, test = 0, no_write = 0;
         for (unsigned i=0; i<r->words; i++) {
-            if (list[i]>>24 == 0x9e) address = list[i] & 0x1ffff0;
-            if (list[i]>>24 == 0x9f) across = list[i] & 0x7fc;
+            unsigned w = list[i];
+            switch (w>>24) {
+            case 0x9e: address = w & 0x1ffff0; break;
+            case 0x9f: across = w & 0x7fc; break;
+            case 0xd2: format = w & 3; break;
+            case 0xd3: clear = w & 0xffff; break;
+            case 0x23: test = w & 1; break;
+            case 0xe7: no_write = w & 1; break;
+            case 0x04: case 0x05: case 0x06:
+                if (clear & 1 ? (clear & 0x400) != 0 : test && !no_write) {
+                    depth_format = format;
+                    have_depth_format = 1;
+                }
+                break;
+            }
         }
-        if (!rc && across) depth = gpu_depth(0x04000000 | address, across, &pixels, &stride, &width, &height);
-        if (!rc && !depth) {
+        if (!rc && across) {
             static uint16_t values[512];
             uint32_t found[4] = {0x46504544, index, 272, sizeof(values)};
+            unsigned count = across < 512 ? across : 512;
+            uint32_t mirror = (have_depth_format ? depth_format : format)==3 ? 0x04600000 : 0x04200000;
             if (sceIoWrite(out, found, sizeof(found)) != (int)sizeof(found)) rc = -63;
             for (unsigned y=0; y<272 && !rc; y++) {
-                for (unsigned x=0; x<512; x++) values[x] = x<width && y<height ? pixels[y*stride+x] & 0xffff : 0;
-                if (sceIoWrite(out, values, sizeof(values)) != (int)sizeof(values)) rc = -63;
+                uint32_t offset = (address + y*across*2) & 0x1fffff;
+                memset(values + count, 0, (512-count)*sizeof(values[0]));
+                depth = ge_vram_read(ge, mirror | offset, (uint8_t *)values, count*2, guest, NULL);
+                if (depth || sceIoWrite(out, values, sizeof(values)) != (int)sizeof(values)) rc = -63;
             }
         }
         if (out >= 0) sceIoClose(out);

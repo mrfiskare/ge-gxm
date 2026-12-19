@@ -2236,6 +2236,30 @@ pub unsafe extern "C" fn ge_address_translation(ge: *mut Ge, translation: u32) -
     ge.as_mut().map_or(-1, |ge| ge.vram.translate(translation).err().unwrap_or(0))
 }
 
+/// Copy a CPU view of synchronized VRAM through one of its mirrors.
+#[no_mangle]
+pub unsafe extern "C" fn ge_vram_read(ge: *const Ge, address: u32, dest: *mut u8, bytes: u32, read: Option<Read>, user: *mut c_void) -> i32 {
+    let (Some(ge), Some(read)) = (ge.as_ref(), read) else { return -1 };
+    let address = physical(address);
+    if address & 0x3f80_0000 != 0x0400_0000 || bytes > vram::VRAM || dest.is_null() { return -1 }
+    let mirrored = ge.vram.layout(address).is_some();
+    let mut done = 0;
+    while done < bytes {
+        let offset = (address+done) & (vram::VRAM-1);
+        let (at, span) = if mirrored {
+            (ge.vram.place(address & !(vram::VRAM-1) | offset), 32-offset%32)
+        } else {
+            (0x0400_0000 | offset, vram::VRAM-offset)
+        };
+        let size = span.min(bytes-done);
+        let ptr = read(user, at, size);
+        if ptr.is_null() { return -3 }
+        core::ptr::copy_nonoverlapping(ptr, dest.add(done as usize), size as usize);
+        done += size;
+    }
+    0
+}
+
 /// Makes guest memory ready for something other than the list to read these
 /// bytes, or, with `writing`, to write them.
 #[no_mangle]
@@ -3436,6 +3460,24 @@ mod tests {
                 println!("  v{j} ({:.4},{:.4},{:.6}) rgba={:08x} uv=({:.5},{:.5}) w={:.5} fog={:.5}", p.x, p.y, p.z, p.rgba, p.u, p.v, p.w, p.fog);
             }
         }
+    }
+
+    #[test]
+    fn cpu_reads_depth_bytes_through_the_mirror_even_across_vram_wrap() {
+        extern "C" fn read(p: *mut c_void, addr: u32, n: u32) -> *const u8 {
+            let data = unsafe { &*p.cast::<Vec<u8>>() };
+            let at = (addr - 0x0400_0000) as usize;
+            data.get(at..at+n as usize).map_or(core::ptr::null(), |s| s.as_ptr())
+        }
+        let ge = ge_create();
+        assert!(!ge.is_null());
+        let mut vram = vec![0u8; 2 << 20];
+        vram[0x1fdfbe..0x1fdfc0].copy_from_slice(&0x1234u16.to_le_bytes());
+        vram[0x2040..0x2042].copy_from_slice(&0x5678u16.to_le_bytes());
+        let mut bytes = [0; 4];
+        assert_eq!(unsafe { ge_vram_read(ge, 0x047f_fffe, bytes.as_mut_ptr(), 4, Some(read), (&mut vram as *mut Vec<u8>).cast()) }, 0);
+        assert_eq!(bytes, [0x34, 0x12, 0x78, 0x56]);
+        unsafe { ge_destroy(ge) };
     }
 
     /// Runs recorded jobs (tools/framedumps.py pack) through the front end

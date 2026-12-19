@@ -122,6 +122,10 @@ int ge_sync(Ge *, uint32_t address, uint32_t bytes, int writing, GeRead, GeWrite
  * shuffle video memory, for textures, transfers and ge_sync. The callbacks
  * are always given the plain address of the bytes themselves. */
 int ge_address_translation(Ge *, uint32_t translation);
+/* Copy synchronized guest bytes through any VRAM mirror, wrapping within the
+ * mirror. The output must not overlap memory returned by read. Call ge_sync
+ * first so rendered pixels are visible; this function does not submit draws. */
+int ge_vram_read(const Ge *, uint32_t address, uint8_t *dest, uint32_t bytes, GeRead read, void *user);
 /* Fills 32768 words with the GE's reciprocals, for a backend that divides
  * texture coordinates the way it does (ge.rs). */
 void ge_reciprocals(uint32_t *table);
