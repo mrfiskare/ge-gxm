@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -704,6 +704,58 @@ static void fixture(unsigned mode) {
         cmd(0x9c, 0); cmd(0x9d, 0x040000 | 512); cmd(0xd5, 271<<10 | 479); cmd(0x16, 271<<10 | 479);
         cmd(0x1e, 0); cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4); rect(0, 0, 480, 272, 10000, BLUE);
         fill_buffer(0, 512, 256, 128, 0, 0xcc000, 128, 128, 64);
+    }
+    if (mode==137) {
+        /* Five levels from 128x64 down, each RED on its left and GREEN on its
+         * right, drawn one by one, the first magnified; and the last of four
+         * levels that are all one row tall. */
+        static const uint16_t sizes[5] = {0x0607, 0x0506, 0x0405, 0x0304, 0x0203};
+        unsigned at = TEXELS;
+        ram[CLUT/8*3] = 0xff000000|RED; ram[CLUT/8*3 + 1] = 0xff000000|GREEN;
+        cmd(0xb0, CLUT + CLUT/2); cmd(0xb1, 0x080000); cmd(0xc5, 0x00ff03); cmd(0xc4, 1);
+        for (unsigned level=0; level<5; ++level) {
+            unsigned w = 1u << (sizes[level]&15), h = 1u << (sizes[level]>>8), stride = w<32 ? 16 : w/2;
+            for (unsigned y=0; y<h; ++y) for (unsigned x=0; x<stride; ++x) ((uint8_t *)ram)[at + y*stride + x] = x < w/4 ? 0 : 0x11;
+            cmd(0xa0+level, at); cmd(0xa8+level, 0x080000 | stride*2); cmd(0xb8+level, sizes[level]);
+            at += h*stride;
+        }
+        cmd(0xc2, 0x040000); cmd(0xc3, 4); cmd(0xc6, 4); cmd(0xc7, 0); cmd_float(0xd0, 1);
+        cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1); cmd(0x12, 0x800000 | 0x100 | 0x1c | 2);
+        for (unsigned level=0; level<5; ++level) {
+            /* A slope of 1 is level 1 already. The first is filtered too, in
+             * a branch of the pixel program that gives every channel. */
+            cmd(0xc8, ((level-1)*16 & 0xff) << 16 | 2); cmd(0xc6, level ? 4 : 0x104); cmd(0x01, cursor*4);
+            ram[cursor++] = 0; vertex(0, level*32, 10000, 0xffffffff);
+            ram[cursor++] = 64<<16 | 128; vertex(128, level*32+32, 10000, 0xffffffff);
+            cmd(0x04, 6 << 16 | 2);
+        }
+        for (unsigned level=0; level<4; ++level) {
+            for (unsigned i=0; i<8; ++i) ram[CLUT/8*3 + 16 + 8*level + i] = 0xff000000 | (level==3 ? GREEN : RED);
+            cmd(0xa0+level, CLUT + CLUT/2 + 64 + 32*level); cmd(0xa8+level, 0x080008); cmd(0xb8+level, 3-level);
+        }
+        cmd(0xc2, 0x030000); cmd(0xc3, 3); cmd(0xcb, 0); cmd(0xc8, 32 << 16 | 2); cmd(0x01, cursor*4);
+        ram[cursor++] = 0; vertex(128, 0, 10000, 0xffffffff);
+        ram[cursor++] = 1<<16 | 8; vertex(160, 32, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
+    if (mode==136) {
+        /* A level 1 as tall as level 0, and a level 2 half of that: the GE
+         * takes each level's size from its own register. Level 0 has a
+         * colour of its own, and the others change colour halfway down. */
+        static const uint16_t sizes[3] = {0x0203, 0x0202, 0x0101};
+        for (unsigned level=0; level<3; ++level) {
+            unsigned rows = 1u << (sizes[level]>>8);
+            for (unsigned i=0; i<8*rows; ++i) ram[TEXELS/4 + 32*level + i] = 0xff000000 | (!level ? 0x00f0f0 : i < 4*rows ? RED : GREEN);
+            cmd(0xa0+level, TEXELS + 128*level); cmd(0xa8+level, 0x080008); cmd(0xb8+level, sizes[level]);
+        }
+        cmd(0xc2, 0x020000); cmd(0xc3, 3); cmd(0xc6, 4); cmd(0xc7, 0x101); cmd_float(0xd0, 1);
+        cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1); cmd(0x12, 0x800000 | 0x100 | 0x1c | 2);
+        for (unsigned level=1; level<3; ++level) {
+            cmd(0xc8, (level-1)*16 << 16 | 2); cmd(0x01, cursor*4);
+            ram[cursor++] = 0; vertex((level-1)*64, 0, 10000, 0xffffffff);
+            ram[cursor++] = 4<<16 | 8; vertex(level*64, 64, 10000, 0xffffffff);
+            cmd(0x04, 6 << 16 | 2);
+        }
     }
     if (mode==135) {
         /* Squares facing the viewer, drawn again where the depth is exactly
@@ -1380,6 +1432,8 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==124) return GREEN;
     if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? 0x0000ff00 : BLUE;
     if (mode==134) return x<256 && y<128 ? GREEN : BLUE;
+    if (mode==137) return x<128 && y<160 ? x<64 ? RED : GREEN : x<160 && y<32 ? GREEN : BLUE;
+    if (mode==136) return x>=128 || y>=64 ? BLUE : y<32 ? RED : GREEN;
     if (mode==135) return x>=8 && x<392 && y>=8 && y<72 ? GREEN : BLUE;
     if (mode==133) return x<384 && y<64 ? GREEN : BLUE;
     if (mode==132) return x>=256 || y>=64 ? BLUE : x>=40 && x<44 ? GREEN : RED;

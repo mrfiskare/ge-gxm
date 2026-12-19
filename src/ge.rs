@@ -43,7 +43,7 @@ pub struct Raster {
     filter: u32, texture_func: u32, fog_color: u32, shader: u32,
     alpha: [f32;4], fixed_a: u32, fixed_b: u32,
     planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4],
-    target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, pixel: [[f32;4];29],
+    target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, pixel: [[f32;4];30],
 }
 
 impl Raster {
@@ -51,7 +51,7 @@ impl Raster {
     /// written, nothing tested or mixed.
     fn load(target: &Surface, texels: *const u8, rows: u32) -> Self {
         let (width, height) = (target.stride, rows);
-        let mut pixel = [[0.0;4];29];
+        let mut pixel = [[0.0;4];30];
         pixel[0] = [width as f32, height as f32, 6.0, 0.0];
         pixel[1] = [3.0, 1.0, 1.0, 0.0];
         pixel[12] = [0.0, 0.5, -1.0, 0.0];
@@ -95,6 +95,8 @@ struct Textures {
     /// The size the registers give what was decoded last. The GE reads only
     /// its first 512 texels each way.
     declared: (u32,u32),
+    /// The size of each mip level decoded (`mip_levels`).
+    sizes: [f32;4],
     /// What the last decode gave, for a draw that wants the same texels.
     last: Option<Decoded>,
     /// The bytes the decode under way has read: address and length of each
@@ -105,7 +107,7 @@ struct Textures {
 /// as one call runs the list, until the list flushes the texture cache, loads
 /// a palette or copies a block.
 #[derive(Clone,Copy)]
-struct Decoded { primitive: u32, registers: [u32;29], declared: (u32,u32), result: (u32,u32,u32,*const u8), sources: ([(u32,u32);8],usize) }
+struct Decoded { primitive: u32, registers: [u32;29], declared: (u32,u32), sizes: [f32;4], result: (u32,u32,u32,*const u8), sources: ([(u32,u32);8],usize) }
 impl Decoded {
     fn registers(ge: &GeState) -> [u32;29] {
         core::array::from_fn(|i| ge.used(match i { 0..=7 => 0xa0+i, 8..=15 => 0xa8+i-8, 16..=23 => 0xb8+i-16,
@@ -117,7 +119,7 @@ struct TextureCacheLine { address:u32, stamp:u32, valid:u128, bytes:[u8;128] }
 impl TextureCacheLine { const EMPTY:Self=Self{address:u32::MAX,stamp:0,valid:0,bytes:[0;128]}; }
 impl Textures {
     const fn new() -> Self { Self { primitive: 0, palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
-        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],tick:0,serial:0,declared:(1,1),last:None,sources:([(0,0);8],0) } }
+        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],tick:0,serial:0,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0) } }
 
     fn flush(&mut self) { self.cache.fill(TextureCacheLine::EMPTY); self.tick=0; self.last=None; }
     /// These bytes of memory as the texture cache gives them: what a line
@@ -167,13 +169,13 @@ impl Textures {
             // What a primitive has drawn itself does not reach the texels it
             // samples, in memory no more than in a buffer (gxm.c).
             if last.registers == registers && (last.primitive == self.primitive || !sources[..*count].iter().any(|&(at,len)| vram.newer(at,len))) {
-                self.declared = last.declared;
+                (self.declared,self.sizes) = (last.declared,last.sizes);
                 return Ok(last.result);
             }
         }
         (self.last, self.sources.1) = (None, 0);
         let result = self.decode_again(ge, vram, host)?;
-        self.last = Some(Decoded { primitive: self.primitive, registers, declared: self.declared, result, sources: self.sources });
+        self.last = Some(Decoded { primitive: self.primitive, registers, declared: self.declared, sizes: self.sizes, result, sources: self.sources });
         Ok(result)
     }
     fn decode_again(&mut self, ge: &GeState, vram: &mut Vram, host: &Host) -> Result<(u32,u32,u32,*const u8),i32> {
@@ -196,8 +198,9 @@ impl Textures {
         // Auto and slope level modes pick a level per pixel, so every level
         // travels; const mode keeps picking one below.
         if ge.used(0xc8)&3!=1 {
-            if let Some(mip)=texture::describe_levels(ge,&desc) {
-                return self.decode_levels(ge,&desc,&mip,vram,host);
+            if let Some((levels,count,sizes))=mip_levels(ge,&desc) {
+                self.sizes=sizes;
+                return self.decode_levels(ge,&desc,&levels,count,sizes[3] as u32,vram,host);
             }
         }
         let filter = ge.used(0xc6);
@@ -343,13 +346,15 @@ impl Textures {
     }
 
     /// Every mip level decoded into one texture, the levels stacked: level 0
-    /// on top, each level below the one before, every level the width of
-    /// level 0. The fragment program addresses them itself, because the
-    /// shader compiler ignores an explicit level on a texture fetch.
-    fn decode_levels(&mut self, ge:&GeState, base:&frame::TextureDescriptor, mip:&texture::MipLevels,
+    /// on top, each level below the one before, or that many `slot`s of rows
+    /// down where their sizes follow no rule. The fragment program addresses
+    /// them itself, because the shader compiler ignores an explicit level on a
+    /// texture fetch.
+    fn decode_levels(&mut self, ge:&GeState, base:&frame::TextureDescriptor, levels:&frame::TextureLevels, count:u32, slot:u32,
         vram:&mut Vram, host:&Host) -> Result<(u32,u32,u32,*const u8),i32> {
-        let (w,h)=(base.width as u32,base.height as u32);
-        let rows:u32=(0..mip.count).map(|l| (h>>l).max(1)).sum();
+        let used=&levels.log2_size[..count as usize];
+        let w=used.iter().map(|s| 1u32<<(s&15)).max().unwrap_or(1);
+        let rows:u32=if slot!=0 { slot*count } else { used.iter().map(|s| 1u32<<(s>>4)).sum() };
         let total=(w*rows) as usize;
         if total > self.capacity {
             let p = unsafe { malloc(total*4).cast::<u32>() };
@@ -359,18 +364,25 @@ impl Textures {
             self.capacity = total;
         }
         let mut row=0u32;
-        for level in 0..mip.count {
-            let desc=texture::level_descriptor(base,&mip.levels,level as usize);
+        for level in 0..count {
+            if slot!=0 { row=slot*level; }
+            let desc=texture::level_descriptor(base,levels,level as usize);
             let palette_offset=level_palette(ge,&desc,level as usize);
             let offset=(row*w) as usize;
-            let count=(w*desc.height as u32) as usize;
-            if offset+count>self.capacity { return Err(-6); }
+            let texels=(w*desc.height as u32) as usize;
+            if offset+texels>self.capacity { return Err(-6); }
+            let out=unsafe{slice::from_raw_parts_mut(self.pixels.add(offset),texels)};
+            // A level that is nowhere in memory has texels of 0.
+            if level>0 && !matches!(desc.address, 0x08000000..=0x0bffffff | 0x04000000..=0x047fffff) {
+                out.fill(0);
+                row+=desc.height as u32;
+                continue;
+            }
             let data=self.level_bytes(&desc,vram,host)?;
-            let out=unsafe{slice::from_raw_parts_mut(self.pixels.add(offset),count)};
             texture::decode_texture(data,&desc,&self.palette[palette_offset..],out,w as usize).map_err(|_| -2)?;
             row+=desc.height as u32;
         }
-        Ok((w,rows,mip.count,self.pixels.cast()))
+        Ok((w,rows,count,self.pixels.cast()))
     }
 }
 impl Drop for Textures {
@@ -445,6 +457,37 @@ impl PspMemory for Memory {
 /// and the memory they address, which for VRAM wraps at its 2 MiB mirrors.
 /// `shown` is the address itself, whose mirror may shuffle what it shows.
 struct Side { origin: u32, offset: u32, pitch: u32, span: u32, wrap: bool, shown: u32 }
+
+/// The mip levels a draw may take, how many, and their sizes for the shader:
+/// four bits each for the logarithms of a level's width and height, three
+/// levels to a number, and last the rows from one level to the next, or 0
+/// where each is half as tall as the one before and they follow each other.
+/// The GE takes the size of each level from its own register, whatever the
+/// others say (PPSSPP FuncId.cpp): games halve only the width, for one.
+fn mip_levels(ge: &GeState, base: &nativeres_core::frame::TextureDescriptor)
+    -> Option<(nativeres_core::frame::TextureLevels,u32,[f32;4])> {
+    let max=ge.used(0xc2)>>16&7;
+    if ge.used(0xc6)&4==0 || max==0 { return None }
+    let mut levels=nativeres_core::frame::TextureLevels::default();
+    let (mut packed,mut halves,mut slot)=([0u32;3],true,0);
+    for level in 0..=max {
+        let (address,width,size)=(ge.used(0xa0+level as u8),ge.used(0xa8+level as u8),ge.used(0xb8+level as u8));
+        let i=level as usize;
+        let (across,down)=if level==0 { (base.width.trailing_zeros(),base.height.trailing_zeros()) }
+            else { ((size&15).min(9),(size>>8&15).min(9)) };
+        if level>0 {
+            let before=levels.log2_size[i-1] as u32;
+            halves&=across==(before&15).saturating_sub(1) && down+1==before>>4;
+        }
+        levels.address[i]=if level==0 {base.address} else {physical((address&0xff_fff0)|(width&0xf_0000)<<8)};
+        levels.buffer_width[i]=if level==0 {base.buffer_width as u16} else {(width&0x7ff) as u16};
+        levels.log2_size[i]=(across|down<<4) as u8;
+        packed[i/3]|=(across|down<<4)<<(8*(i%3));
+        slot=slot.max(1u32<<down);
+    }
+    let [a,b,c]=packed.map(|v| v as f32);
+    Some((levels,max+1,[a,b,c,if halves {0.0} else {slot as f32}]))
+}
 
 /// Where a mip level's palette starts in the one that is loaded, in words.
 /// With a palette for each level (TEXTURE_MODE bit 8) the level goes above the
@@ -1425,7 +1468,7 @@ impl Visitor<'_> {
             texture_func:if textured {ge.used(0xc9)} else {0},fog_color:ge.used(0xcf),shader:if generic {3} else {shader as u32},
             alpha, fixed_a:ge.used(0xe0), fixed_b:ge.used(0xe1), planes:[[0.0;4];4], depth_fail:0, texture_serial:0,
             scissor:[left as u32,top as u32,right as u32,bottom as u32], target,
-            source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, pixel:[[0.0;4];29] };
+            source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, pixel:[[0.0;4];30] };
         if generic {
             let packed = |v:u32| [(v&255) as f32,((v>>8)&255) as f32,((v>>16)&255) as f32,0.0];
             raster.pixel[0] = [tw as f32,th as f32,
@@ -1510,6 +1553,7 @@ impl Visitor<'_> {
                             textures.decode(ge,vram,&host)?;
                         raster.texture_levels=levels;
                         raster.texture_serial=textures.serial;
+                        raster.pixel[29]=textures.sizes;
                         if levels==1 {
                             raster.pixel[0][0]=textures.declared.0 as f32;
                             raster.pixel[0][1]=textures.declared.1 as f32;
@@ -2667,6 +2711,48 @@ mod tests {
         }
     }
 
+    /// Each mip level has the size its own register gives it, not half of the
+    /// last one's.
+    #[test]
+    fn mip_levels_have_sizes_of_their_own() {
+        struct Levels { rig: Rig, seen: Option<(u32,u32,u32,[f32;4],Vec<u32>)> }
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 { write(unsafe { &raw mut (*p.cast::<Levels>()).rig }.cast(), address, n) }
+        extern "C" fn drawn(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+            let (p, r) = unsafe { (&mut *p.cast::<Levels>(), &*r) };
+            if r.texture_levels > 1 {
+                let texels = unsafe { slice::from_raw_parts(r.texture.cast::<u32>(), (r.texture_width*r.texture_height) as usize) };
+                p.seen = Some((r.texture_width,r.texture_height,r.texture_levels,r.pixel[29],texels.to_vec()));
+            }
+            0
+        }
+        // Sizes of the levels as registers; what the shader gets; the row each begins at.
+        for (sizes, want, rows, at) in [
+            ([0x203u32,0x102,0x001], [(0x23|0x12<<8|0x01<<16) as f32,0.0,0.0,0.0], 4+2+1, [0usize,4,6]),
+            ([0x203,0x202,0x101], [(0x23|0x22<<8|0x11<<16) as f32,0.0,0.0,4.0], 12, [0,4,8]),
+            ([0x102,0x203,0x001], [(0x12|0x23<<8|0x01<<16) as f32,0.0,0.0,4.0], 12, [0,4,8]),
+            ([0x103,0x002,0x001], [(0x13|0x02<<8|0x01<<16) as f32,0.0,0.0,2.0], 6, [0,2,4]),
+        ] {
+            let mut rig = Rig::new();
+            for i in 0..3 { rig.words(0x1000+i*0x100, &[0xff00_0001+i as u32; 32]); }
+            rig.words(0x800, &[0, !0, 10<<16 | 10, 100, 4<<16 | 8, !0, 50<<16 | 50, 100]);
+            let mut list = vec![0x1008_0000, 0x0100_0800, 0x1280_011e, 0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0x1600_0000 | 271<<10 | 479,
+                0xd500_0000 | 271<<10 | 479, 0xc300_0003, 0xc900_0103, 0xc202_0000, 0xc600_0004, 0xc800_0002, 0x1e00_0001];
+            for i in 0..3u32 { list.extend([(0xa0+i)<<24 | (0x1000+i*0x100), (0xa8+i)<<24 | 0x8_0008, (0xb8+i)<<24 | sizes[i as usize]]); }
+            list.extend([0x0406_0002, 0x0f00_0000, 0x0c00_0000]);
+            rig.words(0, &list);
+            let mut p = Levels { rig, seen: None };
+            let mut ge = Ge::new();
+            assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+            assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(drawn), (&raw mut p).cast()) }, 0, "fault {:08x}", ge.fault);
+            let (w, h, levels, packed, texels) = p.seen.expect("levels");
+            assert_eq!((w, h, levels, packed), (8, rows, 3, want));
+            for (i, at) in at.into_iter().enumerate() {
+                let last = (at + (1<<(sizes[i]>>8)) - 1)*8 + (1<<(sizes[i]&15)) - 1;
+                assert_eq!((texels[at*8], texels[last]), (0xff00_0001+i as u32, 0xff00_0001+i as u32), "{sizes:x?} level {i}");
+            }
+        }
+    }
+
     /// Vertices given as registers carry texture coordinates too.
     #[test]
     fn immediate_vertices_are_textured() {
@@ -3229,9 +3315,9 @@ mod tests {
                     s.iter().all(|s| *s >= 0.0) || s.iter().all(|s| *s <= 0.0)
                 });
                 if replay.at.is_some_and(|at| !covers(at)) { return 0 }
-                println!("DRAW {} n={n} prim={} shader={} to={:x}/{}f{} from={:x}+{},{} {}x{} blend={}:{:x} write={} clear={} read={} scissor={:?} depth={}{}{} func={:x} alpha={:?} stencil={:?} uv={:?} lod={:?} mode={:?} q={:?} size={:?} env={:?} levels={} v={:?}", replay.draws, r.primitive, r.shader,
+                println!("DRAW {} n={n} prim={} shader={} to={:x}/{}f{} from={:x}+{},{} {}x{} blend={}:{:x} write={} clear={} read={} scissor={:?} depth={}{}{} func={:x} alpha={:?} stencil={:?} uv={:?} lod={:?} mode={:?} q={:?} size={:?} env={:?} levels={} mips={:?} v={:?}", replay.draws, r.primitive, r.shader,
                     r.target.address, r.target.stride, r.target.format, r.source.address, r.source_column, r.source_row, r.texture_width, r.texture_height,
-                    r.blend, r.equation, r.color_write, r.clear, r.frame_read, r.scissor, r.depth_test, r.depth_func, r.depth_write, r.texture_func, r.alpha, r.stencil, &r.pixel[19..23], r.pixel[23], r.pixel[1], &r.pixel[27..29], r.pixel[0], r.pixel[2], r.texture_levels,
+                    r.blend, r.equation, r.color_write, r.clear, r.frame_read, r.scissor, r.depth_test, r.depth_func, r.depth_write, r.texture_func, r.alpha, r.stencil, &r.pixel[19..23], r.pixel[23], r.pixel[1], &r.pixel[27..29], r.pixel[0], r.pixel[2], r.texture_levels, r.pixel[29],
                     v.iter().take(6).map(|v| (v.x, v.y, v.z, v.u, v.v, v.rgba)).collect::<Vec<_>>());
             }
             0

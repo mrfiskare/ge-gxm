@@ -86,7 +86,20 @@ float4 atlasLevel(sampler2D tex, float2 uv, float2 size, float top, float2 atlas
 // sizeInfo.w is the minifying filter, and lod.y is level 0's height: the
 // atlas stacks the levels, so sizeInfo.xy is taller than the texture.
 // With one level, `nearer` above 1 says the texture is minified.
-float4 sampleGE(sampler2D tex, float2 uv, float4 size, float4 lod, float detail, float nearer) {
+// A mip level's width, height and first row in the atlas. `mips` has two
+// logarithms of four bits for each, three levels to a number, and the rows
+// from one level to the next where they are not simply stacked (ge.rs
+// mip_levels); level 0 is `height` tall.
+float3 mipLevel(float4 mips, float n, float height) {
+    float code=n<2.5 ? mips.x : n<5.5 ? mips.y : mips.z;
+    float place=n<2.5 ? n : n<5.5 ? n-3 : n-6;
+    code=floor(code*exp2(-8*place)+0.002);
+    code-=floor(code*(1.0/256))*256;
+    float down=floor(code*(1.0/16));
+    float top=mips.w>0.5 ? n*mips.w : height*(2-exp2(1-n));
+    return float3(floor(exp2(float2(code-16*down,down))+0.5),top);
+}
+float4 sampleGE(sampler2D tex, float2 uv, float4 size, float4 lod, float4 mips, float detail, float nearer) {
     float code=size.z;
     float2 held;
     held.y=floor(code*0.25); code-=held.y*4;
@@ -94,19 +107,23 @@ float4 sampleGE(sampler2D tex, float2 uv, float4 size, float4 lod, float detail,
     float mag=code-held.x*2;
     // The sampler repeats a texture of its own itself.
     if (lod.z<=0) return sampleLevel(tex,uv,size.xy,nearer>1 ? size.w : mag,lod,max(held,1-lod.w));
-    float2 base=float2(size.x,lod.y);
-    if (detail<0.5) return atlasLevel(tex,uv,base,0,size.xy,held,mag);
     // A whole number of sixteenths: the GE's logarithm is one, and it never
     // rounds up, which makes the level it is taken from the next one up. Two
     // texels of 255 mixed by any other weight may come out as 254.
     float level=ceil(min(detail,lod.z)-0.01);
     if (lod.w==0) level+=8;
+    // Level 0 has no branch of its own: with one, Vita3K 4691 gave it a wrong
+    // blue where it is filtered, which a console did not.
+    float filt=size.w;
+    if (detail<0.5) { level=0; filt=mag; }
     float whole=floor(level*(1.0/16));
-    // Level n starts where all the levels above it end: h*(2 - 2^(1-n)).
-    float4 first=atlasLevel(tex,uv,max(floor(base*exp2(-whole)),1),lod.y*(2-exp2(1-whole)),size.xy,held,size.w);
+    // Stacked, level n starts where the ones above it end: h*(2 - 2^(1-n)).
+    float3 level0=mipLevel(mips,whole,lod.y);
+    float4 first=atlasLevel(tex,uv,level0.xy,level0.z,size.xy,held,filt);
     float part=lod.w!=0 ? level-whole*16 : 0;
     if (part<0.5) return first;
-    float4 next=atlasLevel(tex,uv,max(floor(base*exp2(-whole-1)),1),lod.y*(2-exp2(-whole)),size.xy,held,size.w);
+    float3 level1=mipLevel(mips,whole+1,lod.y);
+    float4 next=atlasLevel(tex,uv,level1.xy,level1.z,size.xy,held,size.w);
     return floor(lerp(first,next,part*(1.0/16)));
 }
 
@@ -144,7 +161,7 @@ __nativecolor __regformat unsigned char4 main(
     uniform float4 alphaOp, uniform float4 colorRef, uniform float4 colorMask,
     uniform float4 failOp, uniform float4 uvS0, uniform float4 uvS1,
     uniform float4 uvT0, uniform float4 uvT1, uniform float4 uvLod,
-    uniform float4 frame, uniform float4 uvQ0, uniform float4 uvQ1, uniform float4 scissor
+    uniform float4 frame, uniform float4 uvQ0, uniform float4 uvQ1, uniform float4 mips, uniform float4 scissor
 #ifdef WRITE_DEPTH
     , uniform float4 depth0, uniform float4 depth1, out float depth:DEPTH
 #endif
@@ -220,7 +237,7 @@ __nativecolor __regformat unsigned char4 main(
         // The GE's logarithm is the float's own bits: its exponent and the top
         // four bits of its mantissa, in 1/16 (ppsspp-ref GEMath.h GELog16).
         float detail=uvLod.x-exponent.y*16-(floor(both.y*(1.0/2048))-16);
-        float4 t=sampleGE(tex,st,sizeInfo,uvLod,detail,env.w/max(levelQ,0.00001));
+        float4 t=sampleGE(tex,st,sizeInfo,uvLod,mips,detail,env.w/max(levelQ,0.00001));
         float3 rgb;
         if (texMode.x<0.5) rgb=(src.rgb+1)*t.rgb;
         else if (texMode.x<1.5) rgb=texMode.y>0 ? (src.rgb+1)*(255-t.a)+(t.rgb+1)*t.a : t.rgb*256;
