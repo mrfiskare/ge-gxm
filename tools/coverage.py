@@ -32,7 +32,7 @@ groups = [
     ('implemented', 'Bezier and spline patches of any size, through mode, textured, skinned and morphed; points, lines or triangles', (5,6,54,55)),
     ('untested', 'Which way round a patch faces', (56,)),
     ('no-op', 'Patch culling: frames that set it match a PSP without it, and PPSSPP ignores it', (38,)),
-    ('partial', 'The end of the region a list draws in; a start other than zero is refused, as no recording has one to learn from', (21,22)),
+    ('partial', 'Region end limits draws; nonzero REGION1 translation and odd-column reversal are not implemented', (21,22)),
     ('implemented', 'World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading',
         (28,29,42,43,58,59,60,61,62,63,66,67,68,69,70,71,76,77,80,155)),
     ('implemented', 'Morph targets in every vertex format, skinned or not', tuple(range(44,52))),
@@ -54,7 +54,8 @@ groups = [
     ('untested', 'Line antialiasing', (37,)),
     ('implemented', 'Vertices given as registers, with the state their first command asks for', (240,241,242,243,244,246,247)),
     ('partial', 'The third coordinate, fog and second colour of such vertices, which no recording sets', (245,248,249)),
-    ('no-op', 'Texture cache flush and sync: a texture is read when it is drawn with, and the flush is when cached bytes are read again', (203,204)),
+    ('implemented', 'Drops cached texture data; exercised by the host texture cache regression', (203,)),
+    ('no-op', 'Transfers complete synchronously in this translator, so there is no outstanding transfer to wait for', (204,)),
     ('no-op', 'Commands that recorded frames hold and the GE has no use for', (254,255)),
 ]
 mapping = {opcode: (status, behavior) for status, behavior, codes in groups for opcode in codes}

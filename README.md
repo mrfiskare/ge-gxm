@@ -89,7 +89,7 @@ layout is assumed, and nothing outside `build/` and the profile you name is writ
 
 ### Conformance app
 
-The app runs every case at both resolutions at startup, and its panel lists 113 cases with their results. It also replays recorded PSP hardware probes and recorded PPSSPP frames placed in `ux0:data/` as `.gep` jobs.
+The app runs every built-in fixture at both resolutions at startup and lists their results in its panel. It also replays recorded PSP hardware probes and recorded PPSSPP frames prepared as `.gep` jobs.
 
 | Button | Action |
 |---|---|

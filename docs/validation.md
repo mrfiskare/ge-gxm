@@ -15,10 +15,14 @@ profile with a cold shader cache, at a 1x emulator resolution multiplier.
 | PSP exact-colour probes, physical Vita | 100/107 CRC matches; seven mismatches are listed below |
 | PPSSPP framedumps, official Vita3K 4691 | 1,166 outcomes: 273 exact, 709 close, 148 wrong, 5 refused, 3 hung, 28 without colour reference |
 | Framedump depth references, official Vita3K 4691 | 926 exact, 10 within one step, 170 different, 60 not compared |
-| Opcode inventory | 256 rows: 218 implemented, 10 partial, 5 no-op, 2 untested, 21 unknown |
+| Opcode inventory | 256 rows: 219 implemented, 10 partial, 4 no-op, 2 untested, 21 unknown |
 | Physical Vita framedump sample | NOT RUN on this revision |
 
-Current package SHA-256: `9da5fc1773b2b0b64fff50b45e925efe1ea09c979cf39a88de81c50960954794`.
+Baseline package SHA-256: `9da5fc1773b2b0b64fff50b45e925efe1ea09c979cf39a88de81c50960954794`.
+A clean export of Git tree `2fdd92120043c0db0bb00f058d21d13fa0048793` rebuilt the same
+`eboot.bin` (SHA-256 `2ac62ee85b71804289f43dc35cae1f116e74d74367894ef2ec672cd721dfd888`).
+The recorded corpus converter SHA-256 (concatenated `ppplay.py` and `ppdmp.py`) is
+`c33b7be08c8882042719638b8e530946ecca1d961b2a4f660c69821023776379`.
 The VPK is a zip whose entry timestamps change from build to build. Official Vita3K
 executable SHA-256: `b344fb177d264ff35f4a45ec01c3be87960e623b003e8cb5e13daad527d7be22`.
 The machine-readable framedump report, pictures, raw logs and device evidence are in ignored
@@ -35,19 +39,25 @@ The before/after colour totals are:
 |---|---:|---:|---:|---:|---:|---:|
 | Before the handoff's large fix set | 103 | 138 | 673 | 231 | 1 | 20 |
 | Handoff after its small fixes | 145 | 210 | 632 | 149 | 8 | 22 |
-| Current | 273 | 709 | 148 | 5 | 3 | 28 |
+| Consolidated baseline | 273 | 709 | 148 | 5 | 3 | 28 |
 
 `exact` is pixel-identical;
 `close` passes the collection's `Tools/image_compare.py` thresholds (tolerance 12, 3×3
 neighborhoods, 8×8 block mean tolerance 8); `wrong` exceeds them; `refused` is a nonzero GE
 return; and `crashed` means no progress for 90 seconds both in the batch and in the isolated retry.
-The retry outcome is retained separately from the original batch failure. `no reference` means the
-dump has no PSP colour image.
+The retry outcome is retained separately from the original batch failure. `no reference` requires
+a successful capture and no PSP colour image. All 28 such jobs produced colour captures; eight had
+been refused in the original baseline. The collection has 1,135 PSP colour images overall, and three
+additional dumps without a colour reference remain refusals.
 
 The five refusals all return `-3`: three `CLUTLOAD` words (`0xc400151e`, `0xc4000e13`,
 `0xc400382f`) in `16157 NPJH50589_0002` through `_0004`, and `PRIM` words (`0x040302a0`)
-in `UCES01264_0002` and `UCUS98744_0001`. The command words are now included in the machine-readable
-report. Whether these are incomplete recordings or unsupported GE behavior has not been established.
+in `UCES01264_0002` and `UCUS98744_0001`. Host replay recorded unmapped palette reads at
+`0x00141110` (960 bytes), `0x00171110` (608 bytes) and `0x002f3220` (1,504 bytes).
+The original palette registers point outside VRAM and RAM; there is no corresponding palette packet.
+Both LittleBigPlanet recordings omit vertices and indices for the failing indexed draw. The converted
+draw reaches an unmapped read at `0x0000029c`; this is not evidence that the game used that original
+address. No palette or vertex data were synthesized and the refusals are retained in the totals.
 The three hangs are `11573 Call Of Duty Road To Victory Lucky Thirteen Mission Graphics`,
 `12858 Mana Khemia 2 Background Disappear During Conversation on Vulkan_3`, and
 `ULUS10092_0001 SpongeBob The Yellow Avenger`. Each reached `JOB 0` but did not complete before
@@ -61,8 +71,10 @@ UCES01225 dynamic smoke (6), and issues 12519 (Ghost in the Shell), 14223 (perfo
 ranked per-dump `versus.py` comparison is available to reproduce the PSP/software/renderer
 differences. Several 16131 captures have the same error in PPSSPP software and ge-gxm; other members
 have software matching the PSP, so they still need separate investigation. These families have not
-all been attributed to a demonstrated GE rule; this project is not fully compatible. Of 1,116
-available PSP depth references, 170 differ by more than one 16-bit step.
+all been attributed to a demonstrated GE rule; this project is not fully compatible. Of 1,111
+available PSP depth references, 1,106 were compared and 170 differ by more than one 16-bit step.
+824 dumps pass both colour and depth criteria. Against the original baseline, the `12044 ULES01350_0002`
+capture regressed from close to wrong.
 
 To repeat the full run on Windows after building:
 

@@ -20,8 +20,8 @@ opcode,ppsspp_name,implementation,scope
 12,VERTEXTYPE,implemented,"Points, lines, strips, fans, rectangles and the last kind repeated; unindexed or 8, 16 and 32-bit indices"
 13,OFFSETADDR,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
 14,ORIGIN,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
-15,REGION1,partial,"The end of the region a list draws in; a start other than zero is refused, as no recording has one to learn from"
-16,REGION2,partial,"The end of the region a list draws in; a start other than zero is refused, as no recording has one to learn from"
+15,REGION1,partial,Region end limits draws; nonzero REGION1 translation and odd-column reversal are not implemented
+16,REGION2,partial,Region end limits draws; nonzero REGION1 translation and odd-column reversal are not implemented
 17,LIGHTINGENABLE,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
 18,LIGHTENABLE0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
 19,LIGHTENABLE1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
@@ -202,8 +202,8 @@ C7,TEXWRAP,implemented,"Every texture format, size, width and swizzle; palettes;
 C8,TEXLEVEL,partial,"Mip levels, constant, automatic and by slope: the last two take the level from an approximate logarithm, which two probes show"
 C9,TEXFUNC,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
 CA,TEXENVCOLOR,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
-CB,TEXFLUSH,no-op,"Texture cache flush and sync: a texture is read when it is drawn with, and the flush is when cached bytes are read again"
-CC,TEXSYNC,no-op,"Texture cache flush and sync: a texture is read when it is drawn with, and the flush is when cached bytes are read again"
+CB,TEXFLUSH,implemented,Drops cached texture data; exercised by the host texture cache regression
+CC,TEXSYNC,no-op,"Transfers complete synchronously in this translator, so there is no outstanding transfer to wait for"
 CD,FOG1,implemented,"Fog, dither, alpha and colour tests, logic operations"
 CE,FOG2,implemented,"Fog, dither, alpha and colour tests, logic operations"
 CF,FOGCOLOR,implemented,"Fog, dither, alpha and colour tests, logic operations"
