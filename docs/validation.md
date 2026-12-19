@@ -143,6 +143,12 @@ keeps a failed batch separate from its one-dump retry, and writes reports and pi
 ignored `build/framedumps/`. The 40 MiB region was included in the app's `_Static_assert` against
 the measured Vita user-memory budget before it was raised from 6 MiB.
 
+For draw-by-draw diagnosis, generate prefixes with `python tools/framecut.py <dump.ppdmp>
+build/prefixes 108 109`, then run `python tools/replay_vita3k.py --probes-only --job-list
+build/prefixes/jobs.txt`. The cut counts are one-based GE draw commands; shuffling or tessellation can
+make those counts differ from the backend's draw count. Use `--display ADDR STRIDE FORMAT` with
+`framecut.py` to read an offscreen buffer.
+
 ### The Vita3K version
 
 Official build 4691 is the reference: Windows as above, and the Linux AppImage
