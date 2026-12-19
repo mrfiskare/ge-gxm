@@ -271,6 +271,7 @@ static int begin(GeGxm *g, const GeSurface *target) {
     if (rc) return rc;
     g->open = 1;
     g->target = *target;
+    if (depth->rows < color->is.height*g->scale) depth->rows = color->is.height*g->scale;
     if (!g->first.stride) g->first = *target;
     context(g, g->scale);
     if (depth->fresh) {
@@ -351,19 +352,21 @@ int ge_gxm_depth(GeGxm *g, uint32_t address, uint32_t stride, const uint32_t **v
     if (rc) return rc;
     const Depth *depth = surfaces_depth_at(&g->surfaces, address, stride);
     if (!depth) return 1;
-    unsigned w = depth->width/g->scale, h = depth->height/g->scale;
+    /* Its height is rounded up to whole tiles, and Vita3K reads no surface
+     * through a texture with more rows than were drawn. */
+    unsigned w = depth->width/g->scale, h = depth->rows/g->scale;
     if (w > GE_GXM_READBACK_STRIDE) w = GE_GXM_READBACK_STRIDE;
     if (h > GE_GXM_READBACK_ROWS) h = GE_GXM_READBACK_ROWS;
     rc = begin_copy(g);
     if (rc) return rc;
     SceGxmTexture t;
-    rc = sceGxmTextureInitTiled(&t, g->surfaces.memory + depth->at, SCE_GXM_TEXTURE_FORMAT_F32_R, depth->width, depth->height, 0);
+    rc = sceGxmTextureInitTiled(&t, g->surfaces.memory + depth->at, SCE_GXM_TEXTURE_FORMAT_F32_R, depth->width, depth->rows, 0);
     if (!rc) rc = sceGxmTextureSetMinFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
     if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
     if (!rc) rc = sceGxmSetFragmentTexture(g->ctx, 0, &t);
     sceGxmSetVertexProgram(g->ctx, g->vs[1]);
     sceGxmSetFragmentProgram(g->ctx, g->fs[8]);
-    if (!rc) rc = quad(g, 1, w, h, (float)(w*g->scale)/depth->width, (float)(h*g->scale)/depth->height);
+    if (!rc) rc = quad(g, 1, w, h, (float)(w*g->scale)/depth->width, (float)(h*g->scale)/depth->rows);
     *values = g->readback; *pitch = GE_GXM_READBACK_STRIDE; *width = w; *height = h;
     return end_copy(g, w, h, rc);
 }

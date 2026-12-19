@@ -15,6 +15,8 @@ typedef struct {
  * address. */
 typedef struct {
     uint32_t address, stride, width, height, at, bytes, wanted;
+    /* How many of its rows a scene has covered. */
+    uint32_t rows;
     /* Nothing has been drawn into it: its memory holds anything. */
     int fresh;
     SceGxmDepthStencilSurface surface;

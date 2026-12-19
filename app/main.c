@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "buffers loaded in turn", "triangles past every edge"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -530,6 +530,43 @@ static void fixture(unsigned mode) {
             }
             cmd(0x04, 3 << 16 | 6);
         }
+    }
+    if (mode==123) {
+        /* Two buffers whose pixels come from memory one after the other,
+         * each the same size: the second must not be given the first one's.
+         * Block transfers put them there, and a draw into each buffer's first
+         * column is what fetches them. */
+        for (unsigned i=0; i<64*64; ++i) {
+            const uint32_t first = GREEN, second = RED;
+            memcpy(vram_memory + 0x1c0000 + 4*i, &first, 4);
+            memcpy(vram_memory + 0x1c4000 + 4*i, &second, 4);
+        }
+        for (unsigned i=0; i<2; ++i) {
+            cmd(0xb2, 0x1c0000 + i*0x4000); cmd(0xb3, 0x040000 | 64);
+            cmd(0xb4, 0x88000 + i*0x20000); cmd(0xb5, 0x040000 | 512);
+            cmd(0xeb, 0); cmd(0xec, 0); cmd(0xee, 63<<10 | 63); cmd(0xea, 1);
+        }
+        cmd(0x9c, 0x88000); rect(0,0,1,64,10000,GREEN);
+        cmd(0x9c, 0xa8000); rect(0,0,1,64,10000,RED);
+        cmd(0x9c, 0);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, 0xa8000); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0606);
+        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        ram[cursor++] = 0; vertex(64, 64, 10000, 0xffffffff);
+        ram[cursor++] = 64<<16 | 64; vertex(320, 192, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
+    if (mode==124) {
+        /* A fan that covers the whole buffer from far outside it, so that its
+         * planes are steep at the buffer's own edges: the first row and
+         * column are as much inside the scissor as any other. */
+        static const float rim[9][2] = {{-731.3f,-412.7f}, {211.9f,-633.1f}, {1207.7f,-389.3f}, {1391.1f,127.9f},
+            {1173.3f,811.7f}, {263.3f,927.1f}, {-689.9f,773.3f}, {-817.1f,141.7f}, {-731.3f,-412.7f}};
+        cmd(0x12, 0x800000 | 0x180 | 0x1c); cmd(0x01, cursor*4);
+        vertex_float(233.3f, 131.9f, 10000, GREEN);
+        for (unsigned i=0;i<9;i++) vertex_float(rim[i][0], rim[i][1], 10000, GREEN);
+        cmd(0x04, 5 << 16 | 10);
     }
     if (mode==85) {
         /* A rectangle whose depth runs across it, with a depth range that
@@ -1113,6 +1150,8 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==120) return x>=64 && x<320 && y>=8 && y<264 ? ((y-8)*4 & 511) < 256 ? RED : GREEN : BLUE;
     if (mode==121) return x>=96 && x<288 && y>=81 && y<177 ? GREEN : BLUE;
     if (mode==122) return x>=91 && x<=257 && y>=65 && y<=174 ? x<176 ? GREEN : RED : BLUE;
+    if (mode==123) return x>=64 && x<320 && y>=64 && y<192 ? RED : BLUE;
+    if (mode==124) return GREEN;
     if (mode==114) return x>=80 && x<336 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==85) return x>=144 && x<272 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==113 && x>=64 && x<320 && y>=64 && y<192) {

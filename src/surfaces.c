@@ -92,7 +92,7 @@ static int add_depth(Surfaces *s, const GeSurface *want) {
     sceGxmDepthStencilSurfaceSetForceLoadMode(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
     sceGxmDepthStencilSurfaceSetForceStoreMode(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
     free_one->address = want->depth; free_one->stride = want->depth_stride;
-    free_one->width = width; free_one->height = height;
+    free_one->width = width; free_one->height = height; free_one->rows = 0;
     free_one->at = at; free_one->bytes = bytes;
     free_one->fresh = 1;
     free_one->wanted = ++s->clock;
