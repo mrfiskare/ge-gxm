@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "buffers loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -118,6 +118,26 @@ static void vertex_normal(float nx, float ny, float x, float y, uint32_t color) 
     memcpy(ram + cursor, fields, sizeof(fields));
     cursor += 6;
 }
+
+/* Fills a drawn buffer with another one, or with one color. */
+static void fill_buffer(unsigned to, unsigned stride, unsigned width, unsigned height, uint32_t color,
+        unsigned from, unsigned from_stride, unsigned from_width, unsigned from_height) {
+    cmd(0x9c, to); cmd(0x9d, 0x040000 | stride); cmd(0xd5, (height-1)<<10 | (width-1)); cmd(0x16, (height-1)<<10 | (width-1));
+    cmd(0x01, cursor*4); cmd(0x1e, from_stride != 0);
+    if (!from_stride) { cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4); rect(0, 0, width, height, 10000, color); return; }
+    unsigned across = 0, down = 0;
+    while (1u<<across < from_width) across++;
+    while (1u<<down < from_height) down++;
+    cmd(0x12, 0x800000 | 0x100 | 0x1c | 2);
+    cmd(0xa0, from); cmd(0xa8, 0x040000 | from_stride); cmd(0xb8, down<<8 | across);
+    cmd(0xc3, 3); cmd(0xc6, 0x101); cmd(0xc7, 0x101); cmd(0xc9, 0x103); cmd(0xcb, 0);
+    ram[cursor++] = 0; vertex(0, 0, 10000, 0xffffffff);
+    ram[cursor++] = from_height<<16 | from_width; vertex(width, height, 10000, 0xffffffff);
+    cmd(0x04, 6 << 16 | 2);
+}
+
+/* Not a case: the list case 134 runs after. */
+enum { BUFFERS_BEFORE = 1000 };
 
 static void fixture(unsigned mode) {
     memset(ram, 0, sizeof(ram));
@@ -532,30 +552,29 @@ static void fixture(unsigned mode) {
         }
     }
     if (mode==123) {
-        /* Two buffers whose pixels come from memory one after the other,
-         * each the same size: the second must not be given the first one's.
-         * Block transfers put them there, and a draw into each buffer's first
-         * column is what fetches them. */
+        /* Two bands of one buffer fetched from memory one after the other,
+         * as many rows each: the second must not be given the first one's
+         * pixels. Block transfers put them there, and a draw into each
+         * band's first column is what fetches it. */
         for (unsigned i=0; i<64*64; ++i) {
-            const uint32_t first = GREEN, second = RED;
-            memcpy(vram_memory + 0x1c0000 + 4*i, &first, 4);
-            memcpy(vram_memory + 0x1c4000 + 4*i, &second, 4);
+            const uint32_t colors[2] = {GREEN, RED};
+            memcpy(vram_memory + 0x1c0000 + i*4, &colors[i>=32*64], 4);
         }
-        for (unsigned i=0; i<2; ++i) {
-            cmd(0xb2, 0x1c0000 + i*0x4000); cmd(0xb3, 0x040000 | 64);
-            cmd(0xb4, 0x88000 + i*0x20000); cmd(0xb5, 0x040000 | 512);
-            cmd(0xeb, 0); cmd(0xec, 0); cmd(0xee, 63<<10 | 63); cmd(0xea, 1);
-        }
-        cmd(0x9c, 0x88000); rect(0,0,1,64,10000,GREEN);
-        cmd(0x9c, 0xa8000); rect(0,0,1,64,10000,RED);
+        cmd(0xb2, 0x1c0000); cmd(0xb3, 0x040000 | 64);
+        cmd(0xb4, 0x88000); cmd(0xb5, 0x040000 | 512);
+        cmd(0xeb, 0); cmd(0xec, 0); cmd(0xee, 63<<10 | 63); cmd(0xea, 1);
+        cmd(0x9c, 0x88000); rect(0,0,1,32,10000,GREEN); rect(0,32,1,64,10000,RED);
         cmd(0x9c, 0);
         cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
-        cmd(0xa0, 0xa8000); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0606);
+        cmd(0xa0, 0x88000); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0505);
         cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
         cmd(0xcb, 0); cmd(0x1e, 1);
-        ram[cursor++] = 0; vertex(64, 64, 10000, 0xffffffff);
-        ram[cursor++] = 64<<16 | 64; vertex(320, 192, 10000, 0xffffffff);
-        cmd(0x04, 6 << 16 | 2);
+        for (unsigned band=0; band<2; ++band) {
+            cmd(0xa0, 0x88000 + band*32*2048); cmd(0x01, cursor*4);
+            ram[cursor++] = 0; vertex(64, 64+band*64, 10000, 0xffffffff);
+            ram[cursor++] = 32<<16 | 32; vertex(320, 128+band*64, 10000, 0xffffffff);
+            cmd(0x04, 6 << 16 | 2);
+        }
     }
     if (mode==124) {
         /* A fan that covers the whole buffer from far outside it, so that its
@@ -666,6 +685,54 @@ static void fixture(unsigned mode) {
         ram[cursor++] = 272<<16; vertex(0, 0, 10000, 0xffffffff);
         ram[cursor++] = 296<<16 | 480; vertex(480, 24, 10000, 0xffffffff);
         cmd(0x04, 6 << 16 | 2);
+    }
+    if (mode==BUFFERS_BEFORE) {
+        for (unsigned i=0; i<3; ++i) fill_buffer(0x88000 + i*0x4000, 64, 64, 64, RED, 0, 0, 0, 0);
+        fill_buffer(0, 512, 256, 128, 0, 0x90000, 64, 64, 64);
+    }
+    if (mode==134) {
+        /* A picture handed down and up again through smaller buffers, after a
+         * list whose own buffers were of other sizes: whatever kept those must
+         * not stand in for these. */
+        rect(0, 0, 480, 272, 10000, GREEN);
+        fill_buffer(0xcc000, 128, 128, 64, 0, 0, 512, 480, 272);
+        for (unsigned i=0; i<3; ++i) {
+            fill_buffer(0xd4000, 64, 64, 32, 0, 0xcc000, 128, 128, 64);
+            fill_buffer(0xd6000, 64, 64, 32, 0, 0xd4000, 64, 64, 32);
+            fill_buffer(0xcc000, 128, 128, 64, 0, 0xd6000, 64, 64, 32);
+        }
+        cmd(0x9c, 0); cmd(0x9d, 0x040000 | 512); cmd(0xd5, 271<<10 | 479); cmd(0x16, 271<<10 | 479);
+        cmd(0x1e, 0); cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4); rect(0, 0, 480, 272, 10000, BLUE);
+        fill_buffer(0, 512, 256, 128, 0, 0xcc000, 128, 128, 64);
+    }
+    if (mode==133) {
+        /* Slopes the alpha, color or stencil test drops, nearer than what is
+         * there: no color, and no depth either, so that a square between the
+         * two shows everywhere. */
+        static const struct { uint8_t on; uint32_t test, value; } drops[3] = {{0x22, 0xdb, 0}, {0x27, 0xd8, 0}, {0x24, 0xdc, 0}};
+        cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x1e, 0); cmd(0x23, 1); cmd(0xe7, 0);
+        cmd(0xde, 1); cmd(0x01, cursor*4); rect(0, 0, 384, 64, 1000, RED);
+        cmd(0xde, 7); cmd(0xe9, 0); cmd(0xdd, 0);
+        for (unsigned i=0; i<6; ++i) {
+            /* Greater or equal three times, then always. */
+            cmd(0xde, i<3 ? 7 : 1);
+            cmd(drops[i%3].on, 1); cmd(drops[i%3].test, drops[i%3].value); cmd(0x01, cursor*4);
+            vertex(i*64, 0, 3000, RED); vertex(i*64+64, 0, 4000, RED);
+            vertex(i*64, 64, 3500, RED); vertex(i*64+64, 64, 4500, RED);
+            cmd(0x04, 4 << 16 | 4); cmd(drops[i%3].on, 0);
+        }
+        cmd(0xe9, 255); cmd(0xde, 7); cmd(0x01, cursor*4); rect(0, 0, 384, 64, 2000, GREEN);
+    }
+    if (mode==132) {
+        /* A slope of one depth in four columns, and a square drawn only where
+         * the depth is exactly one of them: the GE keeps depths whole, so
+         * that is four columns and not a line between two. */
+        cmd(0x23, 1); cmd(0xde, 1); cmd(0xe7, 0);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4); cmd(0x1e, 0);
+        vertex(0, 0, 1000, RED); vertex(256, 0, 1064, RED);
+        vertex(0, 64, 1000, RED); vertex(256, 64, 1064, RED);
+        cmd(0x04, 4 << 16 | 4);
+        cmd(0xde, 2); rect(0, 0, 256, 64, 1010, GREEN);
     }
     if (mode==127) {
         /* A buffer shrunk onto itself in one piece, 512 by 480 into 480 by
@@ -1285,9 +1352,12 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==120) return x>=64 && x<320 && y>=8 && y<264 ? ((y-8)*4 & 511) < 256 ? RED : GREEN : BLUE;
     if (mode==121) return x>=96 && x<288 && y>=81 && y<177 ? GREEN : BLUE;
     if (mode==122) return x>=91 && x<=257 && y>=65 && y<=174 ? x<176 ? GREEN : RED : BLUE;
-    if (mode==123) return x>=64 && x<320 && y>=64 && y<192 ? RED : BLUE;
+    if (mode==123) return x>=64 && x<320 && y>=64 && y<192 ? y<128 ? GREEN : RED : BLUE;
     if (mode==124) return GREEN;
     if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? 0x0000ff00 : BLUE;
+    if (mode==134) return x<256 && y<128 ? GREEN : BLUE;
+    if (mode==133) return x<384 && y<64 ? GREEN : BLUE;
+    if (mode==132) return x>=256 || y>=64 ? BLUE : x>=40 && x<44 ? GREEN : RED;
     if (mode==131) return y<24 ? GREEN : BLUE;
     if (mode==130) return x<256 && y<256 ? GREEN : BLUE;
     if (mode==129) return y>=64 || x>=128 ? BLUE : x<64 || x&2 ? GREEN : RED;
@@ -1353,6 +1423,7 @@ static int render(Ge *ge, unsigned mode, unsigned scale, unsigned repeats, const
     uint64_t start = sceKernelGetProcessTimeWide();
     int rc = 0;
     for (unsigned i = 0; i < repeats && !rc; ++i) {
+        if (mode == 134) fixture(i+1 < repeats ? BUFFERS_BEFORE : mode);
         if (mode == 7) memset((uint8_t *)ram + TRANSFER, 0, 24);
         /* The list is built once and replayed: case 67's block transfer
          * overwrites the texels it starts from, so put them back. */

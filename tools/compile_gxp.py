@@ -16,6 +16,7 @@ from pathlib import Path
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -57,7 +58,10 @@ work = profile/'ux0/data/nativeres/shaders'
 shutil.rmtree(work, ignore_errors=True)
 work.mkdir(parents=True)
 for path in inputs:
-    shutil.copyfile(path, work/path.name)
+    # The compiler takes one file: what it includes from its folder goes in.
+    text = path.read_bytes().decode('utf-8').replace('\r\n', '\n')
+    text = re.sub(r'(?m)^#include "([\w.]+)"$', lambda m: (path.parent/m[1]).read_bytes().decode('utf-8').replace('\r\n', '\n'), text)
+    (work/path.name).write_bytes(text.encode('utf-8'))
 config = evidence/'config.yml'
 config.write_text(vita3k.CONFIG.format(profile=profile.as_posix(), pipelines='false'), encoding='utf-8')
 done = work/'done.txt'

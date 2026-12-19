@@ -8,6 +8,11 @@
 // coordinate then picks the wrong texel or bilinear weight, and a vertex
 // colour comes in up to 0.25 levels low. NativeRes' GE shaders ask for the
 // same two options for the same reason.)
+//
+// A value that is used again is never compared with exactly 0 here, but with
+// something next to it. The compiler makes that comparison part of the value's
+// last instruction, and Vita3K 4691 then sets the condition and forgets the
+// result, so that what uses it next has the value without its last step.
 float3 blendTerm(float3 c, float3 f) {
     return sign(f)*floor((c*2+1)*(abs(f)*2+1)*(1.0/1024));
 }
@@ -25,18 +30,22 @@ float3 factor(float id, float3 other, float src, float dst, float3 fixedColor) {
 // `part` says how much of the texture the sampler has (xy), and whether it
 // is repeated here: a drawn buffer may hold less than the texture's size, and
 // a console refuses to repeat a texture whose rows have a stride.
-float2 wrapped(float2 uv, float4 part, float2 held) {
-    return lerp(uv-floor(uv),uv,held)*part.xy;
+// Vita3K 4691 does not stop a clamped one at its last texels where the buffer
+// goes on past them, so those coordinates end here too.
+float2 wrapped(float2 uv, float4 part, float2 held, float2 size) {
+    float2 at=lerp(uv-floor(uv),uv,held)*part.xy;
+    float2 edge=part.xy*0.5/size;
+    return part.w>0 ? clamp(at,edge,1-edge) : at;
 }
 float4 sampleLevel(sampler2D tex, float2 uv, float2 size, float filt, float4 part, float2 held) {
-    if (filt==0) return floor(tex2D<float4>(tex,wrapped(uv,part,held))*255+0.03125);
+    if (filt==0) return floor(tex2D<float4>(tex,wrapped(uv,part,held,size))*255+0.03125);
     float2 st=uv*size*16;
     float2 grid=(sign(st)*floor(abs(st))-8)*(1.0/16);
     float2 lo=(floor(grid)+0.5)/size;
     float2 hi=lo+1.0/size;
     float2 w=frac(grid);
-    lo=wrapped(lo,part,held);
-    hi=wrapped(hi,part,held);
+    lo=wrapped(lo,part,held,size);
+    hi=wrapped(hi,part,held,size);
     float4 a=tex2D<float4>(tex,lo);
     float4 b=tex2D<float4>(tex,float2(hi.x,lo.y));
     float4 c=tex2D<float4>(tex,float2(lo.x,hi.y));
@@ -86,7 +95,7 @@ float4 sampleGE(sampler2D tex, float2 uv, float4 size, float4 lod, float detail,
     // The sampler repeats a texture of its own itself.
     if (lod.z<=0) return sampleLevel(tex,uv,size.xy,nearer>1 ? size.w : mag,lod,max(held,1-lod.w));
     float2 base=float2(size.x,lod.y);
-    if (detail<=0) return atlasLevel(tex,uv,base,0,size.xy,held,mag);
+    if (detail<0.5) return atlasLevel(tex,uv,base,0,size.xy,held,mag);
     // A whole number of sixteenths: the GE's logarithm is one, and it never
     // rounds up, which makes the level it is taken from the next one up. Two
     // texels of 255 mixed by any other weight may come out as 254.
@@ -96,7 +105,7 @@ float4 sampleGE(sampler2D tex, float2 uv, float4 size, float4 lod, float detail,
     // Level n starts where all the levels above it end: h*(2 - 2^(1-n)).
     float4 first=atlasLevel(tex,uv,max(floor(base*exp2(-whole)),1),lod.y*(2-exp2(1-whole)),size.xy,held,size.w);
     float part=lod.w!=0 ? level-whole*16 : 0;
-    if (part==0) return first;
+    if (part<0.5) return first;
     float4 next=atlasLevel(tex,uv,max(floor(base*exp2(-whole-1)),1),lod.y*(2-exp2(-whole)),size.xy,held,size.w);
     return floor(lerp(first,next,part*(1.0/16)));
 }
@@ -114,6 +123,15 @@ float heldAlpha(float4 frame, float a) {
     if (frame.y<=0) return a;
     return frame.x==0 ? 255.0 : frame.x==1 ? (a>=128 ? 255.0 : 0.0) : frame.x==2 ? floor(a*(1.0/16))*17 : a;
 }
+// A fragment that is not drawn. In a program that writes depth it takes one
+// that the draw's test always rejects (gxm.c): a discard there becomes a depth
+// that is not written, which drops the fragment on a console and leaves it
+// with any depth in Vita3K 4691.
+#ifdef WRITE_DEPTH
+#define DROP gone=1
+#else
+#define DROP discard
+#endif
 __nativecolor __regformat unsigned char4 main(
     __regformat unsigned char4 target:FRAGCOLOR, float4 pos:WPOS,
     float2 uv:TEXCOORD0, float4 color:TEXCOORD1, float3 fog:TEXCOORD2,
@@ -126,13 +144,31 @@ __nativecolor __regformat unsigned char4 main(
     uniform float4 alphaOp, uniform float4 colorRef, uniform float4 colorMask,
     uniform float4 failOp, uniform float4 uvS0, uniform float4 uvS1,
     uniform float4 uvT0, uniform float4 uvT1, uniform float4 uvLod,
-    uniform float4 frame, uniform float4 scissor) : COLOR {
+    uniform float4 frame, uniform float4 uvQ0, uniform float4 uvQ1, uniform float4 scissor
+#ifdef WRITE_DEPTH
+    , uniform float4 depth0, uniform float4 depth1, out float depth:DEPTH
+#endif
+    ) : COLOR {
     // The pixel the fragment covers, from pixel_v.cg's varying (times w, like
     // the colour and the fog): WPOS does reach the shader, but a texture
     // coordinate derived from it comes out constant over the primitive.
-    float2 px=floor(pixelPos/fog.y);
-    // The GE's scissor, inclusive: GXM's region clip leaves whole tiles.
-    if (any(px<scissor.xy) || any(px>scissor.zw)) discard;
+    float2 at=pixelPos/fog.y;
+    float2 px=floor(at);
+    // The GE's depth is a whole number, stepped from pixel to pixel on a plane
+    // in fixed point (ge.rs depth_plane). Interpolated and left unrounded, two
+    // surfaces that share a plane are not at the same depth everywhere.
+#ifdef WRITE_DEPTH
+    float gone=0;
+    float2 from=px-float2(depth0.w,depth1.w);
+    float deep=depth0.x+depth0.y*from.x+depth0.z*from.y+floor((depth1.x+depth1.y*from.x+depth1.z*from.y)*(1.0/16384));
+    deep=(clamp(deep,0,65535)+1)*(1.0/131072);
+#endif
+    // The GE's scissor, inclusive: GXM's region clip leaves whole tiles. The
+    // fragment's centre is compared with the edges, which are always at least
+    // a quarter of a pixel away from it. Comparing whole pixels instead needs
+    // equal numbers to compare equal, and lost parts of the first row and
+    // column on Vita3K 4691.
+    if (any(at<scissor.xy-0.0625) || any(at>=scissor.zw+1.0625)) DROP;
     float4 src=floor(color*(255/fog.y)+0.01);
     float4 dst=(float4)target;
     // To blending and the stencil the alpha 565 lacks is 0 (ppsspp-ref
@@ -142,7 +178,10 @@ __nativecolor __regformat unsigned char4 main(
         // 1/q, where q is the screen-linear 1/w: w, less the third coordinate
         // a projective texgen gives.
         float over=fog.y;
-        if (texMode.w<0 || texMode.w>2.5) over=fog.z>0 ? fog.y/fog.z : 0;
+        if (texMode.w<0) over=fog.z>0 ? fog.y/fog.z : 0;
+        // The q the mip level comes from: one for each four pixels in a row,
+        // that of the second in the direction the GE walks the triangle.
+        float levelQ=1;
         float2 st=texMode.w<0 ? (over>0 ? uv/fog.z : float2(0.999984741,0.999984741)) : uv;
         if (texMode.w>0) {
             float sp=PLANE_AT(uvS0,uvS1,px);
@@ -151,25 +190,23 @@ __nativecolor __regformat unsigned char4 main(
                 // Through mode never divides: its q is the constant 1.
                 st=float2(sp,tp);
             } else {
+                // q has a plane of its own too, which w does not follow.
+                float q=PLANE_AT(uvQ0,uvQ1,px);
+                over=q>1e-30 ? 1/q : 0;
+                float2 of=float2(floor(px.x*0.25)*4+uvQ1.w,px.y);
+                levelQ=PLANE_AT(uvQ0,uvQ1,of);
                 // The GE divides s and t by q. Where q is not
                 // positive the GE samples the last texel, whatever s and t
                 // are (PPSSPP GE_NONPOSITIVE_Q_UV).
-                st=over>0 ? float2(sp,tp)*over : float2(0.999984741,0.999984741);
+                st=q>1e-30 ? float2(sp,tp)*over : float2(0.999984741,0.999984741);
             }
         }
-        // How much the GE's mip level grows from this pixel's 1/w, in 1/16
-        // levels: 16*log2(w), where w is this fragment's own. The GE takes
-        // q = 1/w apart instead, into its exponent and the top four bits of
-        // its mantissa (ppsspp-ref GEMath.h GELog16), which reads the
-        // mantissa linearly where log2 reads it logarithmically, so this
-        // runs up to 1.4 sixteenths of a level high. Correcting it needs a
-        // second value from the same log2, and this compiler answers any
-        // second value in a fragment's texture address path by evaluating
-        // the whole chain once per primitive instead of per pixel, which
-        // costs whole levels rather than a fraction of one: measured, and
-        // recorded in docs/validation.md with the probes it leaves failing.
-        float detail=uvLod.x+16*log2(max(over,1e-30));
-        float4 t=sampleGE(tex,st,sizeInfo,uvLod,detail,over*env.w);
+        // The GE's logarithm is the float's own bits: its exponent and the top
+        // four bits of its mantissa, in 1/16 (ppsspp-ref GEMath.h GELog16).
+        levelQ=max(levelQ,1e-30);
+        float whole=floor(log2(levelQ)+0.00001);
+        float detail=uvLod.x-whole*16-floor((levelQ*exp2(-whole)-1)*16);
+        float4 t=sampleGE(tex,st,sizeInfo,uvLod,detail,env.w/levelQ);
         float3 rgb;
         if (texMode.x<0.5) rgb=(src.rgb+1)*t.rgb;
         else if (texMode.x<1.5) rgb=texMode.y>0 ? (src.rgb+1)*(255-t.a)+(t.rgb+1)*t.a : t.rgb*256;
@@ -192,11 +229,18 @@ __nativecolor __regformat unsigned char4 main(
     // The alpha test applies whenever it is enabled; with it off the bounds
     // in test always pass, so no separate gate is needed (state.w is the
     // logic operation).
-    if ((a-test.x)*(test.y-a)*test.z<0) discard;
-    if (colorRef.a==1 || (colorRef.a==3 && !all(masked==(unsigned char3)colorRef.rgb)) ||
-        (colorRef.a==4 && all(masked==(unsigned char3)colorRef.rgb))) discard;
     float stencilPasses=(s-stencil.x)*(stencil.y-s)*stencil.z;
-    if (stencilPasses<0) {
+    // A fragment that fails the stencil test may change the stencil, but
+    // never the depth: alphaOp.w is 1 where failing changes nothing, and it is
+    // dropped.
+    if ((a-test.x)*(test.y-a)*test.z<0 || stencilPasses*alphaOp.w<-0.01) DROP;
+    if (colorRef.a==1 || (colorRef.a==3 && !all(masked==(unsigned char3)colorRef.rgb)) ||
+        (colorRef.a==4 && all(masked==(unsigned char3)colorRef.rgb))) DROP;
+#ifdef WRITE_DEPTH
+    // colorMask.w is a depth on the far side of every one the GE has.
+    depth=gone>0.5 ? colorMask.w : deep;
+#endif
+    if (stencilPasses<-0.01) {
         float result=dst.a;
         if (failOp.x==1) result=0;
         else if (failOp.x==2) result=failOp.y;

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // shacc: precise
-// A depth surface's values as the GE's 16 bits, the low byte in red and the
+// A depth surface's values (gxm.c `projection`) as the GE's 16 bits, the low byte in red and the
 // high byte in green, so that the CPU can read them back as pixels. Behind
 // nativeres_texture_v.cg.
 float4 main(float2 uv : TEXCOORD0, uniform sampler2D depth : TEXUNIT0) : COLOR {
-    float z = floor(tex2D<float>(depth, uv) * 65535.0 + 0.5);
+    float z = floor(tex2D<float>(depth, uv) * 131072.0 - 0.5);
     float high = floor(z / 256.0);
     return float4((z - high * 256.0) / 255.0, high / 255.0, 0.0, 1.0);
 }

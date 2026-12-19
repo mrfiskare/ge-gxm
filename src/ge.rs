@@ -43,7 +43,7 @@ pub struct Raster {
     filter: u32, texture_func: u32, fog_color: u32, shader: u32,
     alpha: [f32;4], fixed_a: u32, fixed_b: u32,
     planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4],
-    target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, pixel: [[f32;4];25],
+    target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, pixel: [[f32;4];29],
 }
 
 impl Raster {
@@ -51,7 +51,7 @@ impl Raster {
     /// written, nothing tested or mixed.
     fn load(target: &Surface, texels: *const u8, rows: u32) -> Self {
         let (width, height) = (target.stride, rows);
-        let mut pixel = [[0.0;4];25];
+        let mut pixel = [[0.0;4];29];
         pixel[0] = [width as f32, height as f32, 6.0, 0.0];
         pixel[1] = [3.0, 1.0, 1.0, 0.0];
         pixel[12] = [0.0, 0.5, -1.0, 0.0];
@@ -462,6 +462,9 @@ fn level_palette(ge: &GeState, desc: &nativeres_core::frame::TextureDescriptor, 
     }
 }
 
+/// The GE's depths are the whole numbers below this; a vertex has its own
+/// divided by it, which is exact, as it is in the shader.
+const DEPTHS: f32 = 65536.0;
 /// The least 1/w whose logarithm, the way the GE takes it, is at least this:
 /// nearer than that its level is above 0 and the texture minified.
 fn minified_below(base: i32) -> f32 {
@@ -730,7 +733,7 @@ impl Visitor<'_> {
         let float24 = nativeres_core::ge_state::float24;
         let vertex = Vertex {
             x: coordinate(0xf0, offset_x), y: coordinate(0xf1, offset_y),
-            z: (ge.used(0xf2) & 0xffff) as f32 / 65535.0,
+            z: (ge.used(0xf2) & 0xffff) as f32 / DEPTHS,
             rgba: (ge.used(0xf6) & 0xff_ffff) | (data & 0xff) << 24,
             u: float24(ge.used(0xf3)), v: float24(ge.used(0xf4)),
             w: float24(ge.used(0xf5)),
@@ -1341,7 +1344,11 @@ impl Visitor<'_> {
         let off_tile = |edge: u32, end: u32| edge < end && edge%32 != 0;
         let cut = (3..=5).contains(&prim) && (left%32 != 0 || top%32 != 0 ||
             off_tile(u32::from(right)+1, target.width) || off_tile(u32::from(bottom)+1, target.height));
-        let generic = generic || second || cut;
+        // The GE compares and keeps whole depths, rounded down from a plane of
+        // its own: only that program's depth is the GE's on a slope. Without
+        // the test it does not write depth either.
+        let deep = ge.used(0x23)!=0;
+        let generic = generic || second || cut || (3..=5).contains(&prim) && !clear && deep;
         let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
         let matrix=transform.as_ref().map(|_| {
             let m=&ge.matrices;
@@ -1363,7 +1370,7 @@ impl Visitor<'_> {
             let (Some(x),Some(y),Some(z))=(xy(c.x,0),xy(c.y,1),component(c.z,2)) else {
                 return Vertex { z:-1.0, ..Vertex::default() };
             };
-            Vertex {x,y,z:if ge.used(0x1c)==0 && !(0.0..65536.0).contains(&z) {-1.0} else {z.clamp(0.0,65535.0) as u32 as f32/65535.0},
+            Vertex {x,y,z:if ge.used(0x1c)==0 && !(0.0..65536.0).contains(&z) {-1.0} else {z.clamp(0.0,65535.0) as u32 as f32/DEPTHS},
                 rgba:c.color,u:c.u,v:c.v,w:c.w,fog:c.fog,q:1.0,specular:0}
         };
         // The buffer this draw samples, if it samples one the list has drawn
@@ -1418,7 +1425,7 @@ impl Visitor<'_> {
             texture_func:if textured {ge.used(0xc9)} else {0},fog_color:ge.used(0xcf),shader:if generic {3} else {shader as u32},
             alpha, fixed_a:ge.used(0xe0), fixed_b:ge.used(0xe1), planes:[[0.0;4];4], depth_fail:0, texture_serial:0,
             scissor:[left as u32,top as u32,right as u32,bottom as u32], target,
-            source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, pixel:[[0.0;4];25] };
+            source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, pixel:[[0.0;4];29] };
         if generic {
             let packed = |v:u32| [(v&255) as f32,((v>>8)&255) as f32,((v>>16)&255) as f32,0.0];
             raster.pixel[0] = [tw as f32,th as f32,
@@ -1555,7 +1562,9 @@ impl Visitor<'_> {
                 if let Some((parts,gradient))=sprite {
                     raster.pixel[1][3]=flag(&parts);
                     raster.pixel[19..23].copy_from_slice(&parts[..4]);
+                    raster.pixel[27..29].copy_from_slice(&parts[4..]);
                     (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient);
+                    [raster.pixel[25],raster.pixel[26]]=depth_plane(&v[..3]);
                     let code=(self.draw)(self.user,v.as_ptr(),v.len() as u32,&raster);
                     return if code==0 { Ok(()) } else { Err(if code<0 {code} else {-5}) };
                 }
@@ -1564,7 +1573,9 @@ impl Visitor<'_> {
                     let (parts,gradient)=tri_uv_planes(tri,tw,th,through).unwrap_or(([[0.0;4];6],0.0));
                     raster.pixel[1][3]=flag(&parts);
                     raster.pixel[19..23].copy_from_slice(&parts[..4]);
+                    raster.pixel[27..29].copy_from_slice(&parts[4..]);
                     (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient);
+                    [raster.pixel[25],raster.pixel[26]]=depth_plane(tri);
                     let code=(self.draw)(self.user,tri.as_ptr(),3,&raster);
                     if code!=0 { return Err(if code<0 {code} else {-5}); }
                 }
@@ -1585,8 +1596,20 @@ impl Visitor<'_> {
                 return Ok(());
             }
             stage.set(5);
-            let code = (self.draw)(self.user, v.as_ptr(), v.len() as u32, &raster);
-            if code == 0 { Ok(()) } else { Err(if code < 0 { code } else { -5 }) }
+            // Triangles at one depth go together; a sloping one has a plane.
+            let mut rest = v;
+            while !rest.is_empty() {
+                let mut n = rest.len();
+                if generic && (raster.depth_test|raster.depth_write) != 0 {
+                    let level = |t: &[Vertex]| t.iter().all(|v| v.z == rest[0].z);
+                    n = 3*rest.chunks_exact(3).take_while(|t| level(t)).count().max(1);
+                    [raster.pixel[25],raster.pixel[26]] = depth_plane(&rest[..3]);
+                }
+                let code = (self.draw)(self.user, rest.as_ptr(), n as u32, &raster);
+                if code != 0 { return Err(if code < 0 { code } else { -5 }) }
+                rest = &rest[n..];
+            }
+            Ok(())
         };
         stage.set(2);
         let carried = *self.carried;
@@ -1677,7 +1700,7 @@ impl Visitor<'_> {
             // the vertex holds, which is what the GE keeps of it
             // (ppsspp-ref TransformUnit::ReadVertex, (u16)pos[2]).
             Ok((Vertex { x: subpixel(x), y: subpixel(y),
-                z: ((z as i64 as u32) & 0xffff) as f32 / 65535.0,
+                z: ((z as i64 as u32) & 0xffff) as f32 / DEPTHS,
                         rgba: color, w:1.0,fog:1.0,q:1.0,specular:0,
                         u: if textured { u/tw as f32 } else { u },
                         v: if textured { v/th as f32 } else { v } },
@@ -1692,12 +1715,13 @@ impl Visitor<'_> {
         let mut batch = [Vertex::default(); 192];
         let mut n = 0;
         let z_range=|z:f32| {
-            let depth=(z*65535.0+0.5) as u32;
+            let depth=(z*DEPTHS) as u32;
             through || (ge.used(0xd6)..=ge.used(0xd7)).contains(&depth)
         };
-        // The depth range in the same units as a vertex's depth.
-        let (low,high)=(ge.used(0xd6).min(65535) as f32/65535.0,
-            ge.used(0xd7).min(65535) as f32/65535.0);
+        // The depth range in the same units as a vertex's depth. A fragment's
+        // is a whole number, rounded down: up to the next one it is in range.
+        let (low,high)=(ge.used(0xd6).min(65535) as f32/DEPTHS,
+            (ge.used(0xd7).min(65535) as f32+255.0/256.0)/DEPTHS);
         let viewport = near_cut::Viewport {
             centre:[0x45,0x46].map(|op| nativeres_core::ge_state::float24(ge.used(op))),
             scale:[0x42,0x43].map(|op| nativeres_core::ge_state::float24(ge.used(op))),
@@ -1763,7 +1787,7 @@ impl Visitor<'_> {
                                 let distance=16*(cross as i64*16+8-minor)+((slope(-16*delta)*walk)>>14);
                                 rgba=(rgba&0xffffff)|(((128-distance.abs()).max(0) as u32)<<24);
                             }
-                            let z=mix((a.z*65535.0+0.5) as i64,(b.z*65535.0+0.5) as i64).clamp(0,65535) as f32/65535.0;
+                            let z=mix((a.z*DEPTHS) as i64,(b.z*DEPTHS) as i64).clamp(0,65535) as f32/DEPTHS;
                             // A texture coordinate walks the line with the
                             // same gradient the colour and the depth do: the
                             // fraction of the way along, as that gradient
@@ -1929,8 +1953,7 @@ fn fixed_plane(x:&[i64;3],y:&[i64;3],value:&[f64;3],post:f64)->Option<([[f32;4];
         ky=(sign*ny*q as i128)>>(e+2);
         let mut order=[0usize,1,2];
         order.sort_unstable_by_key(|&i|(y[i],x[i]));
-        let [t,m,b]=order;
-        let right=y[t]!=y[m] && y[m]!=y[b] && (x[b]-x[t])*(y[m]-y[t])>(y[b]-y[t])*(x[m]-x[t]);
+        let right=walks_left(x,y);
         anchor=order.into_iter().min_by_key(|&i|(if right {-x[i]} else {x[i]},y[i]))?;
     }
     if kx==0 && ky==0 {
@@ -1968,6 +1991,15 @@ fn vertex_stq(v:&Vertex,through:bool,scale:(f32,f32))->Option<(f64,f64,f64)> {
     Some((of(v.u,scale.0),of(v.v,scale.1),if v.q==1.0 {r} else {of(v.q,1.0)}))
 }
 
+/// Whether the GE walks a triangle's rows from the right: the long edge is
+/// that side (PPSSPP ComputePlane).
+fn walks_left(x:&[i64;3],y:&[i64;3])->bool {
+    let mut order=[0usize,1,2];
+    order.sort_unstable_by_key(|&i|(y[i],x[i]));
+    let [t,m,b]=order;
+    y[t]!=y[m] && y[m]!=y[b] && (x[b]-x[t])*(y[m]-y[t])>(y[b]-y[t])*(x[m]-x[t])
+}
+
 // A triangle's planes. Through mode keeps texel coordinates in the plane and
 // divides afterwards, which sets the plane's own quantum; the decoder has
 // already normalized the coordinates, so they go back to texels first.
@@ -1980,7 +2012,9 @@ fn tri_uv_planes(tri:&[Vertex],tw:u32,th:u32,through:bool)->Option<([[f32;4];6],
     let after=|n:u32| if through {1.0/f64::from(n.max(1))} else {1.0};
     let (ps,gs)=fixed_plane(&x,&y,&s,after(tw))?;
     let (pt,gt)=fixed_plane(&x,&y,&t,after(th))?;
-    let (pq,_)=fixed_plane(&x,&y,&q,1.0)?;
+    let (mut pq,_)=fixed_plane(&x,&y,&q,1.0)?;
+    // Which of four pixels in a row gives them all their mip level.
+    pq[1][3]=if walks_left(&x,&y) {2.0} else {1.0};
     // Through mode's planes already hold texels; the others hold normalized
     // coordinates, which the texture's size turns into texels.
     let (fs,ft)=if through {(1.0,1.0)} else {(f64::from(tw.max(1)),f64::from(th.max(1)))};
@@ -2013,7 +2047,8 @@ fn sprite_uv_planes(a:&Vertex,b:&Vertex,through:bool,tw:u32,th:u32)->Option<([[f
     }
     let (ps,gs)=fixed_plane(&cx,&cy,&s,1.0)?;
     let (pt,gt)=fixed_plane(&cx,&cy,&t,1.0)?;
-    let (pq,_)=fixed_plane(&cx,&cy,&q,1.0)?;
+    let (mut pq,_)=fixed_plane(&cx,&cy,&q,1.0)?;
+    pq[1][3]=1.0;
     Some(([ps[0],ps[1],pt[0],pt[1],pq[0],pq[1]],
         (gs*f64::from(tw.max(1))).max(gt*f64::from(th.max(1))) as f32))
 }
@@ -2021,6 +2056,35 @@ fn sprite_uv_planes(a:&Vertex,b:&Vertex,through:bool,tw:u32,th:u32)->Option<([[f
 // Translated from PPSSPP GPU/Software/Rasterizer.cpp ComputePlane. The GE
 // walks from the right only when the long edge is on that side. A different
 // anchor changes low bits even with identical setup gradients.
+/// A triangle's depth as the GE steps it: whole numbers, rounded down from a
+/// plane with 14 bits of fraction through one vertex (PPSSPP ComputePlane, from
+/// gpu/probe exp36-41). Whole steps per pixel from a pixel near the triangle,
+/// and what is left of them in 1/16384, so that both are exact in the shader;
+/// that pixel's column and row come last in each.
+fn depth_plane(v:&[Vertex])->[[f32;4];2] {
+    let z=[0,1,2].map(|i| (v[i].z*DEPTHS) as i64);
+    let flat=[[z[0] as f32,0.0,0.0,0.0],[0.0;4]];
+    if z[0]==z[1] && z[0]==z[2] { return flat }
+    let x=[0,1,2].map(|i| line::subpixel(v[i].x));
+    let y=[0,1,2].map(|i| line::subpixel(v[i].y));
+    let det=(x[1]-x[0])*(y[2]-y[0])-(x[2]-x[0])*(y[1]-y[0]);
+    if det==0 { return flat }
+    let (q,e)=ge_math::setup_recip(det.unsigned_abs());
+    let gradient=|n:i64| (i128::from(n*det.signum())*i128::from(q)>>(e+2)) as i64;
+    let kx=gradient((z[1]-z[0])*(y[2]-y[0])-(z[2]-z[0])*(y[1]-y[0]));
+    let ky=gradient((z[2]-z[0])*(x[1]-x[0])-(z[1]-z[0])*(x[2]-x[0]));
+    let mut order=[0usize,1,2];
+    order.sort_unstable_by_key(|&i|(y[i],x[i]));
+    let right=walks_left(&x,&y);
+    let mut k=order[0];
+    for i in order { if (if right {-x[i]} else {x[i]},y[i]) < (if right {-x[k]} else {x[k]},y[k]) { k=i; } }
+    let near=|c:[i64;3]| (c[0].min(c[1]).min(c[2])>>4).max(0);
+    let (column,row)=(near(x),near(y));
+    let base=(z[k]<<14)+kx*(column*16+8-x[k])+ky*(row*16+8-y[k]);
+    let whole=|v:i64| (v>>14) as f32;
+    let part=|v:i64| (v&16383) as f32;
+    [[whole(base),whole(kx*16),whole(ky*16),column as f32],[part(base),part(kx*16),part(ky*16),row as f32]]
+}
 fn color_planes(v:[Vertex;3],fog:bool)->Option<[[f32;4];4]> {
     let x=v.map(|v|line::subpixel(v.x));
     let y=v.map(|v|line::subpixel(v.y));
@@ -2480,6 +2544,39 @@ mod tests {
         assert!(seen[0] != 0 && seen[..3].iter().all(|&p| p == seen[0]) && seen[3] == seen[4] && seen[3] != seen[0], "{seen:?}");
     }
 
+    /// The depth the shader makes of a plane is the one the GE's integers give
+    /// at every pixel, whichever way the triangle lies.
+    #[test]
+    fn depth_planes_are_the_ge_s() {
+        let mut seed = 7u32;
+        let mut next = |n: u32| { seed ^= seed<<13; seed ^= seed>>17; seed ^= seed<<5; seed%n };
+        for _ in 0..3000 {
+            let v = [0;3].map(|_| Vertex { x: next(480*16) as f32/16.0, y: next(272*16) as f32/16.0, z: next(65536) as f32/DEPTHS, ..Vertex::default() });
+            let [x,y,z] = [v.map(|v| (v.x*16.0) as i128), v.map(|v| (v.y*16.0) as i128), v.map(|v| (v.z*65536.0) as i128)];
+            let det = (x[1]-x[0])*(y[2]-y[0])-(x[2]-x[0])*(y[1]-y[0]);
+            // The slivers between two pixels are steeper than a float holds.
+            if det.abs() < 4096 { continue }
+            let [p0,p1] = depth_plane(&v);
+            for _ in 0..8 {
+                // A pixel inside it.
+                let (a,b) = (next(1000) as f32/1000.0, next(1000) as f32/1000.0);
+                let (a,b) = if a+b > 1.0 { (1.0-a,1.0-b) } else { (a,b) };
+                let px = (v[0].x+(v[1].x-v[0].x)*a+(v[2].x-v[0].x)*b).floor();
+                let py = (v[0].y+(v[1].y-v[0].y)*a+(v[2].y-v[0].y)*b).floor();
+                let (dx,dy) = (px-p0[3], py-p1[3]);
+                let shader = p0[0]+p0[1]*dx+p0[2]*dy+((p1[0]+p1[1]*dx+p1[2]*dy)/16384.0).floor();
+                let (sx,sy) = (px as i128*16+8, py as i128*16+8);
+                let exact = z[0] as f64 + (((z[1]-z[0])*(y[2]-y[0])-(z[2]-z[0])*(y[1]-y[0]))*(sx-x[0])
+                    + ((z[2]-z[0])*(x[1]-x[0])-(z[1]-z[0])*(x[2]-x[0]))*(sy-y[0])) as f64/det as f64;
+                // The GE's reciprocal has 17 bits.
+                assert!((shader as f64-exact).abs() < 4.0, "{v:?} {px},{py}: {shader} for {exact}");
+            }
+        }
+        // Along whole steps it is exact: 64 depths over 256 pixels.
+        let v = [(0.0,0.0,1000.0),(256.0,0.0,1064.0),(0.0,64.0,1000.0)].map(|(x,y,z)| Vertex { x, y, z: z/DEPTHS, ..Vertex::default() });
+        assert_eq!(depth_plane(&v), [[1000.0,0.0,0.0,0.0],[2048.0,4096.0,0.0,0.0]]);
+    }
+
     /// The shader compares 1/w with one number where the GE subtracts two
     /// logarithms: they agree for any 1/w, next to each step included.
     #[test]
@@ -2645,7 +2742,7 @@ mod tests {
         assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
         assert_eq!(r.run(&mut ge, 0, 100), 0);
         assert_eq!(r.draws.len(), 3);
-        assert!(r.draws.iter().all(|v| v.z == 1.0));
+        assert!(r.draws.iter().all(|v| v.z == 65535.0/DEPTHS));
     }
 
     /// The GE keeps only the bits of a register it has a use for, and games
@@ -2727,7 +2824,7 @@ mod tests {
         assert_eq!(r.draws.len(), 6);
         assert_eq!((r.draws[0].x, r.draws[0].y), (14.0, 11.0));
         assert_eq!((r.draws[4].x, r.draws[4].y), (31.0, 21.0));
-        assert!(r.draws.iter().all(|v| v.rgba == 0xff00_ff00 && v.z == 31.0/65535.0));
+        assert!(r.draws.iter().all(|v| v.rgba == 0xff00_ff00 && v.z == 31.0/DEPTHS));
     }
 
     #[test]

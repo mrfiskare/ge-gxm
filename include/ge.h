@@ -39,7 +39,8 @@ typedef struct {
      * inverted and only stencil written. */
     uint32_t depth_fail;
     /* Counts decodes of the texture this draw samples, so a backend can tell
-     * the same decoded texels from new ones at the same address. Every field
+     * the same decoded texels from new ones at the same address; 0 says
+     * nothing about them. Every field
      * above `pixel` describes state a backend sets once per change; `pixel`
      * holds the per-primitive uniforms. */
     uint32_t texture_serial;
@@ -61,9 +62,12 @@ typedef struct {
      * string of immediate vertices: never 0, which a draw that only brings a
      * buffer's pixels in from memory has. */
     uint32_t primitive;
-    float pixel[25][4];
+    /* The last four are the planes of the triangle's depth and of its q, each
+     * in whole steps and what is left of them. */
+    float pixel[29][4];
 } GeRaster;
-/* A draw is a triangle list. Vertex positions are in PSP pixels; Z is [0,1].
+/* A draw is a triangle list. Vertex positions are in PSP pixels; Z is the GE's
+ * 16-bit depth over 65536.
  * Callback storage expires on return. Return zero on success or a negative error. */
 typedef int (*GeDraw)(void *, const GeVertex *, uint32_t, const GeRaster *);
 typedef const uint8_t *(*GeRead)(void *, uint32_t address, uint32_t bytes);

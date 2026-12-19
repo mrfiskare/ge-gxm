@@ -652,7 +652,7 @@ mod tests {
         if r.depth_write != 0 {
             let depth = s.depth.entry(r.target.depth).or_insert_with(|| vec![0; 1024*512]);
             for q in v.chunks_exact(6) { for y in q[0].y as u32..q[4].y as u32 { for x in q[0].x as u32..q[4].x as u32 {
-                depth[(y*1024+x) as usize] = (q[0].z*65535.0+0.5) as u32;
+                depth[(y*1024+x) as usize] = (q[0].z*65536.0) as u32;
             } } }
         }
         if r.color_write == 0 { return 0 }
