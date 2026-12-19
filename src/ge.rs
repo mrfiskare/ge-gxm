@@ -1925,6 +1925,25 @@ impl Visitor<'_> {
                     let area = (b.x-a.x)*(last.y-a.y)-(b.y-a.y)*(last.x-a.x);
                     if area==0.0 || (area>0.0)!=(ge.used(0x9b)!=0) { continue; }
                 }
+                // Very tall, flat triangles use one or two integer runs per
+                // visible row. This is the exceptional GE edge rule, not a
+                // general CPU rasterizer; ordinary triangles still go to GXM.
+                if !textured && !fog && !second && a.z==b.z && a.z==last.z &&
+                    (flat || a.rgba==b.rgba && a.rgba==last.rgba) {
+                    if let Some(tall) = TallEdges::of([a,b,last]) {
+                        for y in top..=bottom {
+                            for (x0,x1) in tall.runs(y.into(),left.into(),right.into()) {
+                                if x0>=x1 { continue; }
+                                let at=|x:i64,y:u16| Vertex {x:x as f32,y:y as f32,rgba:if flat {c.rgba} else {a.rgba},..a};
+                                let (p,q,r,s)=(at(x0,y),at(x1,y),at(x0,y+1),at(x1,y+1));
+                                if n+6>batch.len() { submit(&batch[..n],None)?; n=0; }
+                                batch[n..n+6].copy_from_slice(&[p,q,r,q,s,r]);
+                                n+=6;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 for (to,v) in batch[n..n+3].iter_mut().zip([a,b,last]) {
                     *to = if flat { Vertex { rgba:c.rgba, specular:c.specular, ..v } } else { v };
                 }
@@ -1938,6 +1957,57 @@ impl Visitor<'_> {
             submit(&batch[..n],None)?;
         }
         Ok(0)
+    }
+}
+
+/// PPSSPP Software/Rasterizer.cpp: exp131–135, the PSP's long edge
+/// evaluates the outside pixel of each four-wide span at the other end.
+struct TallEdges { eq: [(i64,i64,i64);3], snap: Option<usize> }
+impl TallEdges {
+    fn of(v: [Vertex;3]) -> Option<Self> {
+        let mut p=v.map(|v| (line::subpixel(v.x),line::subpixel(v.y)));
+        let min=(0..3).min_by_key(|&i| p[i].1).unwrap();
+        let max=(0..3).max_by_key(|&i| (p[i].1,-p[i].0)).unwrap();
+        let height=p[max].1-p[min].1;
+        // GXM's long-edge stepping loses precision on physical Vita even
+        // before the PSP's four-pixel rule activates. Keep its usual fast
+        // triangle path for the rest, including all ordinary screen draws.
+        if height<=2048*16 { return None }
+        let area=(p[1].0-p[0].0)*(p[2].1-p[0].1)-(p[1].1-p[0].1)*(p[2].0-p[0].0);
+        if area==0 { return None }
+        let third=3-min-max;
+        if area<0 { p.swap(1,2); }
+        let long=if area<0 && third!=0 {3-third} else {third};
+        let eq=core::array::from_fn(|i| {
+            let (a,b)=(p[(i+1)%3],p[(i+2)%3]);
+            let (dx,dy)=(b.0-a.0,b.1-a.1);
+            let bias=if dy<0 || dy==0 && dx>0 {0} else {1};
+            (-16*dy,16*dx,dx*(8-a.1)-dy*(8-a.0)-bias)
+        });
+        Some(Self {eq,snap:(3*height>1<<17).then_some(long)})
+    }
+
+    fn runs(&self, y:i64, left:i64, right:i64) -> [(i64,i64);2] {
+        let interval=|a:i64,b:i64,c:i64| {
+            let v=b*y+c;
+            if a>0 { (-(v.div_euclid(a)),i64::MAX) }
+            else if a<0 { (i64::MIN,v.div_euclid(-a)) }
+            else if v<0 { (1,0) }
+            else { (i64::MIN,i64::MAX) }
+        };
+        let (mut lo,mut hi)=(left,right);
+        for (i,(a,b,c)) in self.eq.into_iter().enumerate() {
+            if self.snap==Some(i) { continue }
+            let (l,h)=interval(a,b,c);
+            lo=lo.max(l); hi=hi.min(h);
+        }
+        if lo>hi { return [(0,0);2] }
+        let Some(long)=self.snap else { return [(lo,hi+1),(0,0)] };
+        let (a,b,c)=self.eq[long];
+        let (l,h)=interval(a,b,c);
+        let x=if a>0 {l&!3} else {h|3};
+        let extra=if a!=0 && x>=lo && x<=hi && !(l..=h).contains(&x) { (x,x+1) } else {(0,0)};
+        [(lo.max(l),hi.min(h)+1),extra]
     }
 }
 
@@ -2384,6 +2454,19 @@ mod tests {
             assert_eq!(r.draws.len(), 8*6);
             assert!(r.draws.iter().all(|v| v.rgba == (expected_alpha<<24)|0x123456));
         }
+    }
+
+    #[test]
+    fn tall_flat_edge_adds_only_the_outer_pixel_of_the_span() {
+        let p=|x,y| Vertex{x,y,..Vertex::default()};
+        let tall=TallEdges::of([p(2.0,-1600.0),p(12.0,12.0),p(2.0,1600.0)]).unwrap();
+        assert_eq!(tall.runs(12,0,20),[(2,12),(0,1)]);
+        assert_eq!(tall.runs(12,1,20),[(2,12),(0,0)]);
+        let right=TallEdges::of([p(9.0,-1600.0),p(0.0,12.0),p(9.0,1600.0)]).unwrap();
+        assert_eq!(right.runs(12,0,20),[(0,9),(11,12)]);
+        let regular=TallEdges::of([p(2.0,-1200.0),p(12.0,12.0),p(2.0,1200.0)]).unwrap();
+        assert_eq!(regular.runs(12,0,20),[(2,12),(0,0)]);
+        assert!(TallEdges::of([p(2.0,0.0),p(12.0,12.0),p(2.0,272.0)]).is_none());
     }
 
     /// The GE draws a sprite whose corners differ in fog as two halves, each
