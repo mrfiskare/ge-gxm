@@ -3448,8 +3448,19 @@ mod tests {
         extern "C" fn read(p: *mut c_void, address: u32, n: u32) -> *const u8 { write(p, address, n) }
         extern "C" fn write(p: *mut c_void, address: u32, n: u32) -> *mut u8 {
             let r = unsafe { &mut *p.cast::<Replay>() };
-            let (from, at) = if address >= 0x0800_0000 { (&mut r.memory, address-0x0800_0000) } else { (&mut r.vram, address & 0x1f_ffff) };
-            from.get_mut(at as usize..(at+n) as usize).map_or(core::ptr::null_mut(), |s| s.as_mut_ptr())
+            let bytes = if address >= BASE {
+                let at = address - BASE;
+                at.checked_add(n).and_then(|end| r.memory.get_mut(at as usize..end as usize))
+            } else if address & 0x3f80_0000 == 0x0400_0000 {
+                let at = address & 0x1f_ffff;
+                at.checked_add(n).and_then(|end| r.vram.get_mut(at as usize..end as usize))
+            } else {
+                None
+            };
+            bytes.map_or_else(|| {
+                eprintln!("UNMAPPED {address:08x}+{n:#x} after {} draws", r.draws);
+                core::ptr::null_mut()
+            }, |s| s.as_mut_ptr())
         }
         // TRACE=first-last prints those draws.
         extern "C" fn draw(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
@@ -3510,15 +3521,25 @@ mod tests {
             for entry in table.chunks_exact(24).map(Some).chain([None]) {
                 let w = |i: usize| entry.map_or(0, |e| u32::from_le_bytes(e[4*i..4*i+4].try_into().unwrap()));
                 if rc < 0 { break }
-                let stall = if entry.is_some() { BASE+4*w(0) } else { 0 };
+                let stall = if entry.is_some() { BASE+w(0) } else { 0 };
                 loop {
                     rc = unsafe { ge_run_buffers(&mut ge, stall, 2_000_000, Some(read), Some(write), &BUFFERS, Some(draw), user) };
                     if rc != 2 { break }
                 }
                 if entry.is_none() || rc != 1 { break }
                 let (to, size, pitch, rows, from) = (w(1), w(2), w(3), w(4), w(5));
+                if size == 0 && from == 0xffff_fe00 {
+                    assert_eq!(unsafe { ge_address_translation(&mut ge, to) }, 0);
+                    continue;
+                }
+                if rows > 1 && pitch != size {
+                    assert_eq!(unsafe { ge_sync(&mut ge, 0x0400_0000 + to, (rows-1)*pitch+size, 0,
+                        Some(read), Some(write), &BUFFERS, user) }, 0);
+                }
                 for row in 0..rows {
-                    let out = write(user, to+row*pitch, size);
+                    let at = 0x0400_0000 + to + row*pitch;
+                    assert_eq!(unsafe { ge_sync(&mut ge, at, size, 1, Some(read), Some(write), &BUFFERS, user) }, 0);
+                    let out = write(user, at, size);
                     assert!(!out.is_null());
                     let out = unsafe { slice::from_raw_parts_mut(out, size as usize) };
                     // One byte, all over.

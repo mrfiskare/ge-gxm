@@ -57,6 +57,18 @@ def fault_command(word):
     return dict(word=f'0x{word:08X}', opcode=f'0x{opcode:02X}', name=GE_COMMANDS.get(opcode, 'unknown'))
 
 
+def colour_verdict(entry, compared, has_picture, has_reference):
+    if entry.get('crashed'):
+        return dict(outcome='crashed')
+    if entry['rc'] != 0:
+        return dict(outcome='refused')
+    if not has_picture:
+        return dict(outcome='crashed', evidence_error='successful return without a complete colour capture')
+    if not has_reference:
+        return dict(outcome='no reference')
+    return compared
+
+
 def digest(*paths):
     h = hashlib.sha256()
     for path in paths:
@@ -259,26 +271,27 @@ class Run:
     def report(self):
         tools = str((self.args.ppsspp/'Tools').resolve(strict=True))
         judged = [name for name in self.names if self.results.get(name, {}).get('rc') == 0]
+        pictures = {name for name in judged if (self.home/'pictures'/f'{name}.png').is_file()}
+        colour_refs = {name for name in self.names if (self.collection/'ref'/f'{name}-psp.png').is_file()}
+        depth_refs = {name for name in self.names if (self.collection/'ref'/f'{name}-psp-depth.bin').is_file()}
         tasks = {name: (str(self.home/'pictures'/f'{name}.png'), str(self.collection/'ref'/f'{name}-psp.png'), tools)
-            for name in judged if (self.collection/'ref'/f'{name}-psp.png').is_file()}
+            for name in judged if name in pictures and name in colour_refs}
         with ProcessPoolExecutor(self.args.workers) as pool:
             verdicts = dict(zip(tasks, pool.map(judge, tasks.values(), chunksize=8)))
         tasks = {name: (str(self.home/'depth'/f'{name}.npz'), str(self.collection/'ref'/f'{name}-psp-depth.bin')) for name in judged
-            if (self.home/'depth'/f'{name}.npz').is_file() and (self.collection/'ref'/f'{name}-psp-depth.bin').is_file()}
+            if name in depth_refs and (self.home/'depth'/f'{name}.npz').is_file()}
         with ProcessPoolExecutor(self.args.workers) as pool:
             depths = dict(zip(tasks, pool.map(judge_depth, tasks.values(), chunksize=8)))
         out = []
         for name in self.names:
             entry = self.results.get(name)
-            if not entry:
-                continue
-            if entry.get('crashed'):
-                verdict = dict(outcome='crashed')
-            elif entry['rc'] != 0:
-                verdict = dict(outcome='refused')
+            if entry is None:
+                entry, verdict = dict(name=name), dict(outcome='pending')
             else:
-                verdict = verdicts.get(name, dict(outcome='no reference'))
-            out.append({**entry, **verdict, **depths.get(name, dict(depth_outcome='not compared'))})
+                verdict = colour_verdict(entry, verdicts.get(name), name in pictures, name in colour_refs)
+            reason = ('reference missing' if name not in depth_refs else
+                      'capture missing' if entry.get('rc') == 0 else 'replay incomplete')
+            out.append({**entry, **verdict, **depths.get(name, dict(depth_outcome='not compared', depth_reason=reason))})
         totals = Counter(entry['outcome'] for entry in out)
         failures = [json.loads(line) for line in self.lost.read_text(encoding='utf-8').splitlines()] if self.lost.is_file() else []
         names = set(self.names)
@@ -286,11 +299,13 @@ class Run:
         alone = {f['name'] for f in failures if f['alone'] and f['name'] in names}
         summary = dict(self.about, vita3k=f'{vita3k.BUILD}-{vita3k.COMMIT}' if self.args.platform == 'Vita3K' else None, dumps=len(self.names),
             totals={kind: totals[kind] for kind in ('exact', 'close', 'wrong', 'refused', 'crashed', 'no reference')},
+            pending=totals['pending'], reference_counts=dict(colour=len(colour_refs), depth=len(depth_refs)),
             depth={kind: sum(entry['depth_outcome'] == kind for entry in out) for kind in ('exact', 'within one', 'different', 'not compared')},
             batch_failures=dict(lost_in_a_batch=len(in_batches), recovered_alone=len(in_batches - alone), lost_alone=len(alone)))
         (self.home/'report.json').write_text(json.dumps(dict(summary, results=out), indent=1), encoding='utf-8')
         print(json.dumps(summary, indent=1))
         print(f'Report: {self.home/"report.json"}')
+        return totals['pending'] == 0
 
 
 def main():
@@ -336,7 +351,8 @@ def main():
         for name in unfinished:
             run.save(name, dict(rc=None, crashed=True))
         run.names = [name for name, _ in jobs]
-    run.report()
+    if not run.report():
+        sys.exit('Incomplete replay journal; pending dumps were not counted as passes or failures')
 
 
 if __name__ == '__main__':
