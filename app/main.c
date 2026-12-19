@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "buffers loaded in turn", "triangles past every edge", "stencil in every format"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "buffers loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -590,6 +590,35 @@ static void fixture(unsigned mode) {
             cmd(0x04, 6 << 16 | 2);
         }
     }
+    if (mode==126) {
+        /* Three mip levels of one opaque colour on a floor that runs away
+         * from the eye, so that every mix of two of them is drawn: each is
+         * that colour still, as opaque as before (an alpha test asks). */
+        static const float one[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        static const float away[] = {1,0,0,0, 0,1,0,0, 0,0,0.5f,1, 0,0,0,0};
+        static const float corner[6][3] = {{80,60,1}, {336,60,1}, {80,220,3}, {336,60,1}, {336,220,3}, {80,220,3}};
+        for (unsigned i=0;i<64;i++) ram[TEXELS/4+i]=0xff000000|GREEN;
+        cmd(0x3a, 0); for (unsigned i=0; i<12; ++i) cmd_float(0x3b, one[i + i/3]);
+        cmd(0x3c, 0); for (unsigned i=0; i<12; ++i) cmd_float(0x3d, one[i + i/3]);
+        cmd(0x3e, 0); for (unsigned i=0; i<16; ++i) cmd_float(0x3f, away[i]);
+        cmd_float(0x42, 256); cmd_float(0x43, 256); cmd_float(0x44, 65280);
+        cmd_float(0x45, 0); cmd_float(0x46, 0); cmd_float(0x47, 0);
+        cmd_float(0x48, 1); cmd_float(0x49, 1); cmd_float(0x4a, 0); cmd_float(0x4b, 0);
+        cmd(0x4c, 0); cmd(0x4d, 0); cmd(0x1c, 1);
+        for (unsigned level=0; level<3; ++level) {
+            cmd(0xa0+level, TEXELS); cmd(0xa8+level, 0x080008); cmd(0xb8+level, 0x0303 - level*0x0101);
+        }
+        cmd(0xc2, 0x020000); cmd(0xc3, 3); cmd(0xc6, 0x0107); cmd(0xc7, 0); cmd(0xc8, 0x020002);
+        cmd_float(0xd0, 1); cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
+        cmd(0x22, 1); cmd(0xdb, 0xffff02);
+        cmd(0x12, 0x180 | 0x1c | 3); cmd(0x01, cursor*4);
+        for (unsigned i=0; i<6; ++i) {
+            float w = corner[i][2], uv[2] = {(corner[i][0]-80)/256, (corner[i][1]-60)/160};
+            memcpy(ram + cursor, uv, sizeof(uv)); cursor += 2;
+            vertex_float(corner[i][0]/256*w, corner[i][1]/256*w, w, 0xffffffff);
+        }
+        cmd(0x04, 3 << 16 | 6);
+    }
     if (mode==85) {
         /* A rectangle whose depth runs across it, with a depth range that
          * keeps its middle: the GE draws only the fragments inside the
@@ -782,6 +811,7 @@ static uint8_t *guest_write(void *p, uint32_t address, uint32_t size);
  * that belong between its draws, read from the file as the list gets there. */
 typedef struct { uint32_t magic, memory, rows, words, writes, blobs, address, display; } Recorded;
 typedef struct { uint32_t at, to, size, pitch, rows, from; } Write;
+#define TRANSLATION 0xfffffe00u
 static struct { SceUID file; SceOff table, blobs; uint32_t count, done, blob_bytes; Write next; int loaded, error; } feed;
 
 static int feed_load(void) {
@@ -794,6 +824,8 @@ static int feed_load(void) {
 }
 static Ge *feeds;
 static int feed_write(const Write *w) {
+    /* No bytes: the address translation the GE has from here on. */
+    if (!w->size && w->from == TRANSLATION) return ge_address_translation(feeds, w->to) ? -61 : 0;
     if (!w->rows || w->to > sizeof(vram_memory) ||
         (uint64_t)w->to + (uint64_t)(w->rows-1)*w->pitch + w->size > sizeof(vram_memory)) return -61;
     if (w->size) {
@@ -1175,6 +1207,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==123) return x>=64 && x<320 && y>=64 && y<192 ? RED : BLUE;
     if (mode==124) return GREEN;
     if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? GREEN : BLUE;
+    if (mode==126) return x>=80 && x<336 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==114) return x>=80 && x<336 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==85) return x>=144 && x<272 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==113 && x>=64 && x<320 && y>=64 && y<192) {

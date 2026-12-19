@@ -318,11 +318,15 @@ impl Textures {
         let (sources, count) = &mut self.sources;
         if let Some(source) = sources.get_mut(*count) { *source = (address,len); *count += 1; }
         let in_vram=address<0x0800_0000;
+        let layout=vram.layout(address);
         let mut done=0u32;
         while done<len {
             let at=if in_vram {0x0400_0000 | (address+done)&0x1f_ffff} else {address+done};
             let end=if in_vram {0x0420_0000} else {0x0c00_0000};
-            let part=(len-done).min(end-at);
+            let (at,part)=match layout {
+                Some(_) => (vram.place(address & !0x1f_ffff | at & 0x1f_ffff),(len-done).min(32-at%32)),
+                None => (at,(len-done).min(end-at)),
+            };
             if part==0 { return Err(-3); }
             let src=(host.read)(host.user,at,part);
             if src.is_null() { return Err(-3); }
@@ -439,7 +443,8 @@ impl PspMemory for Memory {
 
 /// One end of a block transfer: where its rows start, how far apart they are,
 /// and the memory they address, which for VRAM wraps at its 2 MiB mirrors.
-struct Side { origin: u32, offset: u32, pitch: u32, span: u32, wrap: bool }
+/// `shown` is the address itself, whose mirror may shuffle what it shows.
+struct Side { origin: u32, offset: u32, pitch: u32, span: u32, wrap: bool, shown: u32 }
 
 /// The drawn buffer a texture is, when its texels are that buffer's pixels as
 /// they are: the buffer, the row and column the texture starts at, and its
@@ -451,7 +456,8 @@ fn frame_texture(ge: &GeState, vram: &Vram) -> Option<(usize,Surface,u32,u32,u32
     // Swizzled texels and smaller levels are read from memory.
     if ge.used(0xc2)&1 != 0 || ge.used(0xc2)>>16 != 0 && ge.used(0xc6)&4 != 0 { return None }
     let address = physical((ge.used(0xa0)&0xff_fff0) | (ge.used(0xa8)&0xf_0000)<<8);
-    if address & 0x3f80_0000 != 0x0400_0000 { return None }
+    // Through a mirror that shuffles it, no row of a buffer is a texture's.
+    if address & 0x3f80_0000 != 0x0400_0000 || vram.layout(address).is_some() { return None }
     let size = ge.used(0xb8);
     let (w,h) = (1u32<<(size&15), 1u32<<(size>>8));
     // The GE reads no texel past the 512th of a row or a column: a larger
@@ -1015,9 +1021,9 @@ impl Visitor<'_> {
             let stride_reg = ge.used(stride);
             let stride = match stride_reg & 0x7f8 { n if n <= 1024 => n, _ => 0 };
             let base = physical((ge.used(base) & !15) | (stride_reg & 0xff0000) << 8);
-            // VRAM answers to four 2 MiB mirrors, which with the GE's address
-            // translation left off are the same memory: a transfer addressing
-            // one of them reads or writes at that offset into VRAM and carries
+            // VRAM answers to four 2 MiB mirrors, two of which show it in
+            // another order (vram.rs): a transfer addressing
+            // one of them reads or writes at that offset into it and carries
             // on from its start where it runs off the end (pspautotests
             // tests/gpu/transfer/mirrors.cpp, including its straddling cases,
             // and transfer/invalid.cpp, which shows a transfer reaching past
@@ -1031,12 +1037,19 @@ impl Visitor<'_> {
             let pos = ge.used(pos);
             let (x, y) = (pos & 1023, pos >> 10);
             let pitch = stride*bpp;
-            let side = Side { origin, offset: offset + (x + y*stride)*bpp, pitch, span, wrap };
+            let side = Side { origin, offset: offset + (x + y*stride)*bpp, pitch, span, wrap, shown: base };
             if !wrap && side.offset + (rows - 1)*pitch + width > span { return Err(-3); }
             Ok(side)
         };
         let (src, dst) = (side(0xb2, 0xb3, 0xeb)?, side(0xb4, 0xb5, 0xec)?);
         let write = self.write.ok_or(-2)?;
+        // One that starts in a plain mirror may run on into the next.
+        let shuffled = |s: &Side| s.wrap && {
+            let first = (s.shown & 0x60_0000) + s.offset;
+            let last = first + (rows-1)*s.pitch + width-1;
+            first & 0x20_0000 != 0 || first>>21 != last>>21
+        };
+        if shuffled(&src) || shuffled(&dst) { return self.shuffled_transfer(&src,&dst,width,rows); }
         // What a drawn buffer holds of the source goes back to memory first,
         // and what the transfer writes is memory's from then on.
         self.vram.clean(&self.host, src.at(0), (rows-1)*src.pitch + width)?;
@@ -1075,6 +1088,41 @@ impl Visitor<'_> {
                 let d = write(self.user, dst.at(drow + done), n);
                 if d.is_null() { return Err(-3); }
                 unsafe { core::ptr::copy_nonoverlapping(scratch.as_ptr(), d, n as usize); }
+                done += n;
+            }
+        }
+        Ok(())
+    }
+
+    /// A transfer with an end in a mirror that shuffles what it shows, 32
+    /// aligned bytes at a time (ppsspp-ref SoftGpu.cpp CopyBlockTransfer).
+    fn shuffled_transfer(&mut self, src: &Side, dst: &Side, width: u32, rows: u32) -> Result<(), i32> {
+        let write = self.write.ok_or(-2)?;
+        let mut line = [0u8; 4096];
+        let run = |side: &Side, vram: &Vram, at: u32| {
+            let at = side.offset + at;
+            let place = if side.wrap { vram.place(0x0400_0000 | ((side.shown & 0x60_0000) + at) & 0x7f_ffff) } else { side.origin + at };
+            (if side.wrap { 0x0400_0000 | place & 0x1f_ffff } else { place }, 32 - at%32)
+        };
+        for row in 0..rows {
+            let mut done = 0;
+            while done < width {
+                let (at, room) = run(src, self.vram, row*src.pitch + done);
+                let n = room.min(width-done);
+                self.vram.clean(&self.host, at, n)?;
+                let s = (self.read)(self.user, at, n);
+                if s.is_null() { return Err(-3); }
+                unsafe { core::ptr::copy_nonoverlapping(s, line.as_mut_ptr().add(done as usize), n as usize); }
+                done += n;
+            }
+            done = 0;
+            while done < width {
+                let (at, room) = run(dst, self.vram, row*dst.pitch + done);
+                let n = room.min(width-done);
+                self.vram.release(&self.host, at, n)?;
+                let d = write(self.user, at, n);
+                if d.is_null() { return Err(-3); }
+                unsafe { core::ptr::copy_nonoverlapping(line.as_ptr().add(done as usize), d, n as usize); }
                 done += n;
             }
         }
@@ -1393,6 +1441,16 @@ impl Visitor<'_> {
                 ((ge_math::floor(reach[2]) as i32).saturating_add(1)).min(right as i32+1),((ge_math::floor(reach[3]) as i32).saturating_add(1)).min(bottom as i32+1)];
             if reach[0]>=reach[2] || reach[1]>=reach[3] { return Ok(()) }
             vram.claim(&host,into,reach.map(|v| v as u32),true)?;
+            // Past the buffer's last row or column the texture goes on with
+            // whatever memory holds there, another buffer included.
+            let frame_source = frame_source.filter(|&(_,_,_,w,h)| {
+                let wrap = ge.used(0xc7);
+                let past = |size: u32, held: u32, clamped: bool, of: &dyn Fn(&Vertex)->f32| held < size && {
+                    let (low,high) = v.iter().map(of).fold((f32::MAX,f32::MIN),|(l,h),t| (l.min(t),h.max(t)));
+                    high*size as f32 > held as f32 || !clamped && low < 0.0
+                };
+                !past(tw,w,wrap&1!=0,&|v| v.u/v.q) && !past(th,h,wrap&0x100!=0,&|v| v.v/v.q)
+            });
             if textured {
                 stage.set(4);
                 match frame_source {
@@ -1403,9 +1461,11 @@ impl Visitor<'_> {
                         (raster.texture_width,raster.texture_height,raster.texture_levels,raster.texture)=
                             (w,h,1,core::ptr::null());
                         raster.texture_serial=0;
+                        (raster.pixel[0][0],raster.pixel[0][1])=(tw as f32,th as f32);
                     }
                     None => {
                         let levels;
+                        raster.source=Surface::default();
                         (raster.texture_width,raster.texture_height,levels,raster.texture) =
                             textures.decode(ge,vram,&host)?;
                         raster.texture_levels=levels;
@@ -1949,6 +2009,12 @@ pub unsafe extern "C" fn ge_run(ge: *mut Ge, stall: u32, budget: u32, read: Opti
 #[no_mangle]
 pub unsafe extern "C" fn ge_run_memory(ge: *mut Ge, stall: u32, budget: u32, read: Option<Read>, write: Option<Write>, draw: Option<Draw>, user: *mut c_void) -> i32 {
     ge_run_buffers(ge, stall, budget, read, write, core::ptr::null(), draw, user)
+}
+
+/// What sceGeEdramSetAddrTranslation sets.
+#[no_mangle]
+pub unsafe extern "C" fn ge_address_translation(ge: *mut Ge, translation: u32) -> i32 {
+    ge.as_mut().map_or(-1, |ge| ge.vram.translate(translation).err().unwrap_or(0))
 }
 
 /// Makes guest memory ready for something other than the list to read these
@@ -2605,9 +2671,9 @@ mod tests {
     /// `tests/gpu/transfer/mirrors.cpp` from `pspautotests`, whose recorded
     /// PSP results are in `mirrors.expected`: with the GE's address
     /// translation off, a transfer addressing any of VRAM's four 2 MiB
-    /// mirrors reaches the same memory, and one that starts near a mirror's
-    /// end carries on from VRAM's start, exactly as the CPU sees it through
-    /// the next mirror. The recorded run reports only that the destination
+    /// mirrors reaches what the CPU sees at those addresses, and one that
+    /// starts near a mirror's end carries on into the next. Two of them show
+    /// memory 0x600 bytes out of order even then (edramswizzle.expected). The recorded run reports only that the destination
     /// matched the source read that way; this fills VRAM so a misplaced wrap
     /// cannot pass, and checks the whole 16 KiB the GE copied.
     #[test]
@@ -2632,6 +2698,13 @@ mod tests {
         ] {
             let mut r = Rig::vram(0x20_0000);
             let mut ge = Ge::new();
+            assert_eq!(unsafe { ge_address_translation(&mut ge, 0) }, 0);
+            // Where the byte the CPU reads at an offset into the mirrors is.
+            let seen = |at: u32| (match at>>21 & 3 {
+                1 => at ^ 0x600,
+                3 => (at & !0x600 | (at & 0x200)<<1 | (at & 0x400)>>1) ^ 0x600,
+                _ => at,
+            } & 0x1f_ffff) as usize;
             let (mem1, mem2) = (0x0400_0000 + from, 0x0400_0000 + to);
             let word = |cmd: u32, addr: u32| (cmd<<24) | (addr & 0x00ff_ffff);
             let wide = |cmd: u32, addr: u32| (cmd<<24) | ((addr & 0xff00_0000)>>8) | 512;
@@ -2639,12 +2712,11 @@ mod tests {
             r.words((LIST - 0x0400_0000) as usize, &[word(0xb2, mem1), wide(0xb3, mem1), 0xeb00_0000,
                 word(0xb4, mem2), wide(0xb5, mem2), 0xec00_0000,
                 0xee00_0000 | (15<<10) | 511, 0xea00_0000, 0x0f00_0000, 0x0c00_0000]);
-            let (one, two) = ((from & 0x1f_ffff) as usize, (to & 0x1f_ffff) as usize);
-            for i in 0..0x4000 { r.ram[(two + i) & 0x1f_ffff] = 0xff; }
-            let want: Vec<u8> = (0..0x4000).map(|i| r.ram[(one + i) & 0x1f_ffff]).collect();
+            for i in 0..0x4000 { r.ram[seen(to + i)] = 0xff; }
+            let want: Vec<u8> = (0..0x4000).map(|i| r.ram[seen(from + i)]).collect();
             assert_eq!(unsafe { ge_start(&mut ge, LIST) }, 0);
             assert_eq!(r.run(&mut ge, 0, 100), 0, "{name}");
-            let got: Vec<u8> = (0..0x4000).map(|i| r.ram[(two + i) & 0x1f_ffff]).collect();
+            let got: Vec<u8> = (0..0x4000).map(|i| r.ram[seen(to + i)]).collect();
             assert_eq!(got, want, "{name}");
         }
     }

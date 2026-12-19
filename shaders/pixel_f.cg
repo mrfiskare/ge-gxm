@@ -86,7 +86,10 @@ float4 sampleGE(sampler2D tex, float2 uv, float4 size, float4 lod, float detail)
     float mag=code-held.x*2;
     float2 base=float2(size.x,lod.y);
     if (detail<=0) return atlasLevel(tex,uv,base,0,size.xy,held,mag);
-    float level=min(detail,lod.z);
+    // A whole number of sixteenths: the GE's logarithm is one, and it never
+    // rounds up, which makes the level it is taken from the next one up. Two
+    // texels of 255 mixed by any other weight may come out as 254.
+    float level=ceil(min(detail,lod.z)-0.01);
     if (lod.w==0) level+=8;
     float whole=floor(level*(1.0/16));
     // Level n starts where all the levels above it end: h*(2 - 2^(1-n)).

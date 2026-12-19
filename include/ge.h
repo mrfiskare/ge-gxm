@@ -104,6 +104,11 @@ int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const
  * GE drew them; with `writing`, the caller may change them, and later draws
  * see the change. */
 int ge_sync(Ge *, uint32_t address, uint32_t bytes, int writing, GeRead, GeWrite, const GeBuffers *, void *);
+/* What sceGeEdramSetAddrTranslation sets: 0 or 0x200 to 0x1000, 0x400 until
+ * this is called. It decides how the mirrors at 0x04200000 and 0x04600000
+ * shuffle video memory, for textures, transfers and ge_sync. The callbacks
+ * are always given the plain address of the bytes themselves. */
+int ge_address_translation(Ge *, uint32_t translation);
 uint32_t ge_fault(const Ge *); /* failing command word or bad address */
 uint32_t ge_stage(const Ge *); /* diagnostic stage, not an implementation status */
 /* Whether submission accepts this command word: for replaying a recorded

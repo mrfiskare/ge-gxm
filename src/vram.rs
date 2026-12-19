@@ -26,6 +26,39 @@ const NEWER: u8 = 0x80;
 /// The most rows asked of the backend at once.
 const STORE_ROWS: u32 = 512;
 
+/// How video memory looks through its second and fourth mirror, the ones at
+/// 0x04200000 and 0x04600000: each shows depth buffers in order, which the GE
+/// stores shuffled, for a 16-bit and a 32-bit color buffer in turn. A byte at
+/// an offset into the mirror is the one at `stored` of it, and 32 aligned
+/// bytes stay together (pspautotests tests/gpu/ge/edramswizzle.cpp, recorded
+/// on a PSP; ppsspp-ref GPU/Common/DepthSwizzle.h).
+#[derive(Clone,Copy)]
+pub(crate) struct Layout { turned: u32, by: u32, flipped: u32 }
+impl Layout {
+    const RUN: u32 = 32;
+    /// For one value of sceGeEdramSetAddrTranslation: 0 or 0x200 to 0x1000.
+    const fn new(translation: u32, wide: bool) -> Self {
+        if translation == 0 { return Self { turned: if wide {0x600} else {0}, by: 1, flipped: 0x600 } }
+        let bits = translation.ilog2()-5;
+        Self { turned: if wide {translation-32} else {0}, by: bits-1, flipped: translation<<3 | 0x40 }
+    }
+    const fn stored(&self, offset: u32) -> u32 {
+        let turned = offset & self.turned;
+        ((offset & !self.turned) | (turned<<1 | turned>>self.by) & self.turned) ^ self.flipped
+    }
+    /// The runs of these bytes: where each is and how long.
+    fn runs(self, address: u32, bytes: u32) -> impl Iterator<Item=(u32,u32)> {
+        let start = address & (VRAM-1);
+        let mut done = 0;
+        core::iter::from_fn(move || {
+            let at = start+done;
+            let size = (Self::RUN - at%Self::RUN).min(bytes-done);
+            done += size;
+            (size != 0).then(|| (0x0400_0000 | self.stored(at & (VRAM-1)), size))
+        })
+    }
+}
+
 /// What a backend does for this, as `GeBuffers` in the C interface.
 #[repr(C)]
 #[derive(Clone,Copy)]
@@ -66,6 +99,8 @@ pub(crate) struct Vram {
     clock: u32,
     /// Counts the times a block was taken from a buffer.
     epoch: u32,
+    /// What sceGeEdramSetAddrTranslation last set.
+    translation: u32,
 }
 
 impl Surface {
@@ -100,7 +135,22 @@ fn decode(format: u32, v: u32) -> u32 {
 }
 
 impl Vram {
-    pub(crate) const fn new() -> Self { Self { owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1 } }
+    pub(crate) const fn new() -> Self { Self { owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1, translation: 0x400 } }
+
+    pub(crate) fn translate(&mut self, translation: u32) -> Result<(),i32> {
+        if !matches!(translation, 0 | 0x200 | 0x400 | 0x800 | 0x1000) { return Err(-1) }
+        self.translation = translation;
+        Ok(())
+    }
+    /// The layout this address shows video memory in, if not as it is.
+    pub(crate) fn layout(&self, address: u32) -> Option<Layout> {
+        (address & 0x3fa0_0000 == 0x0420_0000).then(|| Layout::new(self.translation, address & 0x40_0000 != 0))
+    }
+    /// Where the bytes at an address are, up to the end of their 32 aligned
+    /// ones.
+    pub(crate) fn place(&self, address: u32) -> u32 {
+        self.layout(address).map_or(address, |l| 0x0400_0000 | l.stored(address & (VRAM-1)))
+    }
 
     /// The blocks these bytes touch, from an offset into video memory.
     fn blocks(offset: u32, bytes: u32) -> core::ops::Range<usize> {
@@ -243,6 +293,10 @@ impl Vram {
     /// there: what a block holds beside them is written back first.
     pub(crate) fn release(&mut self, host: &Host, address: u32, bytes: u32) -> Result<(),i32> {
         if bytes == 0 { return Ok(()) }
+        if let Some(layout) = self.layout(address) {
+            for (at, size) in layout.runs(address, bytes) { self.release(host, at, size)?; }
+            return Ok(())
+        }
         let (first, last) = (address & !(BLOCK-1), (address+bytes-1) & !(BLOCK-1));
         if first != address || first == last && (address+bytes)%BLOCK != 0 { self.clean(host, first, BLOCK)?; }
         if last != first && (address+bytes)%BLOCK != 0 { self.clean(host, last, BLOCK)?; }
@@ -257,6 +311,7 @@ impl Vram {
     /// Whether a buffer holds anything newer than guest memory here.
     pub(crate) fn newer(&self, address: u32, bytes: u32) -> bool {
         if address & 0x3f80_0000 != 0x0400_0000 || bytes == 0 { return false }
+        if let Some(layout) = self.layout(address) { return layout.runs(address, bytes).any(|(at, size)| self.newer(at, size)) }
         let offset = address & (VRAM-1);
         let bytes = bytes.min(VRAM);
         let drawn = |range: core::ops::Range<usize>| self.owner[range].iter().any(|o| o & NEWER != 0);
@@ -267,6 +322,10 @@ impl Vram {
         mut f: impl FnMut(&mut Self, core::ops::Range<usize>) -> Result<(),i32>) -> Result<(),i32> {
         // A read of anything else has nothing to do with video memory.
         if address & 0x3f80_0000 != 0x0400_0000 || bytes == 0 { return Ok(()) }
+        if let Some(layout) = self.layout(address) {
+            for (at, size) in layout.runs(address, bytes) { f(self, Self::blocks(at & (VRAM-1), size))?; }
+            return Ok(())
+        }
         let offset = address & (VRAM-1);
         let bytes = bytes.min(VRAM);
         f(self, Self::blocks(offset, bytes))?;
@@ -536,6 +595,65 @@ mod tests {
             .buffer(0x100000, 512, 3).texture([0,0,64,64], 0x0401_0000, 1024, 0, 0x606), &mut screen);
         // 0xf808 is red 8, green 0, blue 31 and 0x8010 red 16, green 0, blue 16.
         assert_eq!((screen.word(0x100000), screen.word(0x100004)), (0xffff_0042, 0xff84_0084));
+    }
+    /// The layouts recorded on a PSP (edramswizzle.expected, and its checks of
+    /// the second mirror under every translation).
+    #[test]
+    fn the_mirrors_show_the_layouts_a_psp_has() {
+        for (translation, flipped) in [(0,0x600), (0x200,0x1040), (0x400,0x2040), (0x800,0x4040), (0x1000,0x8040)] {
+            let layout = Layout::new(translation, false);
+            for at in (0..VRAM).step_by(4) { assert_eq!(layout.stored(at), at^flipped); }
+            // Either mirror shows every byte once.
+            let wide = Layout::new(translation, true);
+            let mut seen = vec![false; (VRAM/4) as usize];
+            for at in (0..VRAM).step_by(4) { assert!(!core::mem::replace(&mut seen[(wide.stored(at)/4) as usize], true)); }
+        }
+        let wide = Layout::new(0, true);
+        assert_eq!([0x000,0x200,0x400,0x600].map(|at| wide.stored(at)), [0x600,0x200,0x400,0x000]);
+        assert_eq!((wide.stored(0x3171e), Layout::new(0x400,false).stored(0x88000)), (0x3111e, 0x8a040));
+    }
+    #[test]
+    fn a_texture_in_a_mirror_is_read_in_its_layout() {
+        for (mirror, wide) in [(0x20_0000u32, false), (0x60_0000, true)] {
+            let mut screen = Screen::new();
+            let layout = Layout::new(0x400, wide);
+            for at in (0..0x8000u32).step_by(4) {
+                let to = layout.stored(0x10000+at) as usize;
+                screen.vram[to..to+4].copy_from_slice(&(0xff00_0000|at).to_le_bytes());
+            }
+            show(List::new().buffer(0x100000, 512, 3).texture([0,0,64,32], 0x0401_0000+mirror, 256, 3, 0x806), &mut screen);
+            for (x, y) in [(0,0), (8,0), (63,0), (17,5), (63,31)] {
+                assert_eq!(screen.word(0x100000 + (y*512+x)*4), 0xff00_0000 | ((y*256+x)*4) as u32, "{mirror:x} at {x},{y}");
+            }
+        }
+    }
+    /// What a list drew reaches a read through a mirror, and a transfer into
+    /// one lands where the mirror shows it.
+    #[test]
+    fn drawn_pixels_and_transfers_go_through_the_mirrors() {
+        let mut screen = Screen::new();
+        let layout = Layout::new(0x400, true);
+        let mut list = List::new();
+        list.buffer(0x10000, 256, 3).rect([0,0,256,16], 0xff112233).rect([8,0,16,1], 0xff445566);
+        // Eight pixels, one run, from the plain address into the fourth mirror.
+        list.words.extend([0xb2010020, 0xb3040100, 0xb4630000, 0xb5040100, 0xeb000000, 0xec000000, 0xee000007, 0xea000001]);
+        show(&mut list, &mut screen);
+        assert_eq!(screen.word(layout.stored(0x30000) as usize), 0xff445566);
+        assert_eq!(screen.word(0x30000), 0);
+    }
+    #[test]
+    fn a_texture_goes_on_into_the_buffer_below() {
+        let mut screen = Screen::new();
+        // Two buffers of 272 rows, the second right after the first, and a
+        // texture of 512 rows over both of them.
+        show(List::new().buffer(0x10000, 256, 3).rect([0,0,256,272], 0xff0000ff)
+            .buffer(0x54000, 256, 3).rect([0,0,256,240], 0xff00ff00)
+            .buffer(0x100000, 512, 3).texture([0,0,16,272], 0x0401_0000, 256, 3, 0x908)
+            .texture([16,0,32,272], 0x0403_0000, 256, 3, 0x908), &mut screen);
+        let at = |x: usize, y: usize| screen.word(0x100000 + (y*512+x)*4);
+        assert_eq!((at(0,0), at(0,271)), (0xff00_00ff, 0xff00_00ff));
+        // Starting at row 128, the first buffer ends 144 rows down.
+        assert_eq!((at(16,0), at(16,143), at(16,144), at(16,271)), (0xff00_00ff, 0xff00_00ff, 0xff00_ff00, 0xff00_ff00));
     }
     #[test]
     fn a_buffer_read_as_it_is_never_goes_through_memory() {
