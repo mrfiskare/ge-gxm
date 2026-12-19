@@ -62,6 +62,10 @@ typedef struct {
      * string of immediate vertices: never 0, which a draw that only brings a
      * buffer's pixels in from memory has. */
     uint32_t primitive;
+    /* Nonzero TEXFLUSH generation when a self-sampled source buffer fits
+     * within the GE's 8 KiB texture cache and stays cached across primitives
+     * until TEXFLUSH (0xcb); 0 otherwise. */
+    uint32_t texture_flush;
     /* The last eight are the planes of the triangle's depth and of its q, each
      * in whole steps and what is left of them, the size of every mip level,
      * and the triangle's three edges. */

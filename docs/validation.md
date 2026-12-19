@@ -1,6 +1,32 @@
 # Validation
 
-## Measured results
+## Latest targeted validation
+
+The self-sampling change retains a snapshot of a drawn buffer for a matching texture that fits
+in 8 KiB until `TEXFLUSH` or replacement. The new fixture tests additive draws before and after
+`TEXFLUSH` at both resolutions. The Vita build passed 67 Rust host tests, six Python tooling
+tests, and the 288-case GXM suite on both official Vita3K 4691 (`8041ef142`, Vulkan) and a
+physical Vita. The console logged `DONE rc=0 cleanup=0`; Vita3K exited uncleanly after reporting
+the passing suite. The tested `eboot.bin` SHA-256 was
+`c3e6bcc03d33c121300f2efa29f42971b786578dfb385224d2c3290ac780bcd3`.
+
+- **Vita3K, six `20002 UCES01225` smoke captures:** against the VRAM depth-loading build,
+  mean colour error fell from 2.30–6.82 to 0.12–0.29, and the number of differing pixels fell
+  from 41,289–75,110 to 11,666–21,202. All six still exceed the colour threshold; depth was exact.
+- **Physical Vita, three targeted captures:** `20002 UCES01225_0001` went from 42,434 to 12,171
+  differing pixels and from 343 to 17 failing blocks. It remains `wrong`, with five differing
+  depth pixels both before and after. Burnout Dominator and Daxter remained `close` with
+  unchanged colour and depth difference counts.
+- **Vita3K, 26 other targeted captures:** Jak and Daxter: The Lost Frontier (`NPUG98755_0001`)
+  improved from `wrong` to `close`. The other 25 colour classifications and all depth
+  classifications were unchanged. Call of Duty (`11573`) exceeded the default 90-second
+  replay budget in the first runs and completed in the 180-second rerun (about 109 seconds
+  in the guest log, versus 78 seconds in the recorded baseline). The cause of the timing
+  difference has not been isolated.
+
+The complete 1,166-dump corpus and the 107 exact-colour probes were not rerun for this change.
+
+## Historical full-run results
 
 Every emulator run below used the official Vita3K build 4691 (`8041ef142`),
 pinned in `tools/vita3k.py`, with its Vulkan backend on an isolated

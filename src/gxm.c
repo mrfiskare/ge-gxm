@@ -52,7 +52,7 @@ struct GeGxm {
     /* The last copy of a buffer made for draws that sample the buffer they
      * draw into: of which, and the parts of the buffer drawn over since, by
      * the primitive under way and by those before it. */
-    struct { int valid; GeSurface of; uint32_t primitive; float drawn[4], now[4]; } aside;
+    struct { int valid; GeSurface of; uint32_t primitive, cached_flush, row, column, width, height; float drawn[4], now[4]; } aside;
     /* What the context already holds, so a draw sets only what it changes.
      * `held` is 0 before the first draw of a scene: a scene starts with
      * nothing known, and a reserved uniform buffer has to be filled, so the
@@ -409,6 +409,7 @@ static int copy_aside(GeGxm *g, const GeSurface *of) {
     int rc = end(g);
     if (rc) return rc;
     g->aside.valid = 0;
+    g->aside.cached_flush = 0;
     Color *to = surfaces_shade(&g->surfaces, of);
     const Color *from = surfaces_color(&g->surfaces, of);
     if (!to || !from) return -25;
@@ -488,7 +489,7 @@ int ge_gxm_depth(GeGxm *g, uint32_t address, uint32_t stride, const uint32_t **v
 int ge_gxm_begin(GeGxm *g, unsigned s) {
     if (!g || (s != 1 && s != 2)) return -1;
     int rc = end(g);
-    if (g->scale != s) surfaces_forget_all(&g->surfaces);
+    if (g->scale != s) { surfaces_forget_all(&g->surfaces); g->aside.valid = 0; g->aside.cached_flush = 0; }
     g->scale = g->surfaces.scale = s;
     memset(&g->first, 0, sizeof g->first);
     return rc;
@@ -503,6 +504,8 @@ int ge_gxm_pixels(GeGxm *g, unsigned width, unsigned height, const uint32_t **pi
 void ge_gxm_forget(GeGxm *g) {
     if (!g) return;
     end(g);
+    g->aside.valid = 0;
+    g->aside.cached_flush = 0;
     surfaces_forget_all(&g->surfaces);
 }
 
@@ -530,7 +533,7 @@ static void forget(void *p, const GeSurface *what) {
     /* A scene still drawing into it would be drawing into another's pixels. */
     if (g->open && g->target.address == what->address && g->target.stride == what->stride
         && g->target.format == what->format) end(g);
-    if (same_buffer(&g->aside.of, what)) g->aside.valid = 0;
+    if (same_buffer(&g->aside.of, what)) { g->aside.valid = 0; g->aside.cached_flush = 0; }
     surfaces_forget(&g->surfaces, what);
 }
 static int depth_rows(void *p, const GeSurface *of, uint32_t rows, const uint32_t **values, uint32_t *pitch) {
@@ -616,24 +619,46 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (r->source.address && same_buffer(&r->source, &r->target)) {
         float part[4];
         const float *drawn = g->aside.drawn;
-        sampled(vertices, count, r, part);
+        /* A new cached snapshot must be current for the whole texture, not
+         * just the texels reached by this primitive. Writes outside the
+         * texture do not require a new copy. */
+        if (r->texture_flush) {
+            part[0] = r->source_column; part[1] = r->source_row;
+            part[2] = part[0] + r->texture_width; part[3] = part[1] + r->texture_height;
+        } else sampled(vertices, count, r, part);
         /* Within a primitive the copy stays as it is, as the GE's texture
          * cache does: only what earlier ones have drawn since calls for a new
-         * one. A mesh may sample its buffer ten thousand times. */
+         * one. A mesh may sample its buffer ten thousand times. A source that
+         * fits in the 8 KiB cache also stays until TEXFLUSH (0xcb). */
+        int cached = r->texture_flush && g->aside.cached_flush == r->texture_flush
+            && g->aside.row == r->source_row && g->aside.column == r->source_column
+            && g->aside.width == r->texture_width && g->aside.height == r->texture_height;
+        int clean = part[0] >= drawn[2] || part[2] <= drawn[0] || part[1] >= drawn[3] || part[3] <= drawn[1];
         int usable = g->aside.valid && g->surfaces.shade.bytes && same_buffer(&g->aside.of, &r->target)
-            && g->aside.of.height >= r->source.height && (part[0] >= drawn[2] || part[2] <= drawn[0] || part[1] >= drawn[3] || part[3] <= drawn[1]);
+            && g->aside.of.height >= r->source.height && (cached || clean);
         if (!usable) {
             /* All of it: this draw may cover fewer rows than it samples. */
             int rc = copy_aside(g, &r->source);
             if (!rc) rc = begin(g, &r->target);
             if (rc) return rc;
         }
+        if (r->texture_flush) {
+            g->aside.cached_flush = r->texture_flush;
+            g->aside.row = r->source_row;
+            g->aside.column = r->source_column;
+            g->aside.width = r->texture_width;
+            g->aside.height = r->texture_height;
+        } else {
+            g->aside.cached_flush = 0;
+        }
         aside = &g->surfaces.shade;
+    } else if (textured) {
+        g->aside.cached_flush = 0;
     }
     if (g->aside.valid && same_buffer(&g->aside.of, &r->target) && r->color_write) {
         float part[4];
         /* Pixels brought in from memory were never in the copy. */
-        if (!r->primitive) g->aside.valid = 0;
+        if (!r->primitive) { g->aside.valid = 0; g->aside.cached_flush = 0; }
         covered(vertices, count, r, part);
         join(g->aside.now, part);
     }

@@ -43,7 +43,7 @@ pub struct Raster {
     filter: u32, texture_func: u32, fog_color: u32, shader: u32,
     alpha: [f32;4], fixed_a: u32, fixed_b: u32,
     planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4],
-    target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, pixel: [[f32;4];33],
+    target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, texture_flush: u32, pixel: [[f32;4];33],
 }
 
 impl Raster {
@@ -66,7 +66,7 @@ impl Raster {
             filter: 0, texture_func: 0x103, fog_color: 0, shader: 3, alpha: pixel[13], fixed_a: 0, fixed_b: 0,
             planes: [[0.0;4];4], depth_fail: 0, texture_serial: 0,
             scissor: [0, 0, target.stride-1, target.height-1], target: *target, source: Surface::NONE,
-            source_row: 0, source_column: 0, primitive: 0, pixel }
+            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, pixel }
     }
     /// Draws 16-bit GE depth values packed in the low two bytes of each texel
     /// into the target's depth buffer without touching colour.
@@ -77,7 +77,7 @@ impl Raster {
             filter: 0, texture_func: 0, fog_color: 0, shader: 4, alpha: [0.0;4], fixed_a: 0, fixed_b: 0,
             planes: [[0.0;4];4], depth_fail: 0, texture_serial: 0,
             scissor: [0, 0, target.stride-1, target.height-1], target: *target, source: Surface::NONE,
-            source_row: 0, source_column: 0, primitive: 0, pixel: [[0.0;4];33] }
+            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, pixel: [[0.0;4];33] }
     }
 }
 /// How many bits each channel of a buffer of this format keeps, for the
@@ -93,6 +93,9 @@ type Draw = extern "C" fn(*mut c_void, *const Vertex, u32, *const Raster) -> i32
 struct Textures {
     /// Counts primitives, for the backend.
     primitive: u32,
+    /// Counts TEXFLUSH commands, so the backend knows when a cached
+    /// self-sampled texture (<= 8 KiB) must be refreshed.
+    flush: u32,
     palette: [u32; 512],
     pixels: *mut u32,
     capacity: usize,
@@ -129,10 +132,10 @@ impl Decoded {
 struct TextureCacheLine { address:u32, stamp:u32, valid:u128, bytes:[u8;128] }
 impl TextureCacheLine { const EMPTY:Self=Self{address:u32::MAX,stamp:0,valid:0,bytes:[0;128]}; }
 impl Textures {
-    const fn new() -> Self { Self { primitive: 0, palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
+    const fn new() -> Self { Self { primitive: 0, flush: 1, palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
         raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],tick:0,serial:0,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0) } }
 
-    fn flush(&mut self) { self.cache.fill(TextureCacheLine::EMPTY); self.tick=0; self.last=None; }
+    fn flush(&mut self) { self.cache.fill(TextureCacheLine::EMPTY); self.tick=0; self.last=None; self.flush=self.flush.wrapping_add(1).max(1); }
     /// These bytes of memory as the texture cache gives them: what a line
     /// already holds of them, however old, and the rest from memory.
     fn cache_read(&mut self,address:u32,bytes:&[u8],out:&mut [u8]) {
@@ -1466,7 +1469,7 @@ impl Visitor<'_> {
             texture_func:if textured {ge.used(0xc9)} else {0},fog_color:ge.used(0xcf),shader:if generic {3} else {shader as u32},
             alpha, fixed_a:ge.used(0xe0), fixed_b:ge.used(0xe1), planes:[[0.0;4];4], depth_fail:0, texture_serial:0,
             scissor:[left as u32,top as u32,right as u32,bottom as u32], target,
-            source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, pixel:[[0.0;4];33] };
+            source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, texture_flush:0, pixel:[[0.0;4];33] };
         if generic {
             let packed = |v:u32| [(v&255) as f32,((v>>8)&255) as f32,((v>>16)&255) as f32,0.0];
             raster.pixel[0] = [tw as f32,th as f32,
@@ -1542,11 +1545,16 @@ impl Visitor<'_> {
                         (raster.texture_width,raster.texture_height,raster.texture_levels,raster.texture)=
                             (w,h,1,core::ptr::null());
                         raster.texture_serial=0;
+                        let bpp = if buffer.format == 3 { 4u32 } else { 2 };
+                        let fits = tw.saturating_mul(th).saturating_mul(bpp) <= 8192;
+                        raster.texture_flush = if fits && buffer.address == target.address
+                            && buffer.stride == target.stride && buffer.format == target.format { textures.flush } else { 0 };
                         (raster.pixel[0][0],raster.pixel[0][1])=(tw as f32,th as f32);
                     }
                     None => {
                         let levels;
                         raster.source=Surface::default();
+                        raster.texture_flush=0;
                         (raster.texture_width,raster.texture_height,levels,raster.texture) =
                             textures.decode(ge,vram,&host)?;
                         raster.texture_levels=levels;
@@ -2819,6 +2827,61 @@ mod tests {
         let seen = seen.1;
         assert_eq!(seen.len(), 5, "{seen:?}");
         assert!(seen[0] != 0 && seen[..3].iter().all(|&p| p == seen[0]) && seen[3] == seen[4] && seen[3] != seen[0], "{seen:?}");
+    }
+
+    /// A self-sampled source buffer that fits in the GE's 8 KiB texture cache
+    /// carries a nonzero TEXFLUSH generation that stays constant until TEXFLUSH
+    /// (0xcb); a larger buffer carries zero.
+    #[test]
+    fn self_sampled_texture_flush_tracks_cache_size() {
+        type Seen = (Rig, Vec<(u32,u32)>);
+        extern "C" fn capture(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+            let r = unsafe { &*r };
+            if r.primitive != 0 && (r.source.address != 0 || !r.texture.is_null()) {
+                unsafe { (*p.cast::<Seen>()).1.push((r.source.address, r.texture_flush)); }
+            }
+            0
+        }
+        extern "C" fn reserve(_: *mut c_void, _: *const Surface) -> i32 { 0 }
+        extern "C" fn store(_: *mut c_void, _: *const Surface, _: u32, _: u32, _: *mut *const u32, _: *mut u32) -> i32 { 0 }
+        extern "C" fn forget(_: *mut c_void, _: *const Surface) {}
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 {
+            if (0x0400_0000..0x0420_0000).contains(&address) {
+                static ZERO: [u8; 65536] = [0; 65536];
+                return if n as usize <= ZERO.len() { ZERO.as_ptr() } else { core::ptr::null() };
+            }
+            write(unsafe { &raw mut (*p.cast::<Seen>()).0 }.cast(), address, n)
+        }
+        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: None };
+        let mut rig = Rig::new();
+        // 64x64 ABGR5551 = 8192 B (fits): draw, draw, TEXFLUSH, draw.
+        // Then 128x64 ABGR5551 = 16384 B (exceeds 8 KiB): draw -> 0.
+        rig.words(0, &[
+            0x1008_0000, 0x1280_011e,
+            0x9c00_0000, 0x9d00_0040, 0xd200_0001,
+            0x1600_0000 | 63<<10 | 63, 0xd500_0000 | 63<<10 | 63,
+            0x1e00_0000, 0x0100_1000, 0x0406_0002,
+            0xa000_0000, 0xa804_0040, 0xb800_0606, 0xc300_0001, 0xc700_0101, 0xc900_0103,
+            0x1e00_0001,
+            0x0100_1000, 0x0406_0002,
+            0x0100_1000, 0x0406_0002,
+            0xcb00_0000,
+            0x0100_1000, 0x0406_0002,
+            0x9c01_0000, 0x9d00_0080, 0x1600_0000 | 63<<10 | 127, 0xd500_0000 | 63<<10 | 127,
+            0x1e00_0000, 0x0100_1020, 0x0406_0002,
+            0x1e00_0001, 0xa001_0000, 0xa804_0080, 0xb800_0607,
+            0x0100_1000, 0x0406_0002,
+            0x0f00_0000, 0x0c00_0000,
+        ]);
+        rig.words(0x1000, &[0, !0, 0, 100, 64<<16 | 64, !0, 64<<16 | 64, 100]);
+        rig.words(0x1020, &[0, !0, 0, 100, 64<<16 | 128, !0, 64<<16 | 128, 100]);
+        let mut seen: Seen = (rig, Vec::new());
+        let mut ge = Ge::new();
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        assert_eq!(unsafe { ge_run_buffers(&mut ge, 0, 1000, Some(memory), None, &BUFFERS, Some(capture), (&raw mut seen).cast()) }, 0);
+        assert_eq!(seen.1.iter().map(|&(at,_)| at).collect::<Vec<_>>(), [0x0400_0000,0x0400_0000,0x0400_0000,0x0401_0000]);
+        let f: Vec<_> = seen.1.into_iter().map(|(_,flush)| flush).collect();
+        assert!(f[0] != 0 && f[1] == f[0] && f[2] != 0 && f[2] != f[0] && f[3] == 0, "{f:?}");
     }
 
     /// The shader's division, in floats of 24 bits as it has them, is the

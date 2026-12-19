@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -828,6 +828,38 @@ static void fixture(unsigned mode) {
         cmd(0x23, 1); cmd(0xde, 6); cmd(0xe7, 1);
         rect(0, 0, 480, 128, 16000, GREEN);
     }
+    if (mode==143) {
+        /* 64x64 ABGR5551 = 8 KiB fits in the GE texture cache: two additive
+         * self-sampling draws without TEXFLUSH both read the initial value
+         * (33 -> 66 -> 99), while a draw after TEXFLUSH reads the flushed
+         * value on the right half (99 -> 198). */
+        cmd(0x9c, 0x160000); cmd(0x9d, 64); cmd(0xd2, 1);
+        cmd(0x16, 63<<10 | 63); cmd(0xd5, 63<<10 | 63);
+        rect(0, 0, 64, 64, 10000, 0xff212121u);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, 0x160000); cmd(0xa8, 0x040000 | 64); cmd(0xb8, 0x0606);
+        cmd(0xc3, 1); cmd(0xc6, 0); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        cmd(0xdf, 0x00aa); cmd(0xe0, 0xffffff); cmd(0xe1, 0xffffff); cmd(0x21, 1);
+        uint32_t blur_v = cursor*4;
+        ram[cursor++] = 0; vertex(0, 0, 10000, 0xffffffff);
+        ram[cursor++] = 64<<16 | 64; vertex(64, 64, 10000, 0xffffffff);
+        cmd(0x01, blur_v); cmd(0x04, 6 << 16 | 2);
+        cmd(0x01, blur_v); cmd(0x04, 6 << 16 | 2);
+        cmd(0xcb, 0);
+        cmd(0x01, cursor*4);
+        ram[cursor++] = 32; vertex(32, 0, 10000, 0xffffffff);
+        ram[cursor++] = 64<<16 | 64; vertex(64, 64, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+        cmd(0x21, 0);
+        cmd(0x9c, 0); cmd(0x9d, 512); cmd(0xd2, 3);
+        cmd(0x16, 271<<10 | 479); cmd(0xd5, 271<<10 | 479);
+        cmd(0xcb, 0);
+        cmd(0x01, cursor*4);
+        ram[cursor++] = 0; vertex(0, 0, 10000, 0xffffffff);
+        ram[cursor++] = 64<<16 | 64; vertex(64, 64, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
     if (mode==135) {
         /* Squares facing the viewer, drawn again where the depth is exactly
          * theirs, larger and with corners at other distances: they stay as
@@ -1599,6 +1631,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==124) return GREEN;
     if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? 0x0000ff00 : BLUE;
     if (mode==142) return y>=64 && y<128 ? GREEN : BLUE;
+    if (mode==143) return x<64 && y<64 ? (x<32 ? 0x00636363u : 0x00c6c6c6u) : BLUE;
     if (mode==134) return x<256 && y<128 ? GREEN : BLUE;
     if (mode==140) return y>=64 && y<128 && x>=64 && x<192 ? (x<128 ? GREEN : RED) : BLUE;
     if (mode==139) return x<256 && y<64 && !(y&3) ? GREEN : BLUE;

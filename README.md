@@ -150,15 +150,15 @@ was collected. The suite passed if the log has `INIT rc=0`, `failed=0` in its `S
 Measured results, conditions and reproduction commands are in [docs/validation.md](docs/validation.md).
 In summary:
 
-- **Vita3K (Vulkan):** the built-in suite passes 284/284 (142 fixtures at both resolutions), and
-  external PSP exact-colour probes match 105 of 107 CRCs, in official build 4691 (`8041ef142`). The
+- **Vita3K (Vulkan):** the latest built-in suite passes 288/288 (144 fixtures at both resolutions)
+  in official build 4691 (`8041ef142`). The last external PSP probe run matched 105 of 107 CRCs. The
   latest complete run yielded 287 exact, 717 close, 129 wrong, 5 refused, and 28 without
   colour references out of 1,166 dumps. See
   [docs/validation.md](docs/validation.md) for tested revisions and remaining differences.
-- **Host:** the GE tests pass 63/63.
-- **Physical Vita:** the built-in suite passes 284/284 and 105/107 PSP probes match on one console.
-  Of the 133 dumps that were wrong in Vita3K, 24 pass on the console and 109 do not; the rest of the
-  collection has not been run there.
+- **Host:** 67 GE tests and six Python tooling tests pass.
+- **Physical Vita:** the latest built-in suite passes 288/288; the last PSP probe run matched 105/107.
+  In the earlier 133-dump console run, 24 passed and 109 did not. Later focused results are in
+  [validation](docs/validation.md#latest-targeted-validation).
 
 Emulator timings are functional evidence, not handheld performance.
 
