@@ -201,7 +201,7 @@ impl Textures {
         if ge.used(0xc8)&3!=1 {
             if let Some((levels,count,sizes))=mip_levels(ge,&desc) {
                 self.sizes=sizes;
-                return self.decode_levels(ge,&desc,&levels,count,sizes[3] as u32,vram,host);
+                return self.decode_levels(ge,&desc,&levels,0,count,sizes[3] as u32,vram,host);
             }
         }
         let filter = ge.used(0xc6);
@@ -215,15 +215,14 @@ impl Textures {
             // (ppsspp-ref Rasterizer.cpp CalculateSamplingParams).
             let detail=((lod>>16) as u8 as i8 as i32).clamp(0,max as i32*16);
             if filter&2!=0 && detail&15!=0 {
-                if let Some(mut mip)=texture::describe_levels(ge,&desc) {
-                    for i in 0..mip.count as usize {
-                        mip.levels.buffer_width[i]=texture_stride(ge.used(0xa8+i as u8),desc.format) as u16;
-                    }
+                if let Some((levels,count,_))=mip_levels(ge,&desc) {
                     let level=(detail>>4) as usize;
-                    if level+1 < mip.count as usize {
-                        let next=ge.used(0xb8+level as u8);
-                        self.declared=(1<<(next&15),1<<(next>>8));
-                        return self.decode_blend(ge,&desc,&mip,level,(detail&15) as u32,vram,host);
+                    if level+1 < count as usize {
+                        let near = levels.log2_size[level];
+                        let far = levels.log2_size[level+1];
+                        let slot = (1u32 << (near>>4)).max(1u32 << (far>>4));
+                        self.sizes = [(u32::from(near) | (u32::from(far)<<8)) as f32,0.0,0.0,slot as f32];
+                        return self.decode_levels(ge,&desc,&levels,level as u32,2,slot,vram,host);
                     }
                 }
             }
@@ -255,56 +254,6 @@ impl Textures {
         let data = &raw[..];
         let out = unsafe { slice::from_raw_parts_mut(self.pixels,count) };
         texture::decode_texture(data,&desc,&self.palette[palette_offset..],out,w as usize).map_err(|_| -2)?;
-        Ok((w,h,1,self.pixels.cast()))
-    }
-
-    /// Const mode's two levels mixed into one texture. With mip filtering
-    /// on and a bias between two levels, the GE mixes a sample from each; the
-    /// level is the same for every pixel of the draw, so the mix happens
-    /// here rather than in the fragment program, whose texture address path
-    /// this shader compiler will not follow per pixel (see
-    /// docs/validation.md). Point filtering fetches texel floor(uv*size) from
-    /// each level, and the smaller level's is the larger's halved, so mixing
-    /// the levels texel by texel gives the GE's mixed sample
-    /// (ppsspp-ref Sampler.cpp, `(c1*frac + c0*(16-frac)) >> 4`).
-    fn decode_blend(&mut self, ge:&GeState, base:&frame::TextureDescriptor, mip:&texture::MipLevels,
-        level:usize, frac:u32, vram:&mut Vram, host:&Host) -> Result<(u32,u32,u32,*const u8),i32> {
-        let near=texture::level_descriptor(base,&mip.levels,level);
-        let far=texture::level_descriptor(base,&mip.levels,level+1);
-        let (w,h)=(near.width as u32,near.height as u32);
-        let (fw,fh)=(far.width as u32,far.height as u32);
-        let count=(w*h) as usize;
-        let total=count+(fw*fh) as usize;
-        if total > self.capacity {
-            let p = unsafe { malloc(total*4).cast::<u32>() };
-            if p.is_null() { return Err(-6); }
-            unsafe { free(self.pixels.cast()); p.write_bytes(0,total); }
-            self.pixels = p;
-            self.capacity = total;
-        }
-        for (which,desc) in [(0usize,&near),(1,&far)] {
-            let palette_offset=level_palette(ge,desc,level+which);
-            let data=self.level_bytes(desc,vram,host)?;
-            let (offset,pitch)=if which==0 {(0,w)} else {(count,fw)};
-            let out=unsafe{slice::from_raw_parts_mut(self.pixels.add(offset),total-offset)};
-            texture::decode_texture(data,desc,&self.palette[palette_offset..],out,pitch as usize).map_err(|_| -2)?;
-        }
-        let mix=|a:u32,b:u32| {
-            let mut out=0u32;
-            for shift in [0,8,16,24] {
-                let (p,q)=((a>>shift)&255,(b>>shift)&255);
-                out |= ((p*(16-frac)+q*frac)>>4)<<shift;
-            }
-            out
-        };
-        let pixels=unsafe{slice::from_raw_parts_mut(self.pixels,total)};
-        for y in 0..h {
-            for x in 0..w {
-                let far_texel=pixels[count+((y/2).min(fh-1)*fw+(x/2).min(fw-1)) as usize];
-                let i=(y*w+x) as usize;
-                pixels[i]=mix(pixels[i],far_texel);
-            }
-        }
         Ok((w,h,1,self.pixels.cast()))
     }
 
@@ -354,9 +303,9 @@ impl Textures {
     /// down where their sizes follow no rule. The fragment program addresses
     /// them itself, because the shader compiler ignores an explicit level on a
     /// texture fetch.
-    fn decode_levels(&mut self, ge:&GeState, base:&frame::TextureDescriptor, levels:&frame::TextureLevels, count:u32, slot:u32,
+    fn decode_levels(&mut self, ge:&GeState, base:&frame::TextureDescriptor, levels:&frame::TextureLevels, first:u32, count:u32, slot:u32,
         vram:&mut Vram, host:&Host) -> Result<(u32,u32,u32,*const u8),i32> {
-        let used=&levels.log2_size[..count as usize];
+        let used=&levels.log2_size[first as usize..(first+count) as usize];
         let w=used.iter().map(|s| 1u32<<(s&15)).max().unwrap_or(1);
         let rows:u32=if slot!=0 { slot*count } else { used.iter().map(|s| 1u32<<(s>>4)).sum() };
         let total=(w*rows) as usize;
@@ -368,8 +317,8 @@ impl Textures {
             self.capacity = total;
         }
         let mut row=0u32;
-        for level in 0..count {
-            if slot!=0 { row=slot*level; }
+        for level in first..first+count {
+            if slot!=0 { row=slot*(level-first); }
             let desc=texture::level_descriptor(base,levels,level as usize);
             let palette_offset=level_palette(ge,&desc,level as usize);
             let offset=(row*w) as usize;
@@ -1610,6 +1559,9 @@ impl Visitor<'_> {
                 // With it goes the 1/w below which the texture is minified: a
                 // texture of one level has no other use for the GE's level.
                 let lod=|parts:&[[f32;4];6],gradient:f32,scale:i32| {
+                    if level_mode==1 && levels==2 {
+                        return ([(level_offset&15) as f32,-1.0,16.0,1.0],0.0);
+                    }
                     // No usable planes leaves automatic mode without a
                     // gradient, and the level at 0.
                     let base=match level_mode {

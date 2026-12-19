@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -176,13 +176,19 @@ static void fixture(unsigned mode) {
     }
     /* Two mip levels of one colour each, mixed half and half by a constant
      * level of one half: the GE mixes the levels its bias falls between. */
-    if (mode==110) {
+    if (mode==110 || mode==141) {
         for (unsigned i=0;i<64;i++) ram[TEXELS/4+i]=0xff000000|0x80c0e0;
         for (unsigned i=0;i<256;i++) ram[TEXELS/4+128+i]=0xff000000|0x204060;
         cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
         cmd(0xc3,3); cmd(0xc7,0x101); cmd(0xc9,0x103);
         cmd(0xa0,TEXELS+512); cmd(0xa8,0x080010); cmd(0xb8,0x0404);
         cmd(0xa1,TEXELS); cmd(0xa9,0x080008); cmd(0xb9,0x0303);
+        if (mode==141) {
+            // Same width as level zero, half the height. The right half of
+            // the far level contributes its own texels, not far[x/2].
+            cmd(0xa9,0x080010); cmd(0xb9,0x0304);
+            for (unsigned i=0;i<128;i++) ram[TEXELS/4+i]=0xff000000|(i%16<8 ? 0x80c0e0 : 0x204060);
+        }
         cmd(0xc2,0x10000); cmd(0xc6,6); cmd(0xc8,0x080001);
         cmd(0xcb,0); cmd(0x1e,1);
         ram[cursor++]=0; vertex(64,64,10000,0xffffffff);
@@ -1436,6 +1442,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==59 && x>=336 && x<464 && y>=64 && y<192)
         return tex_colors[(x>=400) + 2*(y>=128)];
     if (mode==110 && x>=64 && x<320 && y>=64 && y<192) return 0x5080a0;
+    if (mode==141 && x>=64 && x<320 && y>=64 && y<192) return x<192 ? 0x5080a0 : 0x204060;
     if ((mode == 8 || mode == 22 || mode==59) && x >= 64 && x < 320 && y >= 64 && y < 192)
         return tex_colors[(x>=192) + 2*(y>=128)];
     if (mode==67) {
