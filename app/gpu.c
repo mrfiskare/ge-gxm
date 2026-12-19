@@ -171,6 +171,9 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, G
 int gpu_sync(Ge *ge, uint32_t address, uint32_t bytes, int writing, GeRead read, GeWrite write, void *user) {
     return ge_gxm_sync(backend, ge, address, bytes, writing, read, write, user);
 }
+int gpu_depth(uint32_t address, uint32_t stride, const uint32_t **values, uint32_t *pitch, unsigned *width, unsigned *height) {
+    return ge_gxm_depth(backend, address, stride, values, pitch, width, height);
+}
 void gpu_reset(Ge *ge) {
     ge_reset(ge);
     ge_gxm_forget(backend);

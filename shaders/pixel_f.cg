@@ -116,11 +116,13 @@ __nativecolor __regformat unsigned char4 main(
     uniform float4 alphaOp, uniform float4 colorRef, uniform float4 colorMask,
     uniform float4 failOp, uniform float4 uvS0, uniform float4 uvS1,
     uniform float4 uvT0, uniform float4 uvT1, uniform float4 uvLod,
-    uniform float4 frame) : COLOR {
+    uniform float4 frame, uniform float4 scissor) : COLOR {
     // The pixel the fragment covers, from pixel_v.cg's varying (times w, like
     // the colour and the fog): WPOS does reach the shader, but a texture
     // coordinate derived from it comes out constant over the primitive.
     float2 px=floor(pixelPos/fog.y);
+    // The GE's scissor, inclusive: GXM's region clip leaves whole tiles.
+    if (any(px<scissor.xy) || any(px>scissor.zw)) discard;
     float4 src=floor(color*(255/fog.y)+0.01);
     float4 dst=(float4)target;
     if (texMode.x>=0) {

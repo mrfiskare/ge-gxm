@@ -45,6 +45,11 @@ int ge_gxm_end(GeGxm *);
  * resolution drawn: `width` by `height` of them from its corner, at most
  * GE_GXM_READBACK_STRIDE by GE_GXM_READBACK_ROWS. Valid until the next call. */
 int ge_gxm_pixels(GeGxm *, unsigned width, unsigned height, const uint32_t **pixels, uint32_t *pitch);
+/* After ge_gxm_end, the depth buffer at this address and stride, for checking
+ * it: 16 bits for each PSP pixel in the low half of a word, and how many pixels
+ * of it there are. 1 if the renderer holds none. Valid until the next call. */
+int ge_gxm_depth(GeGxm *, uint32_t address, uint32_t stride, const uint32_t **values, uint32_t *pitch,
+    unsigned *width, unsigned *height);
 /* Drops every buffer. Call it with ge_reset, which forgets them too. */
 void ge_gxm_forget(GeGxm *);
 #endif

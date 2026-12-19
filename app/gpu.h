@@ -17,6 +17,8 @@ int gpu_render(Ge *, unsigned scale, GeRead, GeWrite, void *, GpuJob *job, const
 /* Before the CPU reads or writes video memory. */
 int gpu_sync(Ge *, uint32_t address, uint32_t bytes, int writing, GeRead, GeWrite, void *);
 /* Forgets every buffer and all state. */
+/* See ge_gxm_depth. */
+int gpu_depth(uint32_t address, uint32_t stride, const uint32_t **values, uint32_t *pitch, unsigned *width, unsigned *height);
 void gpu_reset(Ge *);
 uint32_t *gpu_display_buffer(void);
 int gpu_present(void);

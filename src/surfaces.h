@@ -38,5 +38,7 @@ void surfaces_forget_all(Surfaces *);
 void surfaces_destroy(Surfaces *);
 Color *surfaces_color(Surfaces *, const GeSurface *);
 Depth *surfaces_depth(Surfaces *, const GeSurface *);
+/* The depth buffer at this address, however large. */
+const Depth *surfaces_depth_at(const Surfaces *, uint32_t address, uint32_t stride);
 SceGxmRenderTarget *surfaces_shape(Surfaces *, uint32_t width, uint32_t height);
 #endif

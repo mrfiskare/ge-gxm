@@ -45,6 +45,14 @@ Depth *surfaces_depth(Surfaces *s, const GeSurface *want) {
     return NULL;
 }
 
+const Depth *surfaces_depth_at(const Surfaces *s, uint32_t address, uint32_t stride) {
+    for (unsigned i = 0; i < DEPTHS; ++i) {
+        const Depth *d = &s->depths[i];
+        if (d->bytes && d->address == address && d->stride == stride) return d;
+    }
+    return NULL;
+}
+
 /* Gives up the depth surface wanted longest ago. Its values are lost: only a
  * list that uses more depth buffers than there is room for can tell. */
 static int drop_depth(Surfaces *s) {

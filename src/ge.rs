@@ -2228,6 +2228,104 @@ mod tests {
         assert_eq!(seen, 1);
     }
 
+    /// What each draw was given: the vertices, and the raster's first texel.
+    struct Seen { rig: Rig, texel: u32 }
+    fn watch(rig: Rig, list: &[u32]) -> Seen {
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 { write(unsafe { &raw mut (*p.cast::<Seen>()).rig }.cast(), address, n) }
+        extern "C" fn drawn(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+            let (seen, r) = unsafe { (&mut *p.cast::<Seen>(), &*r) };
+            if !r.texture.is_null() { seen.texel = unsafe { r.texture.cast::<u32>().read_unaligned() }; }
+            draw((&raw mut seen.rig).cast(), v, n, r)
+        }
+        let mut seen = Seen { rig, texel: 0 };
+        seen.rig.words(0, list);
+        let mut ge = Ge::new();
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        assert_eq!(unsafe { ge_run(&mut ge, 0, 10000, Some(memory), Some(drawn), (&raw mut seen).cast()) }, 0, "fault {:08x}", ge.fault);
+        seen
+    }
+    fn float(register: u32, value: f32) -> u32 { register<<24 | value.to_bits()>>8 }
+
+    /// Each of the four lights on its own: directional, a point light that
+    /// fades with distance in each of its three ways, and a spotlight facing
+    /// its vertex or not.
+    #[test]
+    fn every_light_lights_alike() {
+        // Kind, direction's z, fade, the normal turned around, brightness.
+        let cases: [(u32,f32,[f32;3],u32,i32);8] = [
+            (0, 0.0, [1.0,0.0,0.0], 0, 255), (0, 0.0, [1.0,0.0,0.0], 1, 0),
+            (1, 0.0, [1.0,0.0,0.0], 0, 255), (1, 0.0, [0.0,1.0,0.0], 0, 127), (1, 0.0, [0.0,0.0,1.0], 0, 63), (1, 0.0, [1.0,0.5,0.5], 0, 63),
+            (2, 1.0, [1.0,0.0,0.0], 0, 255), (2, -1.0, [1.0,0.0,0.0], 0, 0)];
+        for light in 0..4u32 { for (kind, facing, fade, turned, expected) in cases {
+            let mut rig = Rig::new();
+            let mut list = vec![0x1008_0000];
+            transformed(&mut list);
+            list.extend([0x0100_1000, 0x1200_01e0, 0x1700_0001, (0x18+light)<<24 | 1, 0x5100_0000 | turned, (0x5f+light)<<24 | kind<<8,
+                float(0x63+3*light, 0.125), float(0x64+3*light, 0.125), float(0x65+3*light, 2.0),
+                float(0x6f+3*light, 0.0), float(0x70+3*light, 0.0), float(0x71+3*light, facing),
+                float(0x7b+3*light, fade[0]), float(0x7c+3*light, fade[1]), float(0x7d+3*light, fade[2]),
+                float(0x87+light, 1.0), float(0x8b+light, 0.5), (0x90+3*light)<<24 | 0xff_ffff, 0x56ff_ffff,
+                0x0400_0001, 0x0f00_0000, 0x0c00_0000]);
+            rig.words(4096, &[0.0, 0.0, 1.0, 0.125, 0.125, 0.0f32].map(f32::to_bits));
+            play(&mut rig, &list);
+            let got = (rig.draws[0].rgba & 255) as i32;
+            assert!((got-expected).abs() <= if kind == 0 { 4 } else { 2 }, "light {light} kind {kind} fade {fade:?}: {got}, not {expected}");
+        } }
+    }
+
+    /// Texture coordinates of a transformed vertex are scaled and moved.
+    #[test]
+    fn texture_coordinates_are_scaled_and_moved() {
+        let mut rig = Rig::new();
+        let mut list = vec![0x1008_0000];
+        transformed(&mut list);
+        list.extend([0x0100_1000, 0x1200_0183, 0xa000_0800, 0xa808_0008, 0xb800_0303, 0xc300_0003, 0xc900_0103, 0x1e00_0001,
+            float(0x48, 2.0), float(0x49, 0.5), float(0x4a, 0.25), float(0x4b, -0.125), 0x0400_0001, 0x0f00_0000, 0x0c00_0000]);
+        rig.words(4096, &[0.25, 0.75, 0.125, 0.125, 0.0f32].map(f32::to_bits));
+        play(&mut rig, &list);
+        assert_eq!((rig.draws[0].u, rig.draws[0].v), (0.75, 0.25));
+    }
+
+    /// A constant level picks any of the eight images a texture has, each by
+    /// its own address, width and size registers.
+    #[test]
+    fn every_mip_level_has_its_own_registers() {
+        for level in 0..8u32 {
+            let mut rig = Rig { ram: vec![0; 0x2_0000], ..Rig::new() };
+            let mut list = vec![0x1008_0000, 0x0100_1000, 0x1280_011e, 0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0x1600_0000 | 271<<10 | 479,
+                0xd500_0000 | 271<<10 | 479, 0xc300_0003, 0xc900_0103, 0xc207_0000, 0xc600_0004, 0xc800_0001 | level<<20, 0x1e00_0001];
+            for i in 0..8u32 {
+                // 64 pixels across for the first, then half as many each time.
+                let (size, at) = (6-i.min(6), 0x4000 + i*0x4000/4);
+                let at = if i == 0 { 0x8000 } else { at };
+                list.extend([(0xa0+i)<<24 | at, (0xa8+i)<<24 | 0x8_0000 | (1<<size).max(4), (0xb8+i)<<24 | size<<8 | size]);
+                let texels = if i == 0 { 64*64 } else { (1usize << (2*size)).max(4) };
+                if i == 0 || i == level { rig.words(at as usize, &vec![0xff00_0000 | (i+1)*0x10101; texels]); }
+            }
+            list.extend([0x0406_0002, 0x0f00_0000, 0x0c00_0000]);
+            rig.words(0x1000, &[0, !0, 10<<16 | 10, 100, 64<<16 | 64, !0, 50<<16 | 50, 100]);
+            assert_eq!(watch(rig, &list).texel, 0xff00_0000 | (level+1)*0x10101, "level {level}");
+        }
+    }
+
+    /// Vertices given as registers carry texture coordinates too.
+    #[test]
+    fn immediate_vertices_are_textured() {
+        let mut list = vec![0x1008_0000, 0x1280_011e, 0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0x1600_0000 | 271<<10 | 479,
+            0xd500_0000 | 271<<10 | 479, 0xa000_0800, 0xa808_0008, 0xb800_0303, 0xc300_0003, 0xc900_0103, 0x1e00_0001];
+        for (i, (x, u)) in [(16u32, 0.0f32), (48, 8.0)].into_iter().enumerate() {
+            list.extend([0xf000_8000 + x*16, 0xf100_8000 + x*16, 0xf200_0064, float(0xf3, u), float(0xf4, u/2.0), float(0xf5, 1.0), 0xf6ff_ffff,
+                0xf720_00ff | if i == 0 { 6 } else { 7 } << 8]);
+        }
+        list.extend([0x0f00_0000, 0x0c00_0000]);
+        let mut rig = Rig::new();
+        rig.words(0x800, &[0xff12_3456; 64]);
+        let seen = watch(rig, &list);
+        assert_eq!(seen.texel, 0xff12_3456);
+        let corner = |x: f32| seen.rig.draws.iter().find(|v| v.x == x && v.y == x).map(|v| (v.u, v.v));
+        assert_eq!((corner(16.0), corner(48.0)), (Some((0.0,0.0)), Some((1.0,0.5))));
+    }
+
     /// No stencil state is refused: what GXM's own cannot do goes to the
     /// shader that can.
     #[test]

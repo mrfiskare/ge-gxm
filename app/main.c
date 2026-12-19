@@ -821,6 +821,7 @@ static int recorded_frame(Ge *ge, SceUID f, unsigned index, const Recorded *r) {
     for (unsigned op=0; op<256 && n+4<sizeof(names); op++)
         if (kinds[op>>5] >> (op&31) & 1) n += snprintf(names+n, sizeof(names)-n, "%s%02x", n ? "," : "", op);
     if (!n) memcpy(names, "-", 2);
+    int depth = 1;
     if (!rc) {
         uint32_t header[4] = {0x46584950, index, 272, 0};
         SceUID out = sceIoOpen("ux0:data/gegpu0001.pixels", SCE_O_WRONLY|SCE_O_CREAT|SCE_O_APPEND, 0666);
@@ -829,10 +830,27 @@ static int recorded_frame(Ge *ge, SceUID f, unsigned index, const Recorded *r) {
             for (unsigned x=0; x<480; x++) line[x] = shown_pixel(r, x, y) | 0xff000000u;
             if (sceIoWrite(out, line, sizeof(line)) != (int)sizeof(line)) rc = -63;
         }
+        /* Then the depth buffer the list named last, as the PSP's was saved. */
+        uint32_t address = 0, across = 0;
+        unsigned width = 0, height = 0;
+        for (unsigned i=0; i<r->words; i++) {
+            if (list[i]>>24 == 0x9e) address = list[i] & 0x1ffff0;
+            if (list[i]>>24 == 0x9f) across = list[i] & 0x7fc;
+        }
+        if (!rc && across) depth = gpu_depth(0x04000000 | address, across, &pixels, &stride, &width, &height);
+        if (!rc && !depth) {
+            static uint16_t values[512];
+            uint32_t found[4] = {0x46504544, index, 272, sizeof(values)};
+            if (sceIoWrite(out, found, sizeof(found)) != (int)sizeof(found)) rc = -63;
+            for (unsigned y=0; y<272 && !rc; y++) {
+                for (unsigned x=0; x<512; x++) values[x] = x<width && y<height ? pixels[y*stride+x] & 0xffff : 0;
+                if (sceIoWrite(out, values, sizeof(values)) != (int)sizeof(values)) rc = -63;
+            }
+        }
         if (out >= 0) sceIoClose(out);
     }
-    record("DUMP %u rc=%d fault=%08x stage=%u words=%u dropped=%u ops=%s elapsed_us=%u\n",
-        index, rc, (unsigned)ge_fault(ge), (unsigned)ge_stage(ge), (unsigned)r->words, dropped, names, elapsed);
+    record("DUMP %u rc=%d fault=%08x stage=%u words=%u dropped=%u ops=%s elapsed_us=%u depth=%d\n",
+        index, rc, (unsigned)ge_fault(ge), (unsigned)ge_stage(ge), (unsigned)r->words, dropped, names, elapsed, depth);
     sceIoLseek(f, feed.blobs + r->blobs, SCE_SEEK_SET);
     return rc;
 }
