@@ -43,7 +43,7 @@ pub struct Raster {
     filter: u32, texture_func: u32, fog_color: u32, shader: u32,
     alpha: [f32;4], fixed_a: u32, fixed_b: u32,
     planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4],
-    target: Surface, source: Surface, source_row: u32, source_column: u32, pixel: [[f32;4];25],
+    target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, pixel: [[f32;4];25],
 }
 
 impl Raster {
@@ -66,7 +66,7 @@ impl Raster {
             filter: 0, texture_func: 0x103, fog_color: 0, shader: 3, alpha: pixel[13], fixed_a: 0, fixed_b: 0,
             planes: [[0.0;4];4], depth_fail: 0, texture_serial: 0,
             scissor: [0, 0, target.stride-1, target.height-1], target: *target, source: Surface::NONE,
-            source_row: 0, source_column: 0, pixel }
+            source_row: 0, source_column: 0, primitive: 0, pixel }
     }
 }
 /// How many bits each channel of a buffer of this format keeps, for the
@@ -80,6 +80,8 @@ type Write = extern "C" fn(*mut c_void, u32, u32) -> *mut u8;
 type Draw = extern "C" fn(*mut c_void, *const Vertex, u32, *const Raster) -> i32;
 
 struct Textures {
+    /// Counts primitives, for the backend.
+    primitive: u32,
     palette: [u32; 512],
     pixels: *mut u32,
     capacity: usize,
@@ -114,7 +116,7 @@ impl Decoded {
 struct TextureCacheLine { address:u32, stamp:u32, valid:[u8;16], bytes:[u8;128] }
 impl TextureCacheLine { const EMPTY:Self=Self{address:u32::MAX,stamp:0,valid:[0;16],bytes:[0;128]}; }
 impl Textures {
-    const fn new() -> Self { Self { palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
+    const fn new() -> Self { Self { primitive: 0, palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
         raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],tick:0,serial:0,declared:(1,1),last:None,sources:([(0,0);8],0) } }
 
     fn flush(&mut self) { self.cache.fill(TextureCacheLine::EMPTY); self.tick=0; self.last=None; }
@@ -1385,6 +1387,7 @@ impl Visitor<'_> {
             (true, _) => declared,
             (false, _) => (0, 0),
         };
+        self.textures.primitive = self.textures.primitive.wrapping_add(1).max(1);
         let mut raster = Raster { clear: clear as u32, depth_test: (!clear && ge.used(0x23) != 0) as u32,
             depth_func: ge.used(0xde), depth_write: if clear { ge.clear_writes_depth() } else {
                 ge.used(0x23) != 0 && ge.used(0xe7) == 0
@@ -1397,7 +1400,7 @@ impl Visitor<'_> {
             texture_func:if textured {ge.used(0xc9)} else {0},fog_color:ge.used(0xcf),shader:if generic {3} else {shader as u32},
             alpha, fixed_a:ge.used(0xe0), fixed_b:ge.used(0xe1), planes:[[0.0;4];4], depth_fail:0, texture_serial:0,
             scissor:[left as u32,top as u32,right as u32,bottom as u32], target,
-            source:Surface::default(), source_row:0, source_column:0, pixel:[[0.0;4];25] };
+            source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, pixel:[[0.0;4];25] };
         if generic {
             let packed = |v:u32| [(v&255) as f32,((v>>8)&255) as f32,((v>>16)&255) as f32,0.0];
             raster.pixel[0] = [tw as f32,th as f32,
@@ -2393,6 +2396,31 @@ mod tests {
             rig.words(0x1000, &[0, !0, 10<<16 | 10, 100, 64<<16 | 64, !0, 50<<16 | 50, 100]);
             assert_eq!(watch(rig, &list).texel, 0xff00_0000 | (level+1)*0x10101, "level {level}");
         }
+    }
+
+    /// Every triangle of a strip says it belongs to one primitive, and the
+    /// next strip's say another.
+    #[test]
+    fn triangles_say_which_primitive_they_are_of() {
+        extern "C" fn counts(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+            unsafe { (*p.cast::<(Rig,Vec<u32>)>()).1.push((*r).primitive); }
+            0
+        }
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 {
+            write(unsafe { &raw mut (*p.cast::<(Rig,Vec<u32>)>()).0 }.cast(), address, n)
+        }
+        let mut rig = Rig::new();
+        rig.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011e, 0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0x1600_0000 | 271<<10 | 479,
+            0xd500_0000 | 271<<10 | 479, 0xa000_0800, 0xa808_0008, 0xb800_0303, 0xc300_0003, 0xc900_0103, 0x1e00_0001,
+            0x0404_0005, 0x0100_1000, 0x0404_0004, 0x0f00_0000, 0x0c00_0000]);
+        for i in 0..5usize { rig.words(0x1000+i*16, &[0, !0, (10 + (i as u32&1)*50)<<16 | 10+(i as u32)*30, 100]); }
+        let mut seen = (rig, Vec::<u32>::new());
+        let mut ge = Ge::new();
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(counts), (&raw mut seen).cast()) }, 0);
+        let seen = seen.1;
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        assert!(seen[0] != 0 && seen[..3].iter().all(|&p| p == seen[0]) && seen[3] == seen[4] && seen[3] != seen[0], "{seen:?}");
     }
 
     /// Which part of the palette each level of an indexed texture takes when

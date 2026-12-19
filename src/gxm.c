@@ -42,6 +42,10 @@ struct GeGxm {
      * frame drew into first. */
     int open;
     GeSurface target, first;
+    /* The last copy of a buffer made for draws that sample the buffer they
+     * draw into: of which, for which primitive, and the part of the buffer
+     * drawn over since. */
+    struct { int valid; GeSurface of; uint32_t primitive; float drawn[4]; } aside;
     /* What the context already holds, so a draw sets only what it changes.
      * `held` is 0 before the first draw of a scene: a scene starts with
      * nothing known, and a reserved uniform buffer has to be filled, so the
@@ -329,64 +333,77 @@ static int copy_quad(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned 
     return rc ? rc : quad(g, 3, width, height, u, v);
 }
 
-/* The part of its own buffer a draw samples and the part it covers, each as
- * the first column and row and those past the last: whether they meet. */
-static int reads_itself(const GeVertex *v, uint32_t count, const GeRaster *r, uint32_t read[4]) {
-    float low[4] = {1e9f, 1e9f, 1e9f, 1e9f}, high[4] = {-1e9f, -1e9f, -1e9f, -1e9f};
-    const uint32_t size[2] = {r->texture_width, r->texture_height}, from[2] = {r->source_column, r->source_row};
-    int whole = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!(v[i].q > 0)) { whole = 1; continue; }
-        const float at[4] = {v[i].x, v[i].y, v[i].u/v[i].q*r->pixel[0][0], v[i].v/v[i].q*r->pixel[0][1]};
-        for (unsigned j = 0; j < 4; ++j) {
-            if (at[j] < low[j]) low[j] = at[j];
-            if (at[j] > high[j]) high[j] = at[j];
-        }
-    }
-    int meet = 1;
+/* The part of its buffer a draw covers: the first column and row, and those
+ * past the last. */
+static void covered(const GeVertex *v, uint32_t count, const GeRaster *r, float part[4]) {
     for (unsigned j = 0; j < 2; ++j) {
-        float l = low[j+2] - 1, h = high[j+2] + 2;
-        /* Past an edge it may repeat. */
-        if (whole || !(l >= -1 && h <= size[j] + 2.0f)) { l = 0; h = size[j]; }
-        read[j] = from[j] + (l > 0 ? (uint32_t)l : 0);
-        read[j+2] = from[j] + (h < size[j] ? (uint32_t)h : size[j]);
-        float first = low[j] > r->scissor[j] ? low[j] : r->scissor[j];
-        float past = high[j] < r->scissor[j+2] + 1.0f ? high[j] : r->scissor[j+2] + 1.0f;
-        if (whole) { first = r->scissor[j]; past = r->scissor[j+2] + 1.0f; }
-        if (first >= read[j+2] || past <= read[j]) meet = 0;
+        float low = 1e9f, high = -1e9f;
+        for (uint32_t i = 0; i < count; ++i) {
+            float at = j ? v[i].y : v[i].x;
+            if (at < low) low = at;
+            if (at > high) high = at;
+        }
+        part[j] = low - 1 > r->scissor[j] ? low - 1 : r->scissor[j];
+        part[j+2] = high + 1 < r->scissor[j+2] + 1.0f ? high + 1 : r->scissor[j+2] + 1.0f;
     }
-    return meet;
+}
+/* The part of a buffer a draw samples, in the same way. */
+static void sampled(const GeVertex *v, uint32_t count, const GeRaster *r, float part[4]) {
+    const uint32_t size[2] = {r->texture_width, r->texture_height}, from[2] = {r->source_column, r->source_row};
+    for (unsigned j = 0; j < 2; ++j) {
+        float low = 1e9f, high = -1e9f;
+        int whole = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!(v[i].q > 0)) { whole = 1; break; }
+            float at = (j ? v[i].v : v[i].u)/v[i].q*r->pixel[0][j];
+            if (at < low) low = at;
+            if (at > high) high = at;
+        }
+        /* Past an edge it may repeat. */
+        if (whole || !(low >= 0 && high <= size[j])) { low = 0; high = size[j]; }
+        part[j] = from[j] + (low > 1 ? low - 1 : 0);
+        part[j+2] = from[j] + (high + 1 < size[j] ? high + 1 : size[j]);
+    }
+}
+static int same_buffer(const GeSurface *a, const GeSurface *b) {
+    return a->address == b->address && a->stride == b->stride && a->format == b->format;
 }
 
-/* Copies this part of a buffer to where a draw into that buffer can sample it.
- * The GE reads a texel long before the same draw covers it, or not at all;
- * here tiles are finished in an order of their own, and one finished early
- * would be read as it is after the draw. */
-static Color *copy_aside(GeGxm *g, const GeSurface *of, const uint32_t part[4]) {
-    if (end(g)) return NULL;
+/* Copies a buffer to where a draw into it can sample it. The GE reads texels
+ * as they were before the same primitive covers them; here tiles are finished
+ * in an order of their own, and one finished early would be read as it is
+ * after the draw. */
+static int copy_aside(GeGxm *g, const GeSurface *of) {
+    int rc = end(g);
+    if (rc) return rc;
+    g->aside.valid = 0;
     Color *to = surfaces_shade(&g->surfaces, of);
     const Color *from = surfaces_color(&g->surfaces, of);
-    if (!to || !from) return NULL;
+    if (!to || !from) return -25;
     uint32_t width = to->is.stride*g->scale, height = from->is.height*g->scale;
     SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, width, to->is.height*g->scale);
-    if (!shape || sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &to->surface, NULL)) return NULL;
+    if (!shape) return -25;
+    rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &to->surface, NULL);
+    if (rc) return rc;
     g->open = 1;
     memset(&g->target, 0, sizeof g->target);
     context(g, g->scale);
     sceGxmSetFrontDepthFunc(g->ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetFrontDepthWriteEnable(g->ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
-    /* It works by tiles, which is close enough: more is copied, never less. */
-    sceGxmSetRegionClip(g->ctx, SCE_GXM_REGION_CLIP_OUTSIDE, part[0]*g->scale, part[1]*g->scale,
-        part[2]*g->scale - 1, part[3]*g->scale - 1);
     SceGxmTexture t;
-    int rc = sceGxmTextureInitLinearStrided(&t, sceGxmColorSurfaceGetData(&from->surface),
+    rc = sceGxmTextureInitLinearStrided(&t, sceGxmColorSurfaceGetData(&from->surface),
         SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width, height, width*4);
     if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
     if (!rc) rc = sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
     if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
     if (!rc) rc = copy_quad(g, &t, from->is.stride, from->is.height, 1, 1);
     int ended = end(g);
-    return rc || ended ? NULL : to;
+    if (rc || ended) return rc ? rc : ended;
+    g->aside.valid = 1;
+    g->aside.of = *of;
+    g->aside.drawn[0] = g->aside.drawn[1] = 1e9f;
+    g->aside.drawn[2] = g->aside.drawn[3] = -1e9f;
+    return 0;
 }
 
 /* The pixels of a buffer, for the CPU: every `step`th one drawn, from this row
@@ -481,6 +498,7 @@ static void forget(void *p, const GeSurface *what) {
     /* A scene still drawing into it would be drawing into another's pixels. */
     if (g->open && g->target.address == what->address && g->target.stride == what->stride
         && g->target.format == what->format) end(g);
+    if (same_buffer(&g->aside.of, what)) g->aside.valid = 0;
     surfaces_forget(&g->surfaces, what);
 }
 static int depth_rows(void *p, const GeSurface *of, uint32_t rows, const uint32_t **values, uint32_t *pitch) {
@@ -542,15 +560,33 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     /* What has been drawn into the open scene is not in memory to be sampled
      * until the scene ends. */
     const Color *aside = NULL;
-    if (r->source.address && r->source.address == r->target.address && r->source.stride == r->target.stride
-        && r->source.format == r->target.format) {
-        uint32_t part[4];
-        if (reads_itself(vertices, count, r, part)) {
-            aside = copy_aside(g, &r->target, part);
-            if (!aside) return -25;
+    if (r->source.address && same_buffer(&r->source, &r->target)) {
+        float part[4];
+        const float *drawn = g->aside.drawn;
+        sampled(vertices, count, r, part);
+        /* Within a primitive the copy stays as it is, as the GE's texture
+         * cache does; another makes a new one only if it samples something
+         * drawn since. A mesh may sample its buffer ten thousand times. */
+        int usable = g->aside.valid && g->surfaces.shade.bytes && same_buffer(&g->aside.of, &r->target)
+            && g->aside.of.height >= r->target.height && ((r->primitive && r->primitive == g->aside.primitive)
+            || part[0] >= drawn[2] || part[2] <= drawn[0] || part[1] >= drawn[3] || part[3] <= drawn[1]);
+        if (!usable) {
+            int rc = copy_aside(g, &r->target);
+            if (!rc) rc = begin(g, &r->target);
+            if (rc) return rc;
         }
-        int rc = begin(g, &r->target);
-        if (rc) return rc;
+        g->aside.primitive = r->primitive;
+        aside = &g->surfaces.shade;
+    }
+    if (g->aside.valid && same_buffer(&g->aside.of, &r->target)) {
+        float part[4];
+        /* Pixels brought in from memory were never in the copy. */
+        if (!r->primitive) g->aside.valid = 0;
+        covered(vertices, count, r, part);
+        for (unsigned j = 0; j < 2; ++j) {
+            if (part[j] < g->aside.drawn[j]) g->aside.drawn[j] = part[j];
+            if (part[j+2] > g->aside.drawn[j+2]) g->aside.drawn[j+2] = part[j+2];
+        }
     }
     void *start = g->arena + g->used;
     /* A draw that samples the buffer it draws into reads the pixels the

@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "buffers loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "buffers loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -638,6 +638,20 @@ static void fixture(unsigned mode) {
         ram[cursor++] = 480<<16 | 512; vertex(480, 272, 10000, 0xffffffff);
         cmd(0x04, 6 << 16 | 2);
     }
+    if (mode==128) {
+        /* A square copied from its place to the next one, again and again:
+         * each copy samples what the one before it drew. */
+        rect(0,0,64,64,10000,GREEN);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, 0); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0909);
+        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        for (unsigned i=0; i<6; ++i) {
+            ram[cursor++] = i*64; vertex(i*64+64, 0, 10000, 0xffffffff);
+            ram[cursor++] = 64<<16 | (i*64+64); vertex(i*64+128, 64, 10000, 0xffffffff);
+            cmd(0x04, 6 << 16 | 2);
+        }
+    }
     if (mode==85) {
         /* A rectangle whose depth runs across it, with a depth range that
          * keeps its middle: the GE draws only the fragments inside the
@@ -1226,6 +1240,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==123) return x>=64 && x<320 && y>=64 && y<192 ? RED : BLUE;
     if (mode==124) return GREEN;
     if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? 0x0000ff00 : BLUE;
+    if (mode==128) return x<448 && y<64 ? GREEN : BLUE;
     if (mode==127) return ((x*512+256)/480/64 + (y*480+240)/272/60)&1 ? RED : GREEN;
     if (mode==126) return x>=80 && x<336 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==114) return x>=80 && x<336 && y>=60 && y<220 ? GREEN : BLUE;

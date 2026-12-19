@@ -57,6 +57,10 @@ typedef struct {
     GeSurface source;
     uint32_t source_row;
     uint32_t source_column;
+    /* Which primitive this is part of, counted up by each PRIM, patch or
+     * string of immediate vertices: never 0, which a draw that only brings a
+     * buffer's pixels in from memory has. */
+    uint32_t primitive;
     float pixel[25][4];
 } GeRaster;
 /* A draw is a triangle list. Vertex positions are in PSP pixels; Z is [0,1].
