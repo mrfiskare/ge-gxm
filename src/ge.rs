@@ -113,31 +113,41 @@ impl Decoded {
     }
 }
 #[derive(Clone,Copy)]
-struct TextureCacheLine { address:u32, stamp:u32, valid:[u8;16], bytes:[u8;128] }
-impl TextureCacheLine { const EMPTY:Self=Self{address:u32::MAX,stamp:0,valid:[0;16],bytes:[0;128]}; }
+struct TextureCacheLine { address:u32, stamp:u32, valid:u128, bytes:[u8;128] }
+impl TextureCacheLine { const EMPTY:Self=Self{address:u32::MAX,stamp:0,valid:0,bytes:[0;128]}; }
 impl Textures {
     const fn new() -> Self { Self { primitive: 0, palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
         raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],tick:0,serial:0,declared:(1,1),last:None,sources:([(0,0);8],0) } }
 
     fn flush(&mut self) { self.cache.fill(TextureCacheLine::EMPTY); self.tick=0; self.last=None; }
+    /// These bytes of memory as the texture cache gives them: what a line
+    /// already holds of them, however old, and the rest from memory.
     fn cache_read(&mut self,address:u32,bytes:&[u8],out:&mut [u8]) {
         out.copy_from_slice(bytes);
-        for i in 0..bytes.len() {
+        let mut i=0;
+        while i<bytes.len() {
             let a=address+i as u32;
-            let base=a&!127;
-            let mut slot=self.cache.iter().position(|line|line.address==base);
-            if slot.is_none() {
-                slot=self.cache.iter().position(|line|line.address==u32::MAX)
-                    .or_else(||self.cache.iter().enumerate().min_by_key(|(_,line)|line.stamp).map(|(i,_)|i));
-                let line=&mut self.cache[slot.unwrap()];
+            let (base,from)=(a&!127,(a&127) as usize);
+            let n=(128-from).min(bytes.len()-i);
+            // The line for this address, or else the one unused for longest;
+            // an empty one has never been used.
+            let slot=self.cache.iter().position(|line|line.address==base).unwrap_or_else(|| {
+                let slot=self.cache.iter().enumerate().min_by_key(|(_,line)|(line.address!=u32::MAX,line.stamp)).map_or(0,|(i,_)|i);
+                let line=&mut self.cache[slot];
                 *line=TextureCacheLine::EMPTY; line.address=base;
-            }
+                slot
+            });
             self.tick=self.tick.wrapping_add(1);
-            let line=&mut self.cache[slot.unwrap()]; line.stamp=self.tick;
-            let offset=(a-base) as usize;
-            let mask=1u8<<(offset&7);
-            if line.valid[offset>>3]&mask!=0 { out[i]=line.bytes[offset]; }
-            else { line.bytes[offset]=bytes[i]; line.valid[offset>>3]|=mask; }
+            let line=&mut self.cache[slot]; line.stamp=self.tick;
+            let wanted=(!0u128>>(128-n))<<from;
+            let held=line.valid&wanted;
+            if held==0 { line.bytes[from..from+n].copy_from_slice(&bytes[i..i+n]); }
+            else if held==wanted { out[i..i+n].copy_from_slice(&line.bytes[from..from+n]); }
+            else { for j in 0..n {
+                if held>>(from+j)&1!=0 { out[i+j]=line.bytes[from+j]; } else { line.bytes[from+j]=bytes[i+j]; }
+            } }
+            line.valid|=wanted;
+            i+=n;
         }
     }
 
@@ -2396,6 +2406,41 @@ mod tests {
             rig.words(0x1000, &[0, !0, 10<<16 | 10, 100, 64<<16 | 64, !0, 50<<16 | 50, 100]);
             assert_eq!(watch(rig, &list).texel, 0xff00_0000 | (level+1)*0x10101, "level {level}");
         }
+    }
+
+    /// The texture cache, a line at a time, against one that looks every byte
+    /// up: the same bytes, stale ones included, whatever is read in turn.
+    #[test]
+    fn the_texture_cache_gives_what_a_bytewise_one_does() {
+        struct Line { address: u32, stamp: u32, held: [Option<u8>;128] }
+        let mut lines: Vec<Line> = Vec::new();
+        let (mut memory, mut tick, mut seed) = (vec![0u8; 0x8000], 0, 1u32);
+        let mut next = |n: u32| { seed ^= seed<<13; seed ^= seed>>17; seed ^= seed<<5; seed%n };
+        let mut textures = Textures::new();
+        let mut stale = 0;
+        for round in 0..4000 {
+            if round%500 == 499 { textures.flush(); lines.clear(); }
+            for _ in 0..40 { let at = next(0x8000); memory[at as usize] = next(256) as u8; }
+            let from = next(0x7800);
+            let n = 1 + if round%7 == 0 { next(0x8000-from) } else { next(600) };
+            let bytes = &memory[from as usize..(from+n) as usize];
+            let mut out = vec![0; n as usize];
+            textures.cache_read(0x0800_0000+from, bytes, &mut out);
+            for (i, &byte) in bytes.iter().enumerate() {
+                let a = 0x0800_0000 + from + i as u32;
+                let slot = lines.iter().position(|l| l.address == a&!127).unwrap_or_else(|| {
+                    if lines.len() == 64 { let old = (0..64).min_by_key(|&i| lines[i].stamp).unwrap(); lines.remove(old); }
+                    lines.push(Line { address: a&!127, stamp: 0, held: [None;128] });
+                    lines.len()-1
+                });
+                tick += 1;
+                lines[slot].stamp = tick;
+                let want = *lines[slot].held[(a&127) as usize].get_or_insert(byte);
+                stale += (want != byte) as u32;
+                assert_eq!(out[i], want, "round {round}, byte {i}");
+            }
+        }
+        assert!(stale > 1000, "{stale}");
     }
 
     /// Every triangle of a strip says it belongs to one primitive, and the

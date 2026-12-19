@@ -640,16 +640,19 @@ static void fixture(unsigned mode) {
     }
     if (mode==128) {
         /* A square copied from its place to the next one, again and again:
-         * each copy samples what the one before it drew. */
+         * each copy samples what the one before it drew. Each primitive
+         * begins with a piece that nothing has been drawn over. */
         rect(0,0,64,64,10000,GREEN);
         cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
         cmd(0xa0, 0); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0909);
         cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
         cmd(0xcb, 0); cmd(0x1e, 1);
         for (unsigned i=0; i<6; ++i) {
+            ram[cursor++] = 240<<16 | i*64; vertex(i*64, 200, 10000, 0xffffffff);
+            ram[cursor++] = 248<<16 | (i*64+8); vertex(i*64+8, 208, 10000, 0xffffffff);
             ram[cursor++] = i*64; vertex(i*64+64, 0, 10000, 0xffffffff);
             ram[cursor++] = 64<<16 | (i*64+64); vertex(i*64+128, 64, 10000, 0xffffffff);
-            cmd(0x04, 6 << 16 | 2);
+            cmd(0x04, 6 << 16 | 4);
         }
     }
     if (mode==85) {

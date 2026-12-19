@@ -43,9 +43,9 @@ struct GeGxm {
     int open;
     GeSurface target, first;
     /* The last copy of a buffer made for draws that sample the buffer they
-     * draw into: of which, for which primitive, and the part of the buffer
-     * drawn over since. */
-    struct { int valid; GeSurface of; uint32_t primitive; float drawn[4]; } aside;
+     * draw into: of which, and the parts of the buffer drawn over since, by
+     * the primitive under way and by those before it. */
+    struct { int valid; GeSurface of; uint32_t primitive; float drawn[4], now[4]; } aside;
     /* What the context already holds, so a draw sets only what it changes.
      * `held` is 0 before the first draw of a scene: a scene starts with
      * nothing known, and a reserved uniform buffer has to be filled, so the
@@ -365,6 +365,13 @@ static void sampled(const GeVertex *v, uint32_t count, const GeRaster *r, float 
         part[j+2] = from[j] + (high + 1 < size[j] ? high + 1 : size[j]);
     }
 }
+static const float nowhere[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+static void join(float to[4], const float part[4]) {
+    for (unsigned j = 0; j < 2; ++j) {
+        if (part[j] < to[j]) to[j] = part[j];
+        if (part[j+2] > to[j+2]) to[j+2] = part[j+2];
+    }
+}
 static int same_buffer(const GeSurface *a, const GeSurface *b) {
     return a->address == b->address && a->stride == b->stride && a->format == b->format;
 }
@@ -401,8 +408,8 @@ static int copy_aside(GeGxm *g, const GeSurface *of) {
     if (rc || ended) return rc ? rc : ended;
     g->aside.valid = 1;
     g->aside.of = *of;
-    g->aside.drawn[0] = g->aside.drawn[1] = 1e9f;
-    g->aside.drawn[2] = g->aside.drawn[3] = -1e9f;
+    memcpy(g->aside.drawn, nowhere, sizeof nowhere);
+    memcpy(g->aside.now, nowhere, sizeof nowhere);
     return 0;
 }
 
@@ -560,22 +567,25 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     /* What has been drawn into the open scene is not in memory to be sampled
      * until the scene ends. */
     const Color *aside = NULL;
+    if (g->aside.primitive != r->primitive) {
+        join(g->aside.drawn, g->aside.now);
+        memcpy(g->aside.now, nowhere, sizeof nowhere);
+        g->aside.primitive = r->primitive;
+    }
     if (r->source.address && same_buffer(&r->source, &r->target)) {
         float part[4];
         const float *drawn = g->aside.drawn;
         sampled(vertices, count, r, part);
         /* Within a primitive the copy stays as it is, as the GE's texture
-         * cache does; another makes a new one only if it samples something
-         * drawn since. A mesh may sample its buffer ten thousand times. */
+         * cache does: only what earlier ones have drawn since calls for a new
+         * one. A mesh may sample its buffer ten thousand times. */
         int usable = g->aside.valid && g->surfaces.shade.bytes && same_buffer(&g->aside.of, &r->target)
-            && g->aside.of.height >= r->target.height && ((r->primitive && r->primitive == g->aside.primitive)
-            || part[0] >= drawn[2] || part[2] <= drawn[0] || part[1] >= drawn[3] || part[3] <= drawn[1]);
+            && g->aside.of.height >= r->target.height && (part[0] >= drawn[2] || part[2] <= drawn[0] || part[1] >= drawn[3] || part[3] <= drawn[1]);
         if (!usable) {
             int rc = copy_aside(g, &r->target);
             if (!rc) rc = begin(g, &r->target);
             if (rc) return rc;
         }
-        g->aside.primitive = r->primitive;
         aside = &g->surfaces.shade;
     }
     if (g->aside.valid && same_buffer(&g->aside.of, &r->target)) {
@@ -583,10 +593,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         /* Pixels brought in from memory were never in the copy. */
         if (!r->primitive) g->aside.valid = 0;
         covered(vertices, count, r, part);
-        for (unsigned j = 0; j < 2; ++j) {
-            if (part[j] < g->aside.drawn[j]) g->aside.drawn[j] = part[j];
-            if (part[j+2] > g->aside.drawn[j+2]) g->aside.drawn[j+2] = part[j+2];
-        }
+        join(g->aside.now, part);
     }
     void *start = g->arena + g->used;
     /* A draw that samples the buffer it draws into reads the pixels the
