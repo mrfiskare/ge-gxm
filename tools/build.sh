@@ -33,3 +33,4 @@ vita-make-fself -c build/vita/gecheck.velf build/vita/eboot.bin
 vita-mksfoex -s TITLE_ID=GEGPU0001 -s APP_VER=01.00 'GE GXM Conformance' build/vita/param.sfo
 vita-pack-vpk -s build/vita/param.sfo -b build/vita/eboot.bin -a THIRD_PARTY.md=THIRD_PARTY.md \
     -a .deps/nativeres/LICENSE=LICENSE build/vita/gecheck.vpk
+python3 tools/build_manifest.py build/vita/gecheck.vpk

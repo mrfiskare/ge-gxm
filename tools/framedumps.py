@@ -174,12 +174,17 @@ class Run:
             self.names = wanted
         self.about = dict(collection=commit(self.collection), package=digest(args.vpk), converter=digest(TOOLS/'ppplay.py', TOOLS/'ppdmp.py'),
             platform=args.platform)
+        manifest = args.vpk.with_suffix('.build.json')
+        self.build = json.loads(manifest.read_text(encoding='utf-8')) if manifest.is_file() else None
+        if self.build is not None and self.build['package'] != self.about['package']:
+            sys.exit('Build manifest does not belong to this VPK')
         key = hashlib.sha256(json.dumps(self.about, sort_keys=True).encode()).hexdigest()[:12]
         self.home = (args.out/f'{args.platform.split()[0].lower()}-{key}').resolve()
         (self.home/'pictures').mkdir(parents=True, exist_ok=True)
         (self.home/'depth').mkdir(exist_ok=True)
         (self.home/'run.json').write_text(json.dumps(self.about, indent=1))
         self.journal = self.home/'results.jsonl'
+        self.sessions = self.home/'sessions.jsonl'
         # What happened to dumps that took a whole run down, kept apart from
         # what they gave when tried again alone.
         self.lost = self.home/'batch-failures.jsonl'
@@ -244,6 +249,11 @@ class Run:
 
     def run(self):
         waiting = [name for name in self.names if name not in self.results]
+        if waiting:
+            with self.sessions.open('a', encoding='utf-8') as f:
+                f.write(json.dumps(dict(build=self.build, batch=self.args.batch, limit=self.args.limit,
+                    stall_timeout=self.args.stall_timeout, vita3k=f'{vita3k.BUILD}-{vita3k.COMMIT}',
+                    queued=len(waiting))) + '\n')
         print(f'{len(self.names)} dumps, {len(waiting)} to do; results in {self.home}', flush=True)
         began, suspects = time.monotonic(), []
         with ProcessPoolExecutor(self.args.workers) as pool:
@@ -298,6 +308,7 @@ class Run:
         in_batches = {f['name'] for f in failures if not f['alone'] and f['name'] in names}
         alone = {f['name'] for f in failures if f['alone'] and f['name'] in names}
         summary = dict(self.about, vita3k=f'{vita3k.BUILD}-{vita3k.COMMIT}' if self.args.platform == 'Vita3K' else None, dumps=len(self.names),
+            build=self.build, comparator=digest(Path(tools)/'image_compare.py'),
             totals={kind: totals[kind] for kind in ('exact', 'close', 'wrong', 'refused', 'crashed', 'no reference')},
             pending=totals['pending'], reference_counts=dict(colour=len(colour_refs), depth=len(depth_refs)),
             depth={kind: sum(entry['depth_outcome'] == kind for entry in out) for kind in ('exact', 'within one', 'different', 'not compared')},
