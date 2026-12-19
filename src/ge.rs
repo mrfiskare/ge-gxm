@@ -1362,12 +1362,15 @@ impl Visitor<'_> {
             raster.pixel[15] = if clear && write_alpha {[-1.0,0.0,0.0,0.0]} else {
                 match stencil_write { Some(0)=>[1.0,0.0,0.0,0.0],Some(v)=>[2.0,v as f32,0.0,0.0],None=>[0.0;4] }
             };
-            if let Some((_,reference,_,op,..))=shader_stencil { raster.pixel[15]=[op as f32,reference as f32,0.0,0.0]; }
+            // One count is the smallest step the format can hold: of 8 bits,
+            // of 4, or of the single one in 5551. 565 counts nothing.
+            let count=[0.0,255.0,17.0,1.0][frame_format as usize];
+            if let Some((_,reference,_,op,..))=shader_stencil { raster.pixel[15]=[op as f32,reference as f32,count,0.0]; }
             raster.pixel[16] = packed(ge.used(0xd9)&ge.used(0xda));
             raster.pixel[16][3]=if !clear && ge.used(0x27)!=0 {(ge.used(0xd8)+1) as f32} else {0.0};
             raster.pixel[17] = packed(ge.used(0xda));
             raster.pixel[24]=frame_bits(frame_format);
-            raster.pixel[18]=shader_stencil.map_or([0.0;4],|(_,reference,_,_,fail,_)|[fail as f32,reference as f32,alpha_mask as f32,0.0]);
+            raster.pixel[18]=shader_stencil.map_or([0.0;4],|(_,reference,_,_,fail,_)|[fail as f32,reference as f32,alpha_mask as f32,count]);
             raster.depth_fail=shader_stencil.map_or(0,|(..,zfail)| zfail);
         }
         // The per draw part of the GE's mip level: slope mode takes it from
@@ -2326,6 +2329,26 @@ mod tests {
         assert_eq!((corner(16.0), corner(48.0)), (Some((0.0,0.0)), Some((1.0,0.5))));
     }
 
+    #[test]
+    fn the_stencil_counts_in_the_steps_its_format_holds() {
+        extern "C" fn counts(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+            unsafe { (*p.cast::<(Rig,Vec<(f32,f32)>)>()).1.push(((*r).pixel[15][2], (*r).pixel[18][3])); }
+            0
+        }
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 {
+            write(unsafe { &raw mut (*p.cast::<(Rig,Vec<(f32,f32)>)>()).0 }.cast(), address, n)
+        }
+        for (format, count) in [0.0, 255.0, 17.0, 1.0].into_iter().enumerate() { for ops in [0x04_0000, 0x05_0000, 0x00_0004, 0x00_0005] {
+            let mut seen = (Rig::new(), Vec::<(f32,f32)>::new());
+            seen.0.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011c, 0x9c00_0000, 0x9d00_0200, 0xd200_0000 | format as u32, 0x1600_0000 | 271<<10 | 479,
+                0xd500_0000 | 271<<10 | 479, 0x2400_0001, 0xdcff_2006, 0xdd00_0000 | ops, 0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+            for (i,(x,y)) in [(0u32,0u32),(400,0),(0,200)].into_iter().enumerate() { seen.0.words(0x1000+i*12, &[0xff00ff00, y<<16 | x, 100]); }
+            let mut ge = Ge::new();
+            assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+            assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(counts), (&raw mut seen).cast()) }, 0);
+            assert_eq!(seen.1, [(count, count)], "format {format} ops {ops:x}");
+        } }
+    }
     /// No stencil state is refused: what GXM's own cannot do goes to the
     /// shader that can.
     #[test]

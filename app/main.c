@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "buffers loaded in turn", "triangles past every edge"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "buffers loaded in turn", "triangles past every edge", "stencil in every format"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -567,6 +567,28 @@ static void fixture(unsigned mode) {
         vertex_float(233.3f, 131.9f, 10000, GREEN);
         for (unsigned i=0;i<9;i++) vertex_float(rim[i][0], rim[i][1], 10000, GREEN);
         cmd(0x04, 5 << 16 | 10);
+    }
+    if (mode==125) {
+        /* The stencil of each pixel format, seen through the alpha of a
+         * texture: one count from nothing is the smallest step the format
+         * has. 565 has none, which a test against 0 passes. */
+        static const unsigned counted[4] = {0, 255, 17, 1};
+        for (unsigned format=0; format<4; ++format) {
+            cmd(0x9c, 0x88000); cmd(0xd2, format);
+            cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x1e, 0); cmd(0x22, 0);
+            cmd(0xd3, 0x301); rect(0,0,64,64,0,RED); cmd(0xd3, 0);
+            cmd(0x24, 1); cmd(0xdc, 0xff0000 | (format ? 1 : 2)); cmd(0xdd, 0x040000);
+            rect(0,0,64,64,10000,GREEN);
+            cmd(0x24, 0); cmd(0x9c, 0); cmd(0xd2, 3);
+            cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+            cmd(0xa0, 0x88000); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0606);
+            cmd(0xc3, format); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+            cmd(0xcb, 0); cmd(0x1e, 1);
+            cmd(0x22, 1); cmd(0xdb, 0xff0000 | counted[format]<<8 | (format ? 2 : 1));
+            ram[cursor++] = 0; vertex(32+format*104, 64, 10000, 0xffffffff);
+            ram[cursor++] = 64<<16 | 64; vertex(96+format*104, 128, 10000, 0xffffffff);
+            cmd(0x04, 6 << 16 | 2);
+        }
     }
     if (mode==85) {
         /* A rectangle whose depth runs across it, with a depth range that
@@ -1152,6 +1174,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==122) return x>=91 && x<=257 && y>=65 && y<=174 ? x<176 ? GREEN : RED : BLUE;
     if (mode==123) return x>=64 && x<320 && y>=64 && y<192 ? RED : BLUE;
     if (mode==124) return GREEN;
+    if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? GREEN : BLUE;
     if (mode==114) return x>=80 && x<336 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==85) return x>=144 && x<272 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==113 && x>=64 && x<320 && y>=64 && y<192) {

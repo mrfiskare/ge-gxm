@@ -104,6 +104,12 @@ float4 sampleGE(sampler2D tex, float2 uv, float4 size, float4 lod, float detail)
 // up in q.
 #define PLANE_AT(p0, p1, px) (((p0).x + (p0).y*(px).x + (p0).z*(px).y \
     + floor(((p1).x + (p1).y*(px).x + (p1).z*(px).y)*(1.0/16384))) * (p0).w)
+// Alpha as the buffer's format holds it: 565 has none and reads back as opaque
+// where it is sampled, 5551 has one bit and 4444 four.
+float heldAlpha(float4 frame, float a) {
+    if (frame.y<=0) return a;
+    return frame.x==0 ? 255.0 : frame.x==1 ? (a>=128 ? 255.0 : 0.0) : frame.x==2 ? floor(a*(1.0/16))*17 : a;
+}
 __nativecolor __regformat unsigned char4 main(
     __regformat unsigned char4 target:FRAGCOLOR, float4 pos:WPOS,
     float2 uv:TEXCOORD0, float4 color:TEXCOORD1, float3 fog:TEXCOORD2,
@@ -125,6 +131,9 @@ __nativecolor __regformat unsigned char4 main(
     if (any(px<scissor.xy) || any(px>scissor.zw)) discard;
     float4 src=floor(color*(255/fog.y)+0.01);
     float4 dst=(float4)target;
+    // To blending and the stencil the alpha 565 lacks is 0 (ppsspp-ref
+    // DrawPixel.cpp GetPixelColor, GetPixelStencil).
+    if (frame.y>0 && frame.x==0) dst.a=0;
     if (texMode.x>=0) {
         // 1/q, where q is the screen-linear 1/w: w, less the third coordinate
         // a projective texgen gives.
@@ -175,7 +184,7 @@ __nativecolor __regformat unsigned char4 main(
     // after Rasterizer.cpp has applied both).
     unsigned char3 masked=(unsigned char3)src.rgb & (unsigned char3)colorMask.rgb;
     float a=(float)((unsigned char)src.a & (unsigned char)test.w);
-    float s=(float)(target.a & (unsigned char)stencil.w);
+    float s=(float)((unsigned char)dst.a & (unsigned char)stencil.w);
     // The alpha test applies whenever it is enabled; with it off the bounds
     // in test always pass, so no separate gate is needed (state.w is the
     // logic operation).
@@ -184,18 +193,16 @@ __nativecolor __regformat unsigned char4 main(
         (colorRef.a==4 && all(masked==(unsigned char3)colorRef.rgb))) discard;
     float stencilPasses=(s-stencil.x)*(stencil.y-s)*stencil.z;
     if (stencilPasses<0) {
-        float result=target.a;
+        float result=dst.a;
         if (failOp.x==1) result=0;
         else if (failOp.x==2) result=failOp.y;
-        else if (failOp.x==3) result=255-target.a;
-        else if (failOp.x==4) result=min(255.0,(float)target.a+1.0);
-        else if (failOp.x==5) result=max(0.0,(float)target.a-1.0);
-        else if (failOp.x==6) result=target.a>=255 ? 0 : target.a+1;
-        else if (failOp.x==7) result=target.a<=0 ? 255 : target.a-1;
+        else if (failOp.x==3) result=255-dst.a;
+        else if (failOp.x==4) result=min(255.0,dst.a+failOp.w);
+        else if (failOp.x==5) result=max(0.0,dst.a-failOp.w);
         unsigned char mask=(unsigned char)failOp.z;
         unsigned char outputAlpha=(unsigned char)result;
         outputAlpha=(outputAlpha & ~mask)|(target.a & mask);
-        return unsigned char4(target.rgb,outputAlpha);
+        return unsigned char4(target.rgb,(unsigned char)heldAlpha(frame,(float)outputAlpha));
     }
     if (blendMode.w>0) {
         float3 sa=blendTerm(src.rgb,factor(blendMode.x,dst.rgb,src.a,dst.a,fixA.rgb));
@@ -218,10 +225,8 @@ __nativecolor __regformat unsigned char4 main(
     else if (alphaOp.x==1) src.a=0;
     else if (alphaOp.x==2) src.a=alphaOp.y;
     else if (alphaOp.x==3) src.a=255-dst.a;
-    else if (alphaOp.x==4) src.a=min(255.0,dst.a+1.0);
-    else if (alphaOp.x==5) src.a=max(0.0,dst.a-1.0);
-    else if (alphaOp.x==6) src.a=dst.a>=255 ? 0 : dst.a+1;
-    else if (alphaOp.x==7) src.a=dst.a<=0 ? 255 : dst.a-1;
+    else if (alphaOp.x==4) src.a=min(255.0,dst.a+alphaOp.z);
+    else if (alphaOp.x==5) src.a=max(0.0,dst.a-alphaOp.z);
     unsigned char4 pixel=(unsigned char4)src;
     if (state.z>=0) {
         unsigned char3 u=pixel.rgb,v=target.rgb;
@@ -248,9 +253,7 @@ __nativecolor __regformat unsigned char4 main(
         float3 step=exp2(8-bits);
         float3 held=floor(float3(stored.rgb)/step);
         stored.rgb=(unsigned char3)(held*step+floor(held/exp2(2*bits-8)));
-        float a=(float)stored.a;
-        stored.a=(unsigned char)(frame.x==0 ? 255.0 : frame.x==1 ? (a>=128 ? 255.0 : 0.0)
-            : frame.x==2 ? floor(a*(1.0/16))*17 : a);
+        stored.a=(unsigned char)heldAlpha(frame,(float)stored.a);
     }
     return stored;
 }
