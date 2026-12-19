@@ -952,21 +952,24 @@ fn fetch(ge: &GeState, mem: &mut impl PspMemory, f: nativeres_core::vertex::Vert
     };
     let (mut raw, mut normal, z) = target(0)?;
     if targets>1 {
-        // The targets' values are summed by weight; a colour is cut to whole
-        // numbers. On the screen only the colour has targets.
-        let mut sum = [0.0f32;12];
+        // The targets' values are summed by weight in the GE's adder (PPSSPP
+        // GEMorphComponent, from gpu/probe exp67, exp107), the weights of the
+        // bones too; a colour is cut to whole numbers. On the screen only the
+        // colour has targets.
+        let mut sum = [0.0f32;20];
         for k in 0..targets {
             let (v,n,_) = if k==0 { (raw,normal,None) } else { target(k)? };
             let n = n.unwrap_or([0.0;3]);
             let c = v.color.unwrap_or(0).to_le_bytes().map(f32::from);
-            let values = [v.position[0],v.position[1],v.position[2],n[0],n[1],n[2],v.texcoord[0],v.texcoord[1],c[0],c[1],c[2],c[3]];
-            for (sum,v) in sum.iter_mut().zip(values) { *sum += v*weights[k as usize]; }
+            let values = v.position.into_iter().chain(n).chain(v.texcoord).chain(c).chain(v.weights);
+            for (sum,v) in sum.iter_mut().zip(values) { *sum = gelight::add_product(*sum,v,weights[k as usize]); }
         }
         raw.color = raw.color.map(|_| u32::from_le_bytes([8,9,10,11].map(|i| sum[i] as u8)));
         if !through {
             raw.position = [sum[0],sum[1],sum[2]];
             normal = normal.map(|_| [sum[3],sum[4],sum[5]]);
             raw.texcoord = [sum[6],sum[7]];
+            raw.weights.copy_from_slice(&sum[12..]);
         }
     }
     if through {
@@ -978,9 +981,9 @@ fn fetch(ge: &GeState, mem: &mut impl PspMemory, f: nativeres_core::vertex::Vert
         raw.position = raw.position.map(|v| v*f.position_scale());
         raw.texcoord = raw.texcoord.map(|v| v*f.texcoord_scale());
         if weight_count!=0 {
-            let skin = gelight::skin_matrix(ge,&raw.weights,weight_count);
-            raw.position = gelight::apply43(&skin,raw.position,true);
-            normal = normal.map(|n| gelight::apply43(&skin,n,false));
+            let bones = &raw.weights[..weight_count];
+            raw.position = gelight::skin(ge,bones,raw.position,true);
+            normal = normal.map(|n| gelight::skin(ge,bones,n,false));
         }
     }
     Ok(Fetched { position: raw.position, normal, color: raw.color, texcoord: raw.texcoord })
@@ -2928,6 +2931,49 @@ mod tests {
         }
         play(&mut r, &list);
         assert_eq!(r.draws.iter().map(|v| (v.x,v.y)).collect::<Vec<_>>(), [(96.0,64.0),(224.0,64.0),(96.0,128.0)]);
+    }
+
+    /// Bones and morph targets go through the GE's adder, which drops what is
+    /// below the last bit of the larger number each time, and the targets of a
+    /// bone's weight are summed like any other value.
+    #[test]
+    fn bones_and_targets_are_added_like_the_ge_s() {
+        // 1 and then three times less than the last of its 15 bits.
+        let small = 1.5f32/65536.0;
+        assert_eq!((0..3).fold(1.0, |sum,_| gelight::add_product(sum,small,1.0)), 1.0);
+        assert_eq!(gelight::add_product(1.0,small,2.0), 1.0+1.0/32768.0);
+        let mut ge = GeState::new();
+        // One bone: a third, whose product with a weight of a third the GE
+        // cuts to 15 bits below the first (steps of 2^-19), and a
+        // translation, beside which only steps of 2^-17 are left of it.
+        let third = f32::from_bits(0x3eaa_aa00);
+        for (i,v) in [(0,third),(4,1.0),(8,1.0),(9,1.0)] { ge.matrices.bones[i] = v; }
+        let entry = (f64::from(third)*f64::from(third)*524288.0).floor()/524288.0;
+        assert_eq!(gelight::skin(&ge,&[third],[1.0,0.0,0.0],false)[0] as f64, entry);
+        let moved = gelight::skin(&ge,&[third],[1.0,0.0,0.0],true)[0] as f64;
+        assert_eq!(moved, f64::from(third)+(entry*131072.0).floor()/131072.0);
+
+        // A weight of 1 in one target and 0 in the other, half of each, moves
+        // the vertex by half of what its bone does.
+        let mut r = Rig::new();
+        let mut list = vec![0x1008_0000];
+        transformed(&mut list);
+        list.extend([0x0100_1000, 0x1204_0780, 0x2c3f_0000, 0x2d3f_0000, 0x2a00_0000]);
+        for i in 0..12 { list.push(0x2b00_0000 | match i { 0|4|8 => 0x40_0000, _ => 0 }); }
+        list.extend([0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+        for (i,(x,y)) in [(0.25f32,0.25f32),(0.5,0.25),(0.25,0.5)].into_iter().enumerate() {
+            for target in 0..2 {
+                r.words(4096+32*i+16*target, &[if target==0 { 1.0f32 } else { 0.0 }.to_bits(), x.to_bits(), y.to_bits(), 0]);
+            }
+        }
+        play(&mut r, &list);
+        let mut plain = Rig::new();
+        let mut list = vec![0x1008_0000];
+        transformed(&mut list);
+        list.extend([0x0100_1000, 0x1200_0180, 0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+        for (i,(x,y)) in [(0.25f32,0.25f32),(0.5,0.25),(0.25,0.5)].into_iter().enumerate() { plain.words(4096+12*i, &[x.to_bits(), y.to_bits(), 0]); }
+        play(&mut plain, &list);
+        assert_eq!(r.draws.iter().map(|v| (v.x,v.y)).collect::<Vec<_>>(), plain.draws.iter().map(|v| (v.x,v.y)).collect::<Vec<_>>());
     }
 
     /// A stall splits a list anywhere, so what one run leaves for the next

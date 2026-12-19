@@ -565,32 +565,35 @@ impl Lights {
     }
 }
 
-/// The bone matrices summed by their weights, as the vertex decoder builds
-/// the matrix it skins with (PPSSPP `ComputeSkinMatrix`): a zero weight
-/// contributes nothing at all.
-pub fn skin_matrix(ge: &GeState, weights: &[f32], count: usize) -> [f32; 12] {
-    let mut out = [0.0f32; 12];
-    for (index, &weight) in weights.iter().take(count).enumerate() {
-        if weight == 0.0 {
+/// One term more of a sum the GE runs through its adder: `a` times `b`, as
+/// its 24-bit floats hold that.
+pub fn add_product(sum: f32, a: f32, b: f32) -> f32 {
+    let term = product_to_f24(f64::from(truncate24(a)) * f64::from(truncate24(b)));
+    truncate24(add(sum, term))
+}
+
+/// `v`, a position or (`translate` false) a normal, through the bones its
+/// weights name, the way a PSP adds it up (PPSSPP `ApplyGESkinning`, from
+/// gpu/probe exp68, exp70, exp71): each bone's entries times its weight, and
+/// one sum through all the bones, of the translation and then x, y and z.
+pub fn skin(ge: &GeState, weights: &[f32], v: [f32; 3], translate: bool) -> [f32; 3] {
+    let mut out = [0.0f32; 3];
+    for (index, &weight) in weights.iter().enumerate() {
+        if truncate24(weight) == 0.0 {
             continue;
         }
         let bone = ge.matrices.bone(index);
-        for (value, &entry) in out.iter_mut().zip(bone.iter()) {
-            *value += weight * entry;
+        for (row, sum) in out.iter_mut().enumerate() {
+            let entry = |column: usize| add_product(0.0, weight, bone[3*column + row]);
+            if translate {
+                *sum = add_product(*sum, 1.0, entry(3));
+            }
+            for column in 0..3 {
+                *sum = add_product(*sum, v[column], entry(column));
+            }
         }
     }
     out
-}
-
-/// `position` (or a normal, with `translate` false) through a 4x3 matrix in
-/// the GE's column-major layout.
-pub fn apply43(matrix: &[f32; 12], position: [f32; 3], translate: bool) -> [f32; 3] {
-    core::array::from_fn(|row| {
-        matrix[row] * position[0]
-            + matrix[3 + row] * position[1]
-            + matrix[6 + row] * position[2]
-            + if translate { matrix[9 + row] } else { 0.0 }
-    })
 }
 
 /// `GERsqrt`'s segments: start in units of 2^-16 and slope per step of the
