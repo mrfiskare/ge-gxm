@@ -189,6 +189,7 @@ impl Textures {
             return Ok((8,8,1,NOTHING.as_ptr().cast()));
         }
         let mut desc = texture::describe_current_texture(ge);
+        desc.buffer_width = texture_stride(ge.used(0xa8), desc.format);
         // nativeres_core keeps mip levels behind a menu option; here they are
         // always wanted, slope mode included, and without its native
         // resolution level bias (mode 2).
@@ -214,7 +215,10 @@ impl Textures {
             // (ppsspp-ref Rasterizer.cpp CalculateSamplingParams).
             let detail=((lod>>16) as u8 as i8 as i32).clamp(0,max as i32*16);
             if filter&2!=0 && detail&15!=0 {
-                if let Some(mip)=texture::describe_levels(ge,&desc) {
+                if let Some(mut mip)=texture::describe_levels(ge,&desc) {
+                    for i in 0..mip.count as usize {
+                        mip.levels.buffer_width[i]=texture_stride(ge.used(0xa8+i as u8),desc.format) as u16;
+                    }
                     let level=(detail>>4) as usize;
                     if level+1 < mip.count as usize {
                         let next=ge.used(0xb8+level as u8);
@@ -228,7 +232,7 @@ impl Textures {
             palette_offset=level_palette(ge,&desc,level as usize);
             let width=ge.used(0xa8+level);
             desc.address=(ge.used(0xa0+level)&0xfffff0)|(width&0xf0000)<<8;
-            desc.buffer_width=width&0x7ff;
+            desc.buffer_width=texture_stride(width, desc.format);
             self.declared=(1<<(size&15),1<<(size>>8));
             desc.width=1<<(size&15).min(9);
             desc.height=1<<(size>>8).min(9);
@@ -480,7 +484,7 @@ fn mip_levels(ge: &GeState, base: &nativeres_core::frame::TextureDescriptor)
             halves&=across==(before&15).saturating_sub(1) && down+1==before>>4;
         }
         levels.address[i]=if level==0 {base.address} else {physical((address&0xff_fff0)|(width&0xf_0000)<<8)};
-        levels.buffer_width[i]=if level==0 {base.buffer_width as u16} else {(width&0x7ff) as u16};
+        levels.buffer_width[i]=if level==0 {base.buffer_width as u16} else {texture_stride(width, base.format) as u16};
         levels.log2_size[i]=(across|down<<4) as u8;
         packed[i/3]|=(across|down<<4)<<(8*(i%3));
         slot=slot.max(1u32<<down);
@@ -577,6 +581,17 @@ fn cut_depth(poly: &[Vertex], depth: f32, keep_above: bool, out: &mut [Vertex; 8
 fn projective_texgen(ge: &GeState) -> bool {
     let m = &ge.matrices.texgen;
     m[2]!=0.0 || m[5]!=0.0 || (m[8]!=0.0 && (ge.used(0xc0)>>8)&3 != 1) || m[11]!=1.0
+}
+
+/// The GE's row pitch wraps at 2048 texels. Uncompressed formats address
+/// complete 16-byte chunks and have a minimum pitch of one chunk (PPSSPP
+/// TextureDecoder.cpp GetTextureBufw); zero does not mean the logical width.
+fn texture_stride(word: u32, format: u8) -> u32 {
+    let chunk = match format {
+        0..=2 | 6 => 8, 3 | 7 => 4, 4 => 32, 5 => 16, 8 => 32, 9 | 10 => 16, _ => return 0,
+    };
+    let width = word & 0x7ff;
+    if format <= 7 { (width & !(chunk-1)).max(chunk) } else if width == 0 { chunk } else { width }
 }
 
 /// How many bytes a texture's rows span when the GE reads `width` texels from
@@ -3115,6 +3130,28 @@ mod tests {
         let user = (&mut pair as *mut (Vec<u8>,Vec<u32>)).cast();
         assert_eq!(unsafe { ge_run(&mut ge, 0, 100, Some(read_vram), Some(record), user) }, 0);
         assert_eq!(pair.1, (0..64).map(|i| 0xff00_0000 | i).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn wrapped_texture_pitch_uses_a_sixteen_byte_row() {
+        // An 8×4 ABGR texture with a zero encoded pitch advances four
+        // texels per row, regardless of its eight-texel logical width.
+        let mut rig = Rig::new();
+        let address = BASE + 0x400;
+        for i in 0..20 { rig.words(0x400 + 4*i, &[0xff00_0000 | i as u32]); }
+        let mut state = GeState::new();
+        for word in [0xa000_0400, 0xa808_0800, 0xb800_0203, 0xc300_0003, 0xc900_0100] {
+            state.set_register(Command(word));
+        }
+        assert_eq!(state.texture_address(), address);
+        let mut textures = Textures::new();
+        let mut vram = Vram::new();
+        let host = Host { read, write: None, draw: None, buffers: None, user: (&mut rig as *mut Rig).cast() };
+        let (w,h,_,p) = textures.decode(&state, &mut vram, &host).unwrap();
+        assert_eq!((w,h), (8,4));
+        let image = unsafe { slice::from_raw_parts(p.cast::<u32>(), 32) };
+        assert_eq!(&image[8..16], &[0xff000004,0xff000005,0xff000006,0xff000007,0xff000008,0xff000009,0xff00000a,0xff00000b]);
+        assert_eq!(image[31], 0xff000013);
     }
 
     #[test]
