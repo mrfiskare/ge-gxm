@@ -10,6 +10,7 @@ int gpu_shutdown(void);
 typedef struct {
     uint32_t (*next)(void *);
     void *user;
+    void (*progress)(const char *phase, uint32_t stall, int rc);
 } GpuJob;
 /* `job` is null for a list that draws one frame of its own, whose pixels are
  * returned. What a recorded frame drew is left to gpu_sync. */

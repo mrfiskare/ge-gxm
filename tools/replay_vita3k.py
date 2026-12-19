@@ -33,6 +33,7 @@ p.add_argument('--probes', type=Path, help='directory of external geprobe snapsh
 p.add_argument('--job-list', type=Path, help='file naming the snapshots to run, one path per line, instead of --probes')
 p.add_argument('--stall-timeout', type=float, help='give up when the log has not grown for this many seconds')
 p.add_argument('--probes-only', action='store_true', help='skip the built-in suite (debugging loop)')
+p.add_argument('--trace-dumps', action='store_true', help='log recorded frame render and write checkpoints')
 p.add_argument('--warm-from', type=Path, help='shader-cache-generated directory from a matching cold run')
 args = p.parse_args()
 if not args.vpk.is_file():
@@ -60,8 +61,8 @@ print(f'Evidence: {evidence.relative_to(Path.cwd())}', flush=True)
 
 # Only this title's own files, left by an earlier run, are replaced.
 shutil.rmtree(app, ignore_errors=True)
-log, stop, pixels, probes, quick = (data / f'gegpu0001.{x}' for x in ('log', 'stop', 'pixels', 'probes', 'quick'))
-for path in (log, stop, pixels, probes, quick):
+log, stop, pixels, probes, quick, trace = (data / f'gegpu0001.{x}' for x in ('log', 'stop', 'pixels', 'probes', 'quick', 'trace'))
+for path in (log, stop, pixels, probes, quick, trace):
     path.unlink(missing_ok=True)
 if jobs:
     with probes.open('wb') as f:
@@ -71,6 +72,8 @@ if jobs:
     (evidence / 'jobs.txt').write_text('\n'.join(job.name for job in jobs), encoding='utf-8')
 if args.probes_only:
     quick.write_bytes(b'1\n')
+if args.trace_dumps:
+    trace.write_bytes(b'1\n')
 (evidence / 'vpk.sha256').write_text(digest + '\n')
 config = evidence / 'config.yml'
 config.write_text(vita3k.CONFIG.format(profile=profile.as_posix(), pipelines=str(args.async_pipelines).lower()), encoding='utf-8')
@@ -112,7 +115,7 @@ with (evidence / 'emulator.log').open('wb') as output:
             ended = 'killed, it did not exit'
         else:
             ended = f'exit code {proc.returncode}'
-        for path in (stop, probes, quick):
+        for path in (stop, probes, quick, trace):
             path.unlink(missing_ok=True)
 
 result = log.read_text(errors='replace') if log.is_file() else ''
@@ -126,7 +129,7 @@ if args.cold:
 print(f'VPK SHA256: {digest}')
 print(f'Emulator SHA256: {hashlib.sha256(exe.read_bytes()).hexdigest()}')
 for line in result.splitlines():
-    if not line.startswith(('PROBE ', 'DUMP ', 'JOB ')) and (not line.startswith('CASE ') or ' mismatches=0 rc=0 ' not in line):
+    if not line.startswith(('PROBE ', 'DUMP ', 'JOB ', 'TRACE ')) and (not line.startswith('CASE ') or ' mismatches=0 rc=0 ' not in line):
         print(line)
 if 'PRESENTED' not in result:
     print(f'The app did not finish: see {evidence / "emulator.log"}')

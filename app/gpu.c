@@ -151,6 +151,8 @@ int gpu_init(void) {
 }
 
 int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, GpuJob *job, const uint32_t **pixels, uint32_t *stride) {
+    void (*progress)(const char *, uint32_t, int) = job ? job->progress : NULL;
+    if (progress) progress("begin", 0, 0);
     CALL(ge_gxm_begin(backend, scale));
     /* A job's list stops wherever the CPU wrote to memory between draws. */
     uint32_t stall = job ? job->next(job->user) : 0;
@@ -158,11 +160,16 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, G
     /* A list that never ends is given up after this many more commands, each
      * time it has gone nowhere else. */
     unsigned spent = 0;
-    while ((rc = ge_gxm_run_memory(backend, ge, stall, 1u<<20, read, write, user)) > 0) {
+    for (;;) {
+        if (progress) progress("run", stall, 0);
+        rc = ge_gxm_run_memory(backend, ge, stall, 1u<<20, read, write, user);
+        if (progress) progress("run-return", stall, rc);
+        if (rc <= 0) break;
         if (rc == 1 && job) { stall = job->next(job->user); spent = 0; }
         else if (rc == 1 || ++spent == 16) break;
     }
     step("run", rc);
+    if (progress) progress("end-scene", 0, rc);
     int ended = step("end", ge_gxm_end(backend));
     if (!rc) rc = ended;
     if (!rc && !job) rc = step("read back", ge_gxm_pixels(backend, 480*scale, 272*scale, pixels, stride));

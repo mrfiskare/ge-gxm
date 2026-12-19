@@ -1113,6 +1113,10 @@ static int feed_load(void) {
     return 0;
 }
 static Ge *feeds;
+static int trace_frames;
+static void frame_progress(const char *phase, uint32_t address, int rc) {
+    record("TRACE %s at=%08x rc=%d\n", phase, (unsigned)address, rc);
+}
 static int feed_write(const Write *w) {
     /* No bytes: the address translation the GE has from here on. */
     if (!w->size && w->from == TRANSLATION) return ge_address_translation(feeds, w->to) ? -61 : 0;
@@ -1142,6 +1146,7 @@ static int feed_write(const Write *w) {
 static uint32_t feed_next(void *reached) {
     uint32_t *at = reached;
     while (!feed.error && feed.loaded && feed.next.at == *at) {
+        if (trace_frames) frame_progress("write", RAM + *at, 0);
         feed.error = feed_write(&feed.next);
         feed.done++;
         if (!feed.error) feed_load();
@@ -1187,7 +1192,7 @@ static int recorded_frame(Ge *ge, SceUID f, unsigned index, const Recorded *r) {
     }
     const uint32_t *pixels = NULL;
     uint32_t stride = 0, reached = ~0u;
-    GpuJob job = {.next=feed_next, .user=&reached};
+    GpuJob job = {.next=feed_next, .user=&reached, .progress=trace_frames ? frame_progress : NULL};
     feeds = ge;
     gpu_reset(ge);
     if (!rc) rc = ge_start(ge, RAM);
@@ -1196,6 +1201,7 @@ static int recorded_frame(Ge *ge, SceUID f, unsigned index, const Recorded *r) {
     unsigned elapsed = (unsigned)(sceKernelGetProcessTimeWide() - began);
     if (!rc) rc = feed.error;
     /* The display scans video memory out, like any other reader of it. */
+    if (trace_frames) frame_progress("scanout", VRAM_BASE, rc);
     if (!rc) rc = gpu_sync(ge, VRAM_BASE, sizeof(vram_memory), 0, guest, guest_write, NULL);
     char names[160];
     unsigned n = 0;
@@ -1665,6 +1671,8 @@ int main(void) {
     const uint32_t *pixels = NULL;
     uint32_t stride;
     unsigned mode=0, scale=2, view=0, last=0;
+    SceIoStat trace;
+    trace_frames = sceIoGetstat("ux0:data/gegpu0001.trace", &trace) == 0;
     int probes = external_probes(ge);
     /* gegpu0001.quick: run the external probes only, for a fast loop. */
     SceIoStat quick;
