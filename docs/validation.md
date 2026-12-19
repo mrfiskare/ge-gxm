@@ -8,32 +8,78 @@ profile with a cold shader cache, at a 1x emulator resolution multiplier.
 
 | Check | Result |
 |---|---|
-| Built-in GXM suite, Vulkan | 226/226: 113 fixtures at 480×272 and 960×544, every pixel compared against an analytic oracle |
-| External PSP exact-colour probes, Vulkan, 480×272 | 95/107 CRC matches; the twelve below are listed, not hidden |
-| Host GE tests | 12/12, including 23 hardware-derived transfer stride/size observations |
-| Recorded PPSSPP frames through this front end and GXM backend | 35/39 rendered (`rc=0`); the four refusals are characterized below |
-| Opcode inventory | 256 rows: 230 restricted, 22 unknown, 3 unsupported, 1 disable-only |
-| Physical Vita, built-in suite | 226/226 on one console, with a clean shutdown; see [below](#physical-vita) |
-| Physical Vita, PSP probes and recorded frames | NOT TESTED |
+| Host GE tests | 58/58, including 23 recorded PSP transfer stride/size observations |
+| Built-in GXM suite, official Vita3K Vulkan | 280/280: 140 fixtures at 480×272 and 960×544 |
+| Built-in GXM suite, physical Vita | 280/280 on one console |
+| PSP exact-colour probes, official Vita3K 4691 | 105/107 CRC matches |
+| PSP exact-colour probes, physical Vita | 100/107 CRC matches; seven mismatches are listed below |
+| PPSSPP framedumps, official Vita3K 4691 | 1,166 outcomes: 273 exact, 709 close, 148 wrong, 5 refused, 3 hung, 28 without colour reference |
+| Framedump depth references, official Vita3K 4691 | 926 exact, 10 within one step, 170 different, 60 not compared |
+| Opcode inventory | 256 rows: 218 implemented, 10 partial, 5 no-op, 2 untested, 21 unknown |
+| Physical Vita framedump sample | NOT RUN on this revision |
 
-Evidence: suite and probes `build/vita3k-1797591000716737200/`; recorded
-frames `build/vita3k-1797590188436599900/`. `guest.log`, `jobs.txt` and
-`guest.pixels` identify cases, expected and actual CRC, rejection stages and
-mismatched raw pixels. Package SHA-256:
-`3828435c283ca76ea3eb6e071e6985a728182417249cda78d4b0933da027253c`, which
-names the artifact these runs used: the VPK is a zip, and its entry times
-change from build to build, so the same sources do not hash the same twice. Vita3K
-executable SHA-256:
-`b344fb177d264ff35f4a45ec01c3be87960e623b003e8cb5e13daad527d7be22`.
+Current package SHA-256: `9da5fc1773b2b0b64fff50b45e925efe1ea09c979cf39a88de81c50960954794`.
+The VPK is a zip whose entry timestamps change from build to build. Official Vita3K
+executable SHA-256: `b344fb177d264ff35f4a45ec01c3be87960e623b003e8cb5e13daad527d7be22`.
+The machine-readable framedump report, pictures, raw logs and device evidence are in ignored
+`build/` directories and are not part of the repository.
 
-Vita3K crashes while the app shuts down. The results are written before that,
-so `tools/replay_vita3k.py` reports it apart from them. The same package shuts
-down cleanly on a console.
+### PPSSPP framedump collection
+
+The collection is `hrydgard/ppsspp-framedumps` commit
+`e94a1c214cbda54ec8c9cb8d8a35734239760030`. All 1,166 dumps have an outcome from
+`tools/framedumps.py`; the run used official Vita3K 4691 (`8041ef142`) and the package above.
+The before/after colour totals are:
+
+| Run | Exact | Close | Wrong | Refused | Crashed/hung | No reference |
+|---|---:|---:|---:|---:|---:|---:|
+| Before the handoff's large fix set | 103 | 138 | 673 | 231 | 1 | 20 |
+| Handoff after its small fixes | 145 | 210 | 632 | 149 | 8 | 22 |
+| Current | 273 | 709 | 148 | 5 | 3 | 28 |
+
+`exact` is pixel-identical;
+`close` passes the collection's `Tools/image_compare.py` thresholds (tolerance 12, 3×3
+neighborhoods, 8×8 block mean tolerance 8); `wrong` exceeds them; `refused` is a nonzero GE
+return; and `crashed` means no progress for 90 seconds both in the batch and in the isolated retry.
+The retry outcome is retained separately from the original batch failure. `no reference` means the
+dump has no PSP colour image.
+
+The five refusals all return `-3`: three `CLUTLOAD` words (`0xc400151e`, `0xc4000e13`,
+`0xc400382f`) in `16157 NPJH50589_0002` through `_0004`, and `PRIM` words (`0x040302a0`)
+in `UCES01264_0002` and `UCUS98744_0001`. The command words are now included in the machine-readable
+report. Whether these are incomplete recordings or unsupported GE behavior has not been established.
+The three hangs are `11573 Call Of Duty Road To Victory Lucky Thirteen Mission Graphics`,
+`12858 Mana Khemia 2 Background Disappear During Conversation on Vulkan_3`, and
+`ULUS10092_0001 SpongeBob The Yellow Avenger`. Each reached `JOB 0` but did not complete before
+the 90-second stall timeout, including its isolated retry.
+
+Grouping the wrong outcomes by collection issue/game family (a useful ranking, not proof of a shared
+cause), the largest groups are: issue 16131 "Software renderer issues" (17 dumps), issue 20002
+UCES01225 dynamic smoke (6), and issues 12519 (Ghost in the Shell), 14223 (performance captures),
+9308 (MLB pitching meter) and 7124 (Yu-Gi-Oh GX), with 3 each. Next are issues 16176 (Brave Story),
+14426 (Brave Story), 11216 (Pursuit Force), 9576 (Kurohyou) and several two-dump families. The
+ranked per-dump `versus.py` comparison is available to reproduce the PSP/software/renderer
+differences. Several 16131 captures have the same error in PPSSPP software and ge-gxm; other members
+have software matching the PSP, so they still need separate investigation. These families have not
+all been attributed to a demonstrated GE rule; this project is not fully compatible. Of 1,116
+available PSP depth references, 170 differ by more than one 16-bit step.
+
+To repeat the full run on Windows after building:
+
+```powershell
+python tools/framedumps.py run <framedumps> --ppsspp <PPSSPP> --vpk build/vita/gecheck.vpk --batch 100 --workers 6
+python tools/framedumps.py report <framedumps> --ppsspp <PPSSPP> --vpk build/vita/gecheck.vpk
+```
+
+The run resumes from its journal. The runner limits each job to the app's 40 MiB job region,
+keeps a failed batch separate from its one-dump retry, and writes reports and pictures under
+ignored `build/framedumps/`. The 40 MiB region was included in the app's `_Static_assert` against
+the measured Vita user-memory budget before it was raised from 6 MiB.
 
 ### The Vita3K version
 
 Official build 4691 is the reference: Windows as above, and the Linux AppImage
-with llvmpipe, a software Vulkan driver, where the suite also passes 226/226.
+with llvmpipe, a software Vulkan driver, where the suite also passes 280/280.
 Both ran with an empty profile and no firmware.
 
 Earlier results in this repository came from a modified local build, 4229.
@@ -47,17 +93,19 @@ what, and which is closer to a console, has not been established.
 
 | | |
 |---|---|
-| Date | 2026-12-18 |
-| Revision | `9aad179` |
-| Package SHA-256 | `3828435c283ca76ea3eb6e071e6985a728182417249cda78d4b0933da027253c`, the one the Vita3K runs above used |
-| Command | `vitactl.py run-app` from [ge-vita-companion](https://github.com/mrfiskare/ge-vita-companion), as in the [README](../README.md#physical-vita) but with `--timeout 400` |
-| Result | `INIT rc=0`, `SUITE cases=226 failed=0`, `DONE rc=0 cleanup=0` |
+| Date | 2026-12-19 |
+| Revision | Current working revision on `framedump-compat` |
+| Package SHA-256 | `9da5fc1773b2b0b64fff50b45e925efe1ea09c979cf39a88de81c50960954794` |
+| Command | `vitactl.py run-app --vpk build/vita/gecheck.vpk --log ux0:data/gegpu0001.log --until '^SUITE cases=' --timeout 900 --stop-file ux0:data/gegpu0001.stop --stopped '^DONE ' --out build/vita-hw/final-probes.log` |
+| Result | `SUITE cases=280 failed=0`; probes `100/107`; `DONE rc=-9 cleanup=0` after the requested stop |
 | Firmware, model and clocks | Not recorded |
 
-Limitations: this is one console, with VitaCompanion 1.12 loaded. Only the
-built-in suite ran; the PSP probes and recorded frames did not. The times in
-the log include synchronization and readback, so they say nothing about GPU or
-game performance.
+This is one console, with VitaCompanion 1.12 loaded. Probe indices 2, 3, 11, 12,
+14, 62 and 63 differ from their expected CRCs. The probe file and pixel dump were
+removed from `ux0:data`, and a final `vitactl.py status` confirmed the companion and
+FTP services online. No framedump was run on the console for this revision. The times
+in the log include synchronization and readback, so they say nothing about GPU or game
+performance.
 
 The first run on this console, at `641acf8`, failed in `gpu_init`. Vita3K had
 accepted all of the following, and a console did not:
@@ -71,18 +119,23 @@ accepted all of the following, and a console did not:
 | The app stopped about 12 seconds into the suite on an idle console | It now sends a power tick for every case. That this is the idle display timer is an inference from the fix. |
 | Shutdown returned `0x80290006`, `0x805B000C` and `0x80024703` in turn | An immediate frame buffer change, a vertex program that was not released, and a pool that was freed while mapped. |
 
-### The four probes that differ in every build
+### Remaining probe differences
 
-| Probe | What it draws | What is known |
+| Platform | Probe(s) | Result and status |
 |---|---|---|
-| `pixel` `exp95 alpha test`, jobs 0 and 1 | A bilinear-filtered through-mode sprite, modulated with texture alpha, against an alpha test for more than zero | Unresolved. The sprite's coordinate planes, corner selection and swap follow PPSSPP's `DrawRectangle` (probes exp57, exp122, exp129), and the colour-only probes of the same sprite pass, so the difference is in how the tested alpha is formed. Not reproduced in a built-in fixture yet. |
-| `texture` `exp58 mip level slope`, job 0 | A slope-mode mip level | The level needs the GE's float-bits logarithm of the pixel's own q (`GELog16`). The fragment program has w's `log2`; turning that into the GE's value needs a second value from the same logarithm, and this shader compiler answers a second value in a fragment's texture address path by evaluating the whole chain once per primitive, which costs whole levels instead of the fraction of one the linear mantissa reading costs. Measured, and left as the smaller error. |
-| `texture` `exp93 auto lod`, job 0 | An automatic mip level from the primitive's gradient | The same limitation. |
+| Vita3K 4691 | `pixel-14`, `pixel-15` | CRC mismatch; unresolved shader/compiler or GE behaviour difference. |
+| Physical Vita | `coverage-6`, `coverage-7`, `coverage-9`, `coverage-10`, `coverage-11`, `pixel-14`, `pixel-15` | CRC mismatch; each was returned with `rc=0`, so these are pixel differences rather than refused lists. Their hardware causes remain unresolved. |
 
-A constant mip level with filtering is not affected: the level is the same
-for every pixel, so the two levels are mixed on the CPU before upload.
+The host GE tests pass 58/58, but that does not establish exact CRC parity for
+these seven hardware cases. Expected CRCs were left unchanged.
 
-### The four recorded frames that do not render
+### The earlier 39-recording smoke test
+
+This small `.ppdmp` smoke-test set predates the full PSP-referenced collection above and has a
+different purpose: it checks that recordings reach the GXM backend. Its refusal notes are retained
+as separate evidence and are not the current framedump totals.
+
+#### Four refusals in that smoke test
 
 | Frames | Refusal | Why |
 |---|---|---|
@@ -108,11 +161,12 @@ Reproduce the external checks on Windows after building. `<reference-root>` is a
 
 ```powershell
 python tools/geprobe.py <reference-root>/pspautotests/tests/gpu/exact --export build/jobs
-python tools/replay_vita3k.py --cold --probes build/jobs
+python tools/replay_vita3k.py --cold
+python tools/replay_vita3k.py --probes build/jobs --probes-only
 python -m pip install cramjam==2.15.0
 python tools/coverage.py <reference-root>/PPSSPP docs/coverage.csv
-python tools/ppplay.py <recordings> --export build/dumps --limit 6291456 --frames 2 --report build/dump-replay.json
-python tools/replay_vita3k.py --cold --probes build/dumps --probes-only
+python tools/framedumps.py run <framedumps> --ppsspp <reference-root>/PPSSPP --vpk build/vita/gecheck.vpk --batch 100 --workers 6
+python tools/framedumps.py report <framedumps> --ppsspp <reference-root>/PPSSPP --vpk build/vita/gecheck.vpk
 ```
 
 

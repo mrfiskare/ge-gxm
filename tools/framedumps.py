@@ -45,8 +45,16 @@ import vita3k
 
 TOOLS = Path(__file__).resolve().parent
 PIXELS = struct.Struct('<4s3I')
+DEPTH = 512*272*2
 PICTURE = 272*480*4
 DUMP = re.compile(r'^DUMP (\d+) (rc=.*)$', re.M)
+GE_COMMANDS = {0x04: 'PRIM', 0xC4: 'CLUTLOAD'}
+
+
+def fault_command(word):
+    """Describe the GE command word retained by ge_fault()."""
+    opcode = word >> 24
+    return dict(word=f'0x{word:08X}', opcode=f'0x{opcode:02X}', name=GE_COMMANDS.get(opcode, 'unknown'))
 
 
 def digest(*paths):
@@ -91,24 +99,49 @@ def judge(task):
         bias=[round(float(-b), 2) for b in bias], black_reference=not psp.any(), black_picture=not ours.any())
 
 
+def judge_depth(task):
+    """Runs in a worker: one depth buffer against the PSP's, over the part the
+    display shows. The GE's depths are whole numbers, so nearly right is a
+    count of pixels one apart, and everything else is a difference."""
+    ours, reference = task
+    data = Path(reference).read_bytes()
+    width, height = struct.unpack_from('<2I', data)
+    psp = np.frombuffer(data, '<u2', width*height, 8).reshape(height, width)[:272, :480].astype(np.int32)
+    with np.load(ours) as held:
+        difference = np.abs(held['depth'][:272, :psp.shape[1]][:, :480].astype(np.int32) - psp)
+    far = int((difference > 1).sum())
+    return dict(depth_outcome='exact' if not difference.any() else 'within one' if not far else 'different',
+        depth_pixels=int((difference != 0).sum()), depth_far=far, depth_largest=int(difference.max()))
+
+
 def parse(log, pixels, names):
     """What the app said about each job, with the picture where there is one."""
     said = {int(i): dict(word.split('=', 1) for word in rest.split()) for i, rest in DUMP.findall(log)}
     started = [int(i) for i in re.findall(r'^JOB (\d+)$', log, re.M)]
-    pictures, at = {}, 0
-    while at + PIXELS.size + PICTURE <= len(pixels):
+    pictures, depths, at = {}, {}, 0
+    while at + PIXELS.size <= len(pixels):
         magic, index, rows, _ = PIXELS.unpack_from(pixels, at)
-        if magic != b'PIXF' or rows != 272:
+        size = {b'PIXF': PICTURE, b'DEPF': DEPTH}.get(magic)
+        if not size or rows != 272:
             raise ValueError(f'the pixel file is damaged at {at}')
-        pictures[index] = np.frombuffer(pixels, np.uint8, PICTURE, at + PIXELS.size).reshape(272, 480, 4)[:, :, :3]
-        at += PIXELS.size + PICTURE
+        at += PIXELS.size
+        if at + size > len(pixels):
+            break  # What was being written when the app stopped.
+        if magic == b'PIXF':
+            pictures[index] = np.frombuffer(pixels, np.uint8, size, at).reshape(272, 480, 4)[:, :, :3]
+        else:
+            depths[index] = np.frombuffer(pixels, '<u2', size//2, at).reshape(272, 512)
+        at += size
     done = {}
     for index, line in said.items():
+        fault = int(line['fault'], 16)
         entry = dict(rc=int(line['rc']), fault=line['fault'], stage=int(line['stage']), dropped=int(line['dropped']),
             ops=[] if line['ops'] == '-' else line['ops'].split(','), elapsed_us=int(line['elapsed_us']))
+        if entry['rc'] < 0 and fault:
+            entry['fault_command'] = fault_command(fault)
         # Older packages read one drawn buffer back instead of video memory.
         entry.update({name: int(line[name]) for name in ('rows', 'columns', 'lost') if name in line})
-        done[names[index]] = entry, pictures.get(index)
+        done[names[index]] = entry, pictures.get(index), depths.get(index)
     unfinished = [names[i] for i in started if i not in said]
     return done, unfinished
 
@@ -132,6 +165,7 @@ class Run:
         key = hashlib.sha256(json.dumps(self.about, sort_keys=True).encode()).hexdigest()[:12]
         self.home = (args.out/f'{args.platform.split()[0].lower()}-{key}').resolve()
         (self.home/'pictures').mkdir(parents=True, exist_ok=True)
+        (self.home/'depth').mkdir(exist_ok=True)
         (self.home/'run.json').write_text(json.dumps(self.about, indent=1))
         self.journal = self.home/'results.jsonl'
         # What happened to dumps that took a whole run down, kept apart from
@@ -146,9 +180,11 @@ class Run:
                     continue  # The line being written when the run was stopped.
                 self.results[entry['name']] = entry
 
-    def save(self, name, entry, picture=None):
+    def save(self, name, entry, picture=None, depth=None):
         if picture is not None:
             Image.fromarray(picture).save(self.home/'pictures'/f'{name}.png')
+        if depth is not None:
+            np.savez_compressed(self.home/'depth'/f'{name}.npz', depth=depth)
         entry = dict(entry, name=name)
         self.results[name] = entry
         with self.journal.open('a', encoding='utf-8') as f:
@@ -186,8 +222,8 @@ class Run:
             with self.lost.open('a', encoding='utf-8') as f:
                 f.write(json.dumps(dict(name=unfinished[-1], alone=len(jobs) == 1, completed_before=len(done),
                     previous=list(done)[-1] if done else None, shutdown=ended[1] if ended else None, evidence=evidence.name)) + '\n')
-        for name, (entry, picture) in done.items():
-            self.save(name, dict(entry, converted=about[name], evidence=evidence.name), picture)
+        for name, (entry, *images) in done.items():
+            self.save(name, dict(entry, converted=about[name], evidence=evidence.name), *images)
         # The pictures are kept one by one; the raw file is large.
         pixels.unlink(missing_ok=True)
         if 'INIT rc=0' not in log:
@@ -227,6 +263,10 @@ class Run:
             for name in judged if (self.collection/'ref'/f'{name}-psp.png').is_file()}
         with ProcessPoolExecutor(self.args.workers) as pool:
             verdicts = dict(zip(tasks, pool.map(judge, tasks.values(), chunksize=8)))
+        tasks = {name: (str(self.home/'depth'/f'{name}.npz'), str(self.collection/'ref'/f'{name}-psp-depth.bin')) for name in judged
+            if (self.home/'depth'/f'{name}.npz').is_file() and (self.collection/'ref'/f'{name}-psp-depth.bin').is_file()}
+        with ProcessPoolExecutor(self.args.workers) as pool:
+            depths = dict(zip(tasks, pool.map(judge_depth, tasks.values(), chunksize=8)))
         out = []
         for name in self.names:
             entry = self.results.get(name)
@@ -238,7 +278,7 @@ class Run:
                 verdict = dict(outcome='refused')
             else:
                 verdict = verdicts.get(name, dict(outcome='no reference'))
-            out.append({**entry, **verdict})
+            out.append({**entry, **verdict, **depths.get(name, dict(depth_outcome='not compared'))})
         totals = Counter(entry['outcome'] for entry in out)
         failures = [json.loads(line) for line in self.lost.read_text(encoding='utf-8').splitlines()] if self.lost.is_file() else []
         names = set(self.names)
@@ -246,6 +286,7 @@ class Run:
         alone = {f['name'] for f in failures if f['alone'] and f['name'] in names}
         summary = dict(self.about, vita3k=f'{vita3k.BUILD}-{vita3k.COMMIT}' if self.args.platform == 'Vita3K' else None, dumps=len(self.names),
             totals={kind: totals[kind] for kind in ('exact', 'close', 'wrong', 'refused', 'crashed', 'no reference')},
+            depth={kind: sum(entry['depth_outcome'] == kind for entry in out) for kind in ('exact', 'within one', 'different', 'not compared')},
             batch_failures=dict(lost_in_a_batch=len(in_batches), recovered_alone=len(in_batches - alone), lost_alone=len(alone)))
         (self.home/'report.json').write_text(json.dumps(dict(summary, results=out), indent=1), encoding='utf-8')
         print(json.dumps(summary, indent=1))
@@ -290,8 +331,8 @@ def main():
     elif args.command == 'collect':
         jobs = json.loads(args.file.with_suffix('.json').read_text())
         done, unfinished = parse(args.log.read_text(errors='replace'), args.pixels.read_bytes(), [name for name, _ in jobs])
-        for name, (entry, picture) in done.items():
-            run.save(name, dict(entry, converted=dict(jobs)[name]), picture)
+        for name, (entry, *images) in done.items():
+            run.save(name, dict(entry, converted=dict(jobs)[name]), *images)
         for name in unfinished:
             run.save(name, dict(rc=None, crashed=True))
         run.names = [name for name, _ in jobs]

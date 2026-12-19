@@ -6,8 +6,9 @@ The translation core of the ecosystem: runs PSP GE display lists and issues nati
 
 **Status: In development · partial implementation.** It is not a complete GE replacement. Unsupported
 commands and parameter combinations return errors instead of falling back to a software renderer. Read
-[coverage](docs/coverage.md) before integrating it. The built-in suite passes on a physical Vita; PSP probes and
-recorded frames have only been run in Vita3K.
+[coverage](docs/coverage.md) before integrating it. The built-in suite and 107 PSP probes have been run on a
+physical Vita; the full PPSSPP framedump corpus has been measured on Vita3K, with remaining differences
+documented in [validation](docs/validation.md).
 
 ## Purpose
 
@@ -149,15 +150,13 @@ was collected. The suite passed if the log has `INIT rc=0`, `failed=0` in its `S
 Measured results, conditions and reproduction commands are in [docs/validation.md](docs/validation.md).
 In summary:
 
-- **Vita3K (Vulkan):** the built-in suite passes 226/226 cold (113 fixtures at both resolutions), and
-  external PSP exact-colour probes match 95 of 107 CRCs, in official build 4691. The differences are listed in
-  [docs/validation.md](docs/validation.md).
-- **Host:** the GE tests pass 12/12.
-- **Recorded PPSSPP frames:** 35 of 39 recorded frames render through this front end and the GXM backend
-  in Vita3K. Two want a palette and one a texture that the recording does not contain, and one generates
-  a projective texture coordinate whose third component is not positive at a corner.
-- **Physical Vita:** the built-in suite passes 226/226 on one console. The PSP probes, recorded frames and
-  performance have not been tested there.
+- **Vita3K (Vulkan):** the built-in suite passes 280/280 cold (140 fixtures at both resolutions), and
+  external PSP exact-colour probes match 105 of 107 CRCs, in official build 4691 (`8041ef142`). The
+  1,166-dump PSP collection yielded 273 exact, 709 close, 148 wrong, 5 refused, 3 hung and 28 without
+  colour references. See [docs/validation.md](docs/validation.md) for conditions and remaining differences.
+- **Host:** the GE tests pass 58/58.
+- **Physical Vita:** the built-in suite passes 280/280 and 100/107 PSP probes match on one console.
+  The full framedump corpus has not been run on the console.
 
 Emulator timings are functional evidence, not handheld performance.
 

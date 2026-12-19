@@ -1,257 +1,257 @@
 opcode,ppsspp_name,implementation,scope
-00,NOP,restricted,List walk; control flow without asynchronous GE callback/sync timing
-01,VADDR,restricted,List walk; control flow without asynchronous GE callback/sync timing
-02,IADDR,restricted,List walk; control flow without asynchronous GE callback/sync timing
+00,NOP,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
+01,VADDR,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
+02,IADDR,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
 03,UNKNOWN_03,unknown,No semantics assumed; submission rejects opcode
-04,PRIM,restricted,"Points, lines/strips, triangle lists/strips/fans and rectangles, the last kind drawn repeated, textured or not; 8/16/32-bit indices or unindexed"
-05,BEZIER,restricted,"NativeRes patch tessellation; control points indexed or not, textured, skinned, one morph target"
-06,SPLINE,restricted,"NativeRes patch tessellation; control points indexed or not, textured, skinned, one morph target"
-07,BOUNDINGBOX,unsupported,Submission rejects opcode
-08,JUMP,restricted,List walk; control flow without asynchronous GE callback/sync timing
-09,BJUMP,unsupported,Submission rejects opcode
-0A,CALL,restricted,List walk; control flow without asynchronous GE callback/sync timing
-0B,RET,restricted,List walk; control flow without asynchronous GE callback/sync timing
-0C,END,restricted,List walk; control flow without asynchronous GE callback/sync timing
+04,PRIM,implemented,"Points, lines, strips, fans, rectangles and the last kind repeated; unindexed or 8, 16 and 32-bit indices"
+05,BEZIER,implemented,"Bezier and spline patches of any size, through mode, textured, skinned and morphed; points, lines or triangles"
+06,SPLINE,implemented,"Bezier and spline patches of any size, through mode, textured, skinned and morphed; points, lines or triangles"
+07,BOUNDINGBOX,implemented,"Bounding box of up to 256 corners against the scissor, and the jump that depends on it"
+08,JUMP,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
+09,BJUMP,implemented,"Bounding box of up to 256 corners against the scissor, and the jump that depends on it"
+0A,CALL,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
+0B,RET,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
+0C,END,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
 0D,UNKNOWN_0D,unknown,No semantics assumed; submission rejects opcode
-0E,SIGNAL,unsupported,Submission rejects opcode
-0F,FINISH,restricted,List walk; control flow without asynchronous GE callback/sync timing
-10,BASE,restricted,List walk; control flow without asynchronous GE callback/sync timing
+0E,SIGNAL,partial,"Signals that jump, call, return and pause; one for a handler is passed over, as there is no interrupt to raise"
+0F,FINISH,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
+10,BASE,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
 11,UNKNOWN_11,unknown,No semantics assumed; submission rejects opcode
-12,VERTEXTYPE,restricted,"Points, lines/strips, triangle lists/strips/fans and rectangles, the last kind drawn repeated, textured or not; 8/16/32-bit indices or unindexed"
-13,OFFSETADDR,restricted,List walk; control flow without asynchronous GE callback/sync timing
-14,ORIGIN,restricted,List walk; control flow without asynchronous GE callback/sync timing
-15,REGION1,restricted,"Every buffer a list draws into, up to eight, each with a depth buffer, at any address with a stride and a region of up to 1024 pixels; every draw buffer format; any scissor; the depth range clipped to"
-16,REGION2,restricted,"Every buffer a list draws into, up to eight, each with a depth buffer, at any address with a stride and a region of up to 1024 pixels; every draw buffer format; any scissor; the depth range clipped to"
-17,LIGHTINGENABLE,restricted,Lighting with combined specular only
-18,LIGHTENABLE0,restricted,Lighting with combined specular only
-19,LIGHTENABLE1,restricted,Lighting with combined specular only
-1A,LIGHTENABLE2,restricted,Lighting with combined specular only
-1B,LIGHTENABLE3,restricted,Lighting with combined specular only
-1C,DEPTHCLIPENABLE,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-1D,CULLFACEENABLE,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-1E,TEXTUREMAPENABLE,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-1F,FOGENABLE,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-20,DITHERENABLE,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-21,ALPHABLENDENABLE,restricted,Add/subtract/reverse/min/max/absdiff via destination read; RGB fixed factors
-22,ALPHATESTENABLE,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-23,ZTESTENABLE,restricted,RGB and depth clear; depth comparisons; ABGR8888 bit masks
-24,STENCILTESTENABLE,restricted,"ABGR8888 stencil tests with masked pass, fail and depth-fail operations"
-25,ANTIALIASENABLE,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-26,PATCHCULLENABLE,disable-only,Only disabled state accepted; no native enabled implementation
-27,COLORTESTENABLE,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-28,LOGICOPENABLE,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
+12,VERTEXTYPE,implemented,"Points, lines, strips, fans, rectangles and the last kind repeated; unindexed or 8, 16 and 32-bit indices"
+13,OFFSETADDR,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
+14,ORIGIN,implemented,"List walk: addresses, jumps, two levels of calls, returns, stall and resume"
+15,REGION1,partial,"The end of the region a list draws in; a start other than zero is refused, as no recording has one to learn from"
+16,REGION2,partial,"The end of the region a list draws in; a start other than zero is refused, as no recording has one to learn from"
+17,LIGHTINGENABLE,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+18,LIGHTENABLE0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+19,LIGHTENABLE1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+1A,LIGHTENABLE2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+1B,LIGHTENABLE3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+1C,DEPTHCLIPENABLE,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+1D,CULLFACEENABLE,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+1E,TEXTUREMAPENABLE,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+1F,FOGENABLE,implemented,"Fog, dither, alpha and colour tests, logic operations"
+20,DITHERENABLE,implemented,"Fog, dither, alpha and colour tests, logic operations"
+21,ALPHABLENDENABLE,implemented,"Blending with every equation, factor and fixed colour"
+22,ALPHATESTENABLE,implemented,"Fog, dither, alpha and colour tests, logic operations"
+23,ZTESTENABLE,implemented,"Clear mode, depth test and write, colour and alpha masks"
+24,STENCILTESTENABLE,implemented,Stencil test and all its operations
+25,ANTIALIASENABLE,untested,Line antialiasing
+26,PATCHCULLENABLE,no-op,"Patch culling: frames that set it match a PSP without it, and PPSSPP ignores it"
+27,COLORTESTENABLE,implemented,"Fog, dither, alpha and colour tests, logic operations"
+28,LOGICOPENABLE,implemented,"Fog, dither, alpha and colour tests, logic operations"
 29,UNKNOWN_29,unknown,No semantics assumed; submission rejects opcode
-2A,BONEMATRIXNUMBER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-2B,BONEMATRIXDATA,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-2C,MORPHWEIGHT0,restricted,"Morph targets for unskinned transform-mode draws, textured or not, every colour format"
-2D,MORPHWEIGHT1,restricted,"Morph targets for unskinned transform-mode draws, textured or not, every colour format"
-2E,MORPHWEIGHT2,restricted,"Morph targets for unskinned transform-mode draws, textured or not, every colour format"
-2F,MORPHWEIGHT3,restricted,"Morph targets for unskinned transform-mode draws, textured or not, every colour format"
-30,MORPHWEIGHT4,restricted,"Morph targets for unskinned transform-mode draws, textured or not, every colour format"
-31,MORPHWEIGHT5,restricted,"Morph targets for unskinned transform-mode draws, textured or not, every colour format"
-32,MORPHWEIGHT6,restricted,"Morph targets for unskinned transform-mode draws, textured or not, every colour format"
-33,MORPHWEIGHT7,restricted,"Morph targets for unskinned transform-mode draws, textured or not, every colour format"
+2A,BONEMATRIXNUMBER,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+2B,BONEMATRIXDATA,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+2C,MORPHWEIGHT0,implemented,"Morph targets in every vertex format, skinned or not"
+2D,MORPHWEIGHT1,implemented,"Morph targets in every vertex format, skinned or not"
+2E,MORPHWEIGHT2,implemented,"Morph targets in every vertex format, skinned or not"
+2F,MORPHWEIGHT3,implemented,"Morph targets in every vertex format, skinned or not"
+30,MORPHWEIGHT4,implemented,"Morph targets in every vertex format, skinned or not"
+31,MORPHWEIGHT5,implemented,"Morph targets in every vertex format, skinned or not"
+32,MORPHWEIGHT6,implemented,"Morph targets in every vertex format, skinned or not"
+33,MORPHWEIGHT7,implemented,"Morph targets in every vertex format, skinned or not"
 34,UNKNOWN_34,unknown,No semantics assumed; submission rejects opcode
 35,UNKNOWN_35,unknown,No semantics assumed; submission rejects opcode
-36,PATCHDIVISION,restricted,"NativeRes patch tessellation; control points indexed or not, textured, skinned, one morph target"
-37,PATCHPRIMITIVE,restricted,"NativeRes patch tessellation; control points indexed or not, textured, skinned, one morph target"
-38,PATCHFACING,restricted,"NativeRes patch tessellation; control points indexed or not, textured, skinned, one morph target"
+36,PATCHDIVISION,implemented,"Bezier and spline patches of any size, through mode, textured, skinned and morphed; points, lines or triangles"
+37,PATCHPRIMITIVE,implemented,"Bezier and spline patches of any size, through mode, textured, skinned and morphed; points, lines or triangles"
+38,PATCHFACING,untested,Which way round a patch faces
 39,UNKNOWN_39,unknown,No semantics assumed; submission rejects opcode
-3A,WORLDMATRIXNUMBER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-3B,WORLDMATRIXDATA,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-3C,VIEWMATRIXNUMBER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-3D,VIEWMATRIXDATA,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-3E,PROJMATRIXNUMBER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-3F,PROJMATRIXDATA,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-40,TGENMATRIXNUMBER,restricted,"Texture coordinate generation: the texture matrix over the model position, the coordinates read or the normal, projective or not where every corner's q is positive; shade mapping from two lights"
-41,TGENMATRIXDATA,restricted,"Texture coordinate generation: the texture matrix over the model position, the coordinates read or the normal, projective or not where every corner's q is positive; shade mapping from two lights"
-42,VIEWPORTXSCALE,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-43,VIEWPORTYSCALE,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-44,VIEWPORTZSCALE,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-45,VIEWPORTXCENTER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-46,VIEWPORTYCENTER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-47,VIEWPORTZCENTER,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-48,TEXSCALEU,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-49,TEXSCALEV,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-4A,TEXOFFSETU,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-4B,TEXOFFSETV,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-4C,OFFSETX,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-4D,OFFSETY,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
+3A,WORLDMATRIXNUMBER,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+3B,WORLDMATRIXDATA,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+3C,VIEWMATRIXNUMBER,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+3D,VIEWMATRIXDATA,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+3E,PROJMATRIXNUMBER,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+3F,PROJMATRIXDATA,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+40,TGENMATRIXNUMBER,implemented,"Texture matrix, scale and offset; coordinates generated by it or by two lights; any third coordinate"
+41,TGENMATRIXDATA,implemented,"Texture matrix, scale and offset; coordinates generated by it or by two lights; any third coordinate"
+42,VIEWPORTXSCALE,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+43,VIEWPORTYSCALE,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+44,VIEWPORTZSCALE,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+45,VIEWPORTXCENTER,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+46,VIEWPORTYCENTER,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+47,VIEWPORTZCENTER,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+48,TEXSCALEU,implemented,"Texture matrix, scale and offset; coordinates generated by it or by two lights; any third coordinate"
+49,TEXSCALEV,implemented,"Texture matrix, scale and offset; coordinates generated by it or by two lights; any third coordinate"
+4A,TEXOFFSETU,implemented,"Texture matrix, scale and offset; coordinates generated by it or by two lights; any third coordinate"
+4B,TEXOFFSETV,implemented,"Texture matrix, scale and offset; coordinates generated by it or by two lights; any third coordinate"
+4C,OFFSETX,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+4D,OFFSETY,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
 4E,UNKNOWN_4E,unknown,No semantics assumed; submission rejects opcode
 4F,UNKNOWN_4F,unknown,No semantics assumed; submission rejects opcode
-50,SHADEMODE,restricted,"Points, lines/strips, triangle lists/strips/fans and rectangles, the last kind drawn repeated, textured or not; 8/16/32-bit indices or unindexed"
-51,REVERSENORMAL,restricted,Lighting with combined specular only
+50,SHADEMODE,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+51,REVERSENORMAL,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
 52,UNKNOWN_52,unknown,No semantics assumed; submission rejects opcode
-53,MATERIALUPDATE,restricted,Lighting with combined specular only
-54,MATERIALEMISSIVE,restricted,Lighting with combined specular only
-55,MATERIALAMBIENT,restricted,"Points, lines/strips, triangle lists/strips/fans and rectangles, the last kind drawn repeated, textured or not; 8/16/32-bit indices or unindexed"
-56,MATERIALDIFFUSE,restricted,Lighting with combined specular only
-57,MATERIALSPECULAR,restricted,Lighting with combined specular only
-58,MATERIALALPHA,restricted,"Points, lines/strips, triangle lists/strips/fans and rectangles, the last kind drawn repeated, textured or not; 8/16/32-bit indices or unindexed"
+53,MATERIALUPDATE,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+54,MATERIALEMISSIVE,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+55,MATERIALAMBIENT,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+56,MATERIALDIFFUSE,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+57,MATERIALSPECULAR,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+58,MATERIALALPHA,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
 59,UNKNOWN_59,unknown,No semantics assumed; submission rejects opcode
 5A,UNKNOWN_5A,unknown,No semantics assumed; submission rejects opcode
-5B,MATERIALSPECULARCOEF,restricted,Lighting with combined specular only
-5C,AMBIENTCOLOR,restricted,Lighting with combined specular only
-5D,AMBIENTALPHA,restricted,Lighting with combined specular only
-5E,LIGHTMODE,restricted,Lighting with combined specular only
-5F,LIGHTTYPE0,restricted,Lighting with combined specular only
-60,LIGHTTYPE1,restricted,Lighting with combined specular only
-61,LIGHTTYPE2,restricted,Lighting with combined specular only
-62,LIGHTTYPE3,restricted,Lighting with combined specular only
-63,LX0,restricted,Lighting with combined specular only
-64,LY0,restricted,Lighting with combined specular only
-65,LZ0,restricted,Lighting with combined specular only
-66,LX1,restricted,Lighting with combined specular only
-67,LY1,restricted,Lighting with combined specular only
-68,LZ1,restricted,Lighting with combined specular only
-69,LX2,restricted,Lighting with combined specular only
-6A,LY2,restricted,Lighting with combined specular only
-6B,LZ2,restricted,Lighting with combined specular only
-6C,LX3,restricted,Lighting with combined specular only
-6D,LY3,restricted,Lighting with combined specular only
-6E,LZ3,restricted,Lighting with combined specular only
-6F,LDX0,restricted,Lighting with combined specular only
-70,LDY0,restricted,Lighting with combined specular only
-71,LDZ0,restricted,Lighting with combined specular only
-72,LDX1,restricted,Lighting with combined specular only
-73,LDY1,restricted,Lighting with combined specular only
-74,LDZ1,restricted,Lighting with combined specular only
-75,LDX2,restricted,Lighting with combined specular only
-76,LDY2,restricted,Lighting with combined specular only
-77,LDZ2,restricted,Lighting with combined specular only
-78,LDX3,restricted,Lighting with combined specular only
-79,LDY3,restricted,Lighting with combined specular only
-7A,LDZ3,restricted,Lighting with combined specular only
-7B,LKA0,restricted,Lighting with combined specular only
-7C,LKB0,restricted,Lighting with combined specular only
-7D,LKC0,restricted,Lighting with combined specular only
-7E,LKA1,restricted,Lighting with combined specular only
-7F,LKB1,restricted,Lighting with combined specular only
-80,LKC1,restricted,Lighting with combined specular only
-81,LKA2,restricted,Lighting with combined specular only
-82,LKB2,restricted,Lighting with combined specular only
-83,LKC2,restricted,Lighting with combined specular only
-84,LKA3,restricted,Lighting with combined specular only
-85,LKB3,restricted,Lighting with combined specular only
-86,LKC3,restricted,Lighting with combined specular only
-87,LKS0,restricted,Lighting with combined specular only
-88,LKS1,restricted,Lighting with combined specular only
-89,LKS2,restricted,Lighting with combined specular only
-8A,LKS3,restricted,Lighting with combined specular only
-8B,LKO0,restricted,Lighting with combined specular only
-8C,LKO1,restricted,Lighting with combined specular only
-8D,LKO2,restricted,Lighting with combined specular only
-8E,LKO3,restricted,Lighting with combined specular only
-8F,LAC0,restricted,Lighting with combined specular only
-90,LDC0,restricted,Lighting with combined specular only
-91,LSC0,restricted,Lighting with combined specular only
-92,LAC1,restricted,Lighting with combined specular only
-93,LDC1,restricted,Lighting with combined specular only
-94,LSC1,restricted,Lighting with combined specular only
-95,LAC2,restricted,Lighting with combined specular only
-96,LDC2,restricted,Lighting with combined specular only
-97,LSC2,restricted,Lighting with combined specular only
-98,LAC3,restricted,Lighting with combined specular only
-99,LDC3,restricted,Lighting with combined specular only
-9A,LSC3,restricted,Lighting with combined specular only
-9B,CULL,restricted,"GE matrix/viewport arithmetic, skinning, near clipping and supported culling"
-9C,FRAMEBUFPTR,restricted,"Every buffer a list draws into, up to eight, each with a depth buffer, at any address with a stride and a region of up to 1024 pixels; every draw buffer format; any scissor; the depth range clipped to"
-9D,FRAMEBUFWIDTH,restricted,"Every buffer a list draws into, up to eight, each with a depth buffer, at any address with a stride and a region of up to 1024 pixels; every draw buffer format; any scissor; the depth range clipped to"
-9E,ZBUFPTR,restricted,"Every buffer a list draws into, up to eight, each with a depth buffer, at any address with a stride and a region of up to 1024 pixels; every draw buffer format; any scissor; the depth range clipped to"
-9F,ZBUFWIDTH,restricted,"Every buffer a list draws into, up to eight, each with a depth buffer, at any address with a stride and a region of up to 1024 pixels; every draw buffer format; any scissor; the depth range clipped to"
-A0,TEXADDR0,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-A1,TEXADDR1,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-A2,TEXADDR2,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-A3,TEXADDR3,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-A4,TEXADDR4,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-A5,TEXADDR5,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-A6,TEXADDR6,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-A7,TEXADDR7,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-A8,TEXBUFWIDTH0,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-A9,TEXBUFWIDTH1,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-AA,TEXBUFWIDTH2,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-AB,TEXBUFWIDTH3,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-AC,TEXBUFWIDTH4,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-AD,TEXBUFWIDTH5,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-AE,TEXBUFWIDTH6,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-AF,TEXBUFWIDTH7,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-B0,CLUTADDR,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-B1,CLUTADDRUPPER,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-B2,TRANSFERSRC,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
-B3,TRANSFERSRCW,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
-B4,TRANSFERDST,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
-B5,TRANSFERDSTW,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
+5B,MATERIALSPECULARCOEF,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+5C,AMBIENTCOLOR,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+5D,AMBIENTALPHA,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+5E,LIGHTMODE,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+5F,LIGHTTYPE0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+60,LIGHTTYPE1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+61,LIGHTTYPE2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+62,LIGHTTYPE3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+63,LX0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+64,LY0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+65,LZ0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+66,LX1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+67,LY1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+68,LZ1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+69,LX2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+6A,LY2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+6B,LZ2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+6C,LX3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+6D,LY3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+6E,LZ3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+6F,LDX0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+70,LDY0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+71,LDZ0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+72,LDX1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+73,LDY1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+74,LDZ1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+75,LDX2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+76,LDY2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+77,LDZ2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+78,LDX3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+79,LDY3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+7A,LDZ3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+7B,LKA0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+7C,LKB0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+7D,LKC0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+7E,LKA1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+7F,LKB1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+80,LKC1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+81,LKA2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+82,LKB2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+83,LKC2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+84,LKA3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+85,LKB3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+86,LKC3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+87,LKS0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+88,LKS1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+89,LKS2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+8A,LKS3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+8B,LKO0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+8C,LKO1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+8D,LKO2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+8E,LKO3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+8F,LAC0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+90,LDC0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+91,LSC0,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+92,LAC1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+93,LDC1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+94,LSC1,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+95,LAC2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+96,LDC2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+97,LSC2,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+98,LAC3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+99,LDC3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+9A,LSC3,implemented,"Four directional, point or spot lights, material and ambient colours, and the second colour apart"
+9B,CULL,implemented,"World, view, projection and bone matrices, viewport, screen offset, near-plane clipping, culling, smooth shading"
+9C,FRAMEBUFPTR,implemented,"Any number of draw buffers in four formats, each with its depth buffer, kept in step with video memory"
+9D,FRAMEBUFWIDTH,implemented,"Any number of draw buffers in four formats, each with its depth buffer, kept in step with video memory"
+9E,ZBUFPTR,implemented,"Any number of draw buffers in four formats, each with its depth buffer, kept in step with video memory"
+9F,ZBUFWIDTH,implemented,"Any number of draw buffers in four formats, each with its depth buffer, kept in step with video memory"
+A0,TEXADDR0,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+A1,TEXADDR1,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+A2,TEXADDR2,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+A3,TEXADDR3,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+A4,TEXADDR4,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+A5,TEXADDR5,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+A6,TEXADDR6,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+A7,TEXADDR7,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+A8,TEXBUFWIDTH0,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+A9,TEXBUFWIDTH1,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+AA,TEXBUFWIDTH2,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+AB,TEXBUFWIDTH3,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+AC,TEXBUFWIDTH4,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+AD,TEXBUFWIDTH5,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+AE,TEXBUFWIDTH6,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+AF,TEXBUFWIDTH7,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+B0,CLUTADDR,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+B1,CLUTADDRUPPER,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+B2,TRANSFERSRC,implemented,"Block transfer of 16 or 32-bit pixels, overlapping or around the end of video memory"
+B3,TRANSFERSRCW,implemented,"Block transfer of 16 or 32-bit pixels, overlapping or around the end of video memory"
+B4,TRANSFERDST,implemented,"Block transfer of 16 or 32-bit pixels, overlapping or around the end of video memory"
+B5,TRANSFERDSTW,implemented,"Block transfer of 16 or 32-bit pixels, overlapping or around the end of video memory"
 B6,UNKNOWN_B6,unknown,No semantics assumed; submission rejects opcode
 B7,UNKNOWN_B7,unknown,No semantics assumed; submission rejects opcode
-B8,TEXSIZE0,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-B9,TEXSIZE1,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-BA,TEXSIZE2,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-BB,TEXSIZE3,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-BC,TEXSIZE4,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-BD,TEXSIZE5,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-BE,TEXSIZE6,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-BF,TEXSIZE7,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-C0,TEXMAPMODE,restricted,"Texture coordinate generation: the texture matrix over the model position, the coordinates read or the normal, projective or not where every corner's q is positive; shade mapping from two lights"
-C1,TEXSHADELS,restricted,"Texture coordinate generation: the texture matrix over the model position, the coordinates read or the normal, projective or not where every corner's q is positive; shade mapping from two lights"
-C2,TEXMODE,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-C3,TEXFORMAT,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-C4,LOADCLUT,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-C5,CLUTFORMAT,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-C6,TEXFILTER,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-C7,TEXWRAP,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-C8,TEXLEVEL,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-C9,TEXFUNC,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-CA,TEXENVCOLOR,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
-CB,TEXFLUSH,restricted,"Texture cache flush; the translation uploads a texture before the draw that reads it, so the wait for an upload has nothing to wait for"
-CC,TEXSYNC,restricted,"Texture cache flush; the translation uploads a texture before the draw that reads it, so the wait for an upload has nothing to wait for"
-CD,FOG1,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-CE,FOG2,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-CF,FOGCOLOR,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-D0,TEXLODSLOPE,restricted,"Texture combine, point/bilinear, fixed and dynamic mip; packed, swizzled, indexed and DXT decoding; buffers narrower than the texture; the draw buffer sampled as a texture"
+B8,TEXSIZE0,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+B9,TEXSIZE1,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+BA,TEXSIZE2,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+BB,TEXSIZE3,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+BC,TEXSIZE4,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+BD,TEXSIZE5,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+BE,TEXSIZE6,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+BF,TEXSIZE7,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+C0,TEXMAPMODE,implemented,"Texture matrix, scale and offset; coordinates generated by it or by two lights; any third coordinate"
+C1,TEXSHADELS,implemented,"Texture matrix, scale and offset; coordinates generated by it or by two lights; any third coordinate"
+C2,TEXMODE,partial,"Mip levels, constant, automatic and by slope: the last two take the level from an approximate logarithm, which two probes show"
+C3,TEXFORMAT,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+C4,LOADCLUT,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+C5,CLUTFORMAT,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+C6,TEXFILTER,partial,"Mip levels, constant, automatic and by slope: the last two take the level from an approximate logarithm, which two probes show"
+C7,TEXWRAP,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+C8,TEXLEVEL,partial,"Mip levels, constant, automatic and by slope: the last two take the level from an approximate logarithm, which two probes show"
+C9,TEXFUNC,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+CA,TEXENVCOLOR,implemented,"Every texture format, size, width and swizzle; palettes; wrapping; texture functions; point and linear filters"
+CB,TEXFLUSH,no-op,"Texture cache flush and sync: a texture is read when it is drawn with, and the flush is when cached bytes are read again"
+CC,TEXSYNC,no-op,"Texture cache flush and sync: a texture is read when it is drawn with, and the flush is when cached bytes are read again"
+CD,FOG1,implemented,"Fog, dither, alpha and colour tests, logic operations"
+CE,FOG2,implemented,"Fog, dither, alpha and colour tests, logic operations"
+CF,FOGCOLOR,implemented,"Fog, dither, alpha and colour tests, logic operations"
+D0,TEXLODSLOPE,partial,"Mip levels, constant, automatic and by slope: the last two take the level from an approximate logarithm, which two probes show"
 D1,UNKNOWN_D1,unknown,No semantics assumed; submission rejects opcode
-D2,FRAMEBUFPIXFORMAT,restricted,"Every buffer a list draws into, up to eight, each with a depth buffer, at any address with a stride and a region of up to 1024 pixels; every draw buffer format; any scissor; the depth range clipped to"
-D3,CLEARMODE,restricted,RGB and depth clear; depth comparisons; ABGR8888 bit masks
-D4,SCISSOR1,restricted,"Every buffer a list draws into, up to eight, each with a depth buffer, at any address with a stride and a region of up to 1024 pixels; every draw buffer format; any scissor; the depth range clipped to"
-D5,SCISSOR2,restricted,"Every buffer a list draws into, up to eight, each with a depth buffer, at any address with a stride and a region of up to 1024 pixels; every draw buffer format; any scissor; the depth range clipped to"
-D6,MINZ,restricted,"Every buffer a list draws into, up to eight, each with a depth buffer, at any address with a stride and a region of up to 1024 pixels; every draw buffer format; any scissor; the depth range clipped to"
-D7,MAXZ,restricted,"Every buffer a list draws into, up to eight, each with a depth buffer, at any address with a stride and a region of up to 1024 pixels; every draw buffer format; any scissor; the depth range clipped to"
-D8,COLORTEST,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-D9,COLORREF,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-DA,COLORTESTMASK,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-DB,ALPHATEST,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-DC,STENCILTEST,restricted,"ABGR8888 stencil tests with masked pass, fail and depth-fail operations"
-DD,STENCILOP,restricted,"ABGR8888 stencil tests with masked pass, fail and depth-fail operations"
-DE,ZTEST,restricted,RGB and depth clear; depth comparisons; ABGR8888 bit masks
-DF,BLENDMODE,restricted,Add/subtract/reverse/min/max/absdiff via destination read; RGB fixed factors
-E0,BLENDFIXEDA,restricted,Add/subtract/reverse/min/max/absdiff via destination read; RGB fixed factors
-E1,BLENDFIXEDB,restricted,Add/subtract/reverse/min/max/absdiff via destination read; RGB fixed factors
-E2,DITH0,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-E3,DITH1,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-E4,DITH2,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-E5,DITH3,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-E6,LOGICOP,restricted,"Fog, dither, alpha/color tests, line antialias and RGB logic operations"
-E7,ZWRITEDISABLE,restricted,RGB and depth clear; depth comparisons; ABGR8888 bit masks
-E8,MASKRGB,restricted,RGB and depth clear; depth comparisons; ABGR8888 bit masks
-E9,MASKALPHA,restricted,RGB and depth clear; depth comparisons; ABGR8888 bit masks
-EA,TRANSFERSTART,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
-EB,TRANSFERSRCPOS,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
-EC,TRANSFERDSTPOS,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
+D2,FRAMEBUFPIXFORMAT,implemented,"Any number of draw buffers in four formats, each with its depth buffer, kept in step with video memory"
+D3,CLEARMODE,implemented,"Clear mode, depth test and write, colour and alpha masks"
+D4,SCISSOR1,implemented,Scissor and depth range
+D5,SCISSOR2,implemented,Scissor and depth range
+D6,MINZ,implemented,Scissor and depth range
+D7,MAXZ,implemented,Scissor and depth range
+D8,COLORTEST,implemented,"Fog, dither, alpha and colour tests, logic operations"
+D9,COLORREF,implemented,"Fog, dither, alpha and colour tests, logic operations"
+DA,COLORTESTMASK,implemented,"Fog, dither, alpha and colour tests, logic operations"
+DB,ALPHATEST,implemented,"Fog, dither, alpha and colour tests, logic operations"
+DC,STENCILTEST,implemented,Stencil test and all its operations
+DD,STENCILOP,implemented,Stencil test and all its operations
+DE,ZTEST,implemented,"Clear mode, depth test and write, colour and alpha masks"
+DF,BLENDMODE,implemented,"Blending with every equation, factor and fixed colour"
+E0,BLENDFIXEDA,implemented,"Blending with every equation, factor and fixed colour"
+E1,BLENDFIXEDB,implemented,"Blending with every equation, factor and fixed colour"
+E2,DITH0,implemented,"Fog, dither, alpha and colour tests, logic operations"
+E3,DITH1,implemented,"Fog, dither, alpha and colour tests, logic operations"
+E4,DITH2,implemented,"Fog, dither, alpha and colour tests, logic operations"
+E5,DITH3,implemented,"Fog, dither, alpha and colour tests, logic operations"
+E6,LOGICOP,implemented,"Fog, dither, alpha and colour tests, logic operations"
+E7,ZWRITEDISABLE,implemented,"Clear mode, depth test and write, colour and alpha masks"
+E8,MASKRGB,implemented,"Clear mode, depth test and write, colour and alpha masks"
+E9,MASKALPHA,implemented,"Clear mode, depth test and write, colour and alpha masks"
+EA,TRANSFERSTART,implemented,"Block transfer of 16 or 32-bit pixels, overlapping or around the end of video memory"
+EB,TRANSFERSRCPOS,implemented,"Block transfer of 16 or 32-bit pixels, overlapping or around the end of video memory"
+EC,TRANSFERDSTPOS,implemented,"Block transfer of 16 or 32-bit pixels, overlapping or around the end of video memory"
 ED,UNKNOWN_ED,unknown,No semantics assumed; submission rejects opcode
-EE,TRANSFERSIZE,restricted,"RAM or ordinary VRAM transfer in 16/32-bit rows, overlapping ranges and VRAM mirrors included"
+EE,TRANSFERSIZE,implemented,"Block transfer of 16 or 32-bit pixels, overlapping or around the end of video memory"
 EF,UNKNOWN_EF,unknown,No semantics assumed; submission rejects opcode
-F0,VSCX,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
-F1,VSCY,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
-F2,VSCZ,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
-F3,VTCS,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
-F4,VTCT,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
-F5,VTCQ,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
-F6,VCV,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
-F7,VAP,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
-F8,VFC,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
-F9,VSCV,restricted,"Vertices given as registers, each kind drawn as it completes; the state the draw asks for has to be the state the list is in"
+F0,VSCX,implemented,"Vertices given as registers, with the state their first command asks for"
+F1,VSCY,implemented,"Vertices given as registers, with the state their first command asks for"
+F2,VSCZ,implemented,"Vertices given as registers, with the state their first command asks for"
+F3,VTCS,implemented,"Vertices given as registers, with the state their first command asks for"
+F4,VTCT,implemented,"Vertices given as registers, with the state their first command asks for"
+F5,VTCQ,partial,"The third coordinate, fog and second colour of such vertices, which no recording sets"
+F6,VCV,implemented,"Vertices given as registers, with the state their first command asks for"
+F7,VAP,implemented,"Vertices given as registers, with the state their first command asks for"
+F8,VFC,partial,"The third coordinate, fog and second colour of such vertices, which no recording sets"
+F9,VSCV,partial,"The third coordinate, fog and second colour of such vertices, which no recording sets"
 FA,UNKNOWN_FA,unknown,No semantics assumed; submission rejects opcode
 FB,UNKNOWN_FB,unknown,No semantics assumed; submission rejects opcode
 FC,UNKNOWN_FC,unknown,No semantics assumed; submission rejects opcode
 FD,UNKNOWN_FD,unknown,No semantics assumed; submission rejects opcode
-FE,UNKNOWN_FE,unknown,No semantics assumed; submission rejects opcode
-FF,NOP_FF,restricted,List walk; control flow without asynchronous GE callback/sync timing
+FE,UNKNOWN_FE,no-op,Commands that recorded frames hold and the GE has no use for
+FF,NOP_FF,no-op,Commands that recorded frames hold and the GE has no use for

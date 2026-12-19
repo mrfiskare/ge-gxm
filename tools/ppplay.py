@@ -35,6 +35,8 @@ HEADER = struct.Struct('<4s7I')
 # and where the bytes are; or, with FILL set, the byte to fill with.
 WRITE = struct.Struct('<6I')
 FILL = 0xffff_ff00
+# Or, with no bytes, the address translation to set, in place of a destination.
+TRANSLATION = 0xffff_fe00
 # Context words that address memory, run the list or load something: every
 # address a replay reads is queued with the data it points at.
 SKIP = {0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x10, 0x13, 0x14,
@@ -47,6 +49,19 @@ class Unplayable(ValueError):
 
 def is_vram(address):
     return address & 0x3f80_0000 == 0x0400_0000
+
+
+def stored(address, translation, count=1):
+    """Where in video memory these bytes are. The PSP sends the CPU's accesses
+    to the mirrors at 0x04200000 and 0x04600000 through the layouts the GE
+    keeps depth in (DepthSwizzle.h, pspautotests gpu/ge/edramswizzle)."""
+    at = np.arange(address & VRAM-1, (address & VRAM-1) + count)
+    if not address & 0x20_0000:
+        return at
+    turned = (translation-32 if translation else 0x600) if address & 0x40_0000 else 0
+    by = translation.bit_length()-7 if translation else 1
+    part = at & turned
+    return (at & ~turned | (part << 1 | part >> by) & turned) ^ (translation << 3 | 0x40 if translation else 0x600)
 
 
 def context_words(payload):
@@ -119,6 +134,12 @@ class Builder:
         self.frame, self.version = frame, version
         self.commands, self.queued = [], []
         self.window, self.known = bytearray(), {}
+        # A block that another begins with needs no place of its own: a game
+        # draws ever longer parts of one vertex buffer.
+        blocks, self.longer = sorted({payload for kind, payload in frame if kind in (2, 3)}), {}
+        for payload, after in zip(reversed(blocks[:-1]), reversed(blocks[1:])):
+            if after.startswith(payload):
+                self.longer[payload] = self.longer.get(after, after)
         self.blobs, self.held, self.writes = bytearray(), {}, []
         # Every register as the list last set it, for the state the packets
         # between its commands depend on.
@@ -127,7 +148,9 @@ class Builder:
         self.vertices = b''
         # Video memory the list has drawn over, and that the CPU has written.
         self.drawn, self.written = np.zeros(VRAM, bool), np.zeros(VRAM, bool)
-        self.areas, self.targets = set(), []
+        # The areas drawn at each address, and how far apart their rows lie.
+        self.areas, self.targets = {}, []
+        self.translation = 0x400
         self.display = None
         self.relocations = []
         self.counts = dict.fromkeys(('registers', 'resources', 'writes', 'write_bytes', 'kept_out', 'other_memory',
@@ -136,6 +159,7 @@ class Builder:
     def place(self, payload):
         """Where in the window these bytes are. A recording repeats the same
         texture or vertex block many times, and PPSSPP maps each one once."""
+        payload = self.longer.get(payload, payload)
         if payload not in self.known:
             self.window += bytes(-len(self.window) % ALIGN)
             self.known[payload] = len(self.window)
@@ -148,13 +172,26 @@ class Builder:
         address is only known once the list's length is."""
         self.queued += [('high', high, at, extra), ('low', low, at, 0)]
 
-    def write(self, address, payload, skip=None):
+    def write(self, address, payload, skip=None, plain=False):
         """A CPU write to video memory here in the list, around the bytes
-        `skip` marks."""
+        `skip` marks: the ones at those addresses, whichever mirror they are
+        written through. `plain` ignores the mirror."""
         start = address & VRAM-1
         payload = payload[:VRAM-start]
         if not payload:
             return
+        if address & 0x20_0000 and not plain:
+            keep = np.ones(len(payload), bool) if skip is None else ~skip[start:start+len(payload)]
+            self.counts['kept_out'] += int((~keep).sum())
+            to = stored(address, self.translation, len(payload))[keep]
+            if not to.size:
+                return
+            order = np.argsort(to)
+            to, data = to[order], np.frombuffer(payload, np.uint8)[keep][order]
+            first, last = int(to[0]), int(to[-1])+1
+            block, around = np.zeros(last-first, np.uint8), np.ones(VRAM, bool)
+            block[to-first], around[to] = data, False
+            return self.write(first, block.tobytes(), around if len(to) < last-first else None)
         if payload not in self.held:
             self.held[payload] = len(self.blobs)
             self.blobs += payload + bytes(-len(payload) % 4)
@@ -211,12 +248,32 @@ class Builder:
         if writes_depth and width:
             self.mark(depth, width*2, 2, 0, y1 & ~7, width-1, y2 | 7)
 
-    def mark(self, *area):
-        if area in self.areas:
+    def mark(self, base, pitch, bpp, x1, y1, x2, y2):
+        """Playback.cpp's own bookkeeping, which decides what a snapshot may
+        overwrite: an address has one row length, the last one drawn with,
+        for all its areas, and more than 64 of them become their bounds."""
+        if base not in self.areas and len(self.areas) >= 1024:
             return
-        self.areas.add(area)
-        base, pitch, bpp, x1, y1, x2, y2 = area
-        for y in range(y1, y2+1):
+        target = self.areas.setdefault(base, [pitch, bpp, []])
+        moved = target[:2] != [pitch, bpp]
+        target[0], target[1] = pitch, bpp
+        rects, new = target[2], (x1, y1, x2, y2)
+        if not any(a <= x1 and b <= y1 and c >= x2 and d >= y2 for a, b, c, d in rects):
+            if len(rects) >= 64:
+                new = tuple(pick(r[i] for r in rects + [new]) for i, pick in enumerate((min, min, max, max)))
+                rects.clear()
+            rects.append(new)
+            if not moved:
+                self.paint(base, pitch, bpp, new)
+        if moved:
+            self.drawn[:] = False
+            for at, (across, size, held) in self.areas.items():
+                for rect in held:
+                    self.paint(at, across, size, rect)
+
+    def paint(self, base, pitch, bpp, rect):
+        x1, y1, x2, y2 = rect
+        for y in range(y1, y2+1) if pitch else ():
             row = base + y*pitch
             self.drawn[min(row + x1*bpp, VRAM):min(row + (x2+1)*bpp, VRAM)] = True
 
@@ -291,6 +348,11 @@ class Builder:
                         initial_palette = False
                 palette = 0
             elif kind == 5:
+                # PPSSPP measures what a transfer reads with the pixel size of
+                # the one before it. After one of 16-bit pixels half of it may
+                # be missing from the recording: that part reads as zero.
+                if not self.regs[0xea] & 1:
+                    payload += bytes(len(payload))
                 self.point(0xb2, 0xb3, self.place(payload), self.regs[0xb3] & 0xffff)
             elif 0x10 <= kind <= 0x17:
                 level, at = kind-0x10, self.place(payload)
@@ -306,12 +368,16 @@ class Builder:
                     self.tex[level], self.bufw[level] = address, width
                 unchanged = self.version >= 6 and flags & 2
                 if is_vram(address) and not unchanged and (not flags & 1 or i in needed):
-                    self.write(address, payload[16:], self.drawn)
+                    self.write(address, payload[16:], self.drawn, i in needed)
             elif kind == 6:
                 address, value, size = struct.unpack_from('<IiI', payload)
                 if is_vram(address) and size:
                     start = address & VRAM-1
-                    self.emit(start, min(size, VRAM-start), 0, 1, FILL | value & 0xff)
+                    size = min(size, VRAM-start)
+                    if address & 0x20_0000:
+                        self.write(address, bytes([value & 0xff])*size)
+                    else:
+                        self.emit(start, size, 0, 1, FILL | value & 0xff)
                 else:
                     self.counts['other_memory'] += 1
             elif kind == 7:
@@ -328,7 +394,9 @@ class Builder:
             elif kind == 10:
                 palette, palette_flags = struct.unpack_from('<II', payload)
             elif kind == 11:
+                self.translation, = struct.unpack_from('<I', payload)
                 self.counts['edram_translation'] += 1
+                self.writes.append((len(self.commands), self.translation, 0, 0, 1, TRANSLATION))
         self.commands += self.queued
         if not self.counts['prims']:
             raise Unplayable('no draws')
@@ -336,22 +404,8 @@ class Builder:
             r = self.regs
             self.display = (0x0400_0000 | (r[0x9c] & 0x1f_fff0), r[0x9d] & 0x7fc, r[0xd2] & 3)
 
-    def prelude(self):
-        """Clear every buffer the list draws into. Nothing else says what
-        they held, and the last job must not show through."""
-        out = []
-        for address, width, form, region, depth, depth_width in self.targets:
-            right, bottom = region & 1023, region >> 10
-            at = self.place(struct.pack('<I3hxxI3hxx', 0, 0, 0, 0, 0, right+1, bottom+1, 0))
-            out += [0x9c00_0000 | address, 0x9d00_0000 | width, 0xd200_0000 | form, 0x9e00_0000 | depth,
-                    0x9f00_0000 | depth_width, 0x1500_0000, 0x1600_0000 | region, 0xd400_0000,
-                    0xd500_0000 | min(bottom, 271) << 10 | min(right, 479), 0xd300_0701, 0x1280_011c,
-                    ('high', 0x10, at, 0), ('low', 0x01, at, 0), 0x0406_0002]
-        return out + [0xd300_0000]
-
     def job(self, limit):
-        head = self.prelude()
-        commands = head + self.commands + [0x0f00_0000, 0x0c00_0000]
+        commands = self.commands + [0x0f00_0000, 0x0c00_0000]
         start = (len(commands)*4 + ALIGN-1) // ALIGN * ALIGN
         for i, word in enumerate(commands):
             if not isinstance(word, int):
@@ -366,7 +420,7 @@ class Builder:
         if len(memory) > limit:
             raise Unplayable(f'needs {len(memory)} bytes of memory')
         address, stride, form = self.display
-        writes = b''.join(WRITE.pack(4*(len(head) + at), *rest) for at, *rest in self.writes)
+        writes = b''.join(WRITE.pack(4*at, *rest) for at, *rest in self.writes)
         return HEADER.pack(MAGIC, len(memory), 272, len(commands), len(self.writes), len(self.blobs), address,
                            stride | form << 16) + memory + writes + self.blobs
 
