@@ -129,7 +129,7 @@ if args.cold:
 print(f'VPK SHA256: {digest}')
 print(f'Emulator SHA256: {hashlib.sha256(exe.read_bytes()).hexdigest()}')
 for line in result.splitlines():
-    if not line.startswith(('PROBE ', 'DUMP ', 'JOB ', 'TRACE ')) and (not line.startswith('CASE ') or ' mismatches=0 rc=0 ' not in line):
+    if not line.startswith(('PROBE ', 'DUMP ', 'JOB ', 'TRACE ', 'PROGRESS ')) and (not line.startswith('CASE ') or ' mismatches=0 rc=0 ' not in line):
         print(line)
 if 'PRESENTED' not in result:
     print(f'The app did not finish: see {evidence / "emulator.log"}')

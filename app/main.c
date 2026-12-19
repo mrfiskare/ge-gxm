@@ -1103,7 +1103,14 @@ typedef struct { uint32_t magic, memory, rows, words, writes, blobs, address, di
 typedef struct { uint32_t at, to, size, pitch, rows, from; } Write;
 #define TRANSLATION 0xfffffe00u
 typedef struct { uint64_t first; unsigned size; uint8_t bytes[JOB_READ_PAGE]; } ReadPage;
-static struct { SceUID file; SceOff table, blobs; uint32_t count, done, blob_bytes; Write next; int loaded, error; } feed;
+static struct {
+    SceUID file;
+    SceOff table, blobs;
+    uint32_t count, done, blob_bytes;
+    uint64_t heartbeat;
+    Write next;
+    int loaded, error;
+} feed;
 static ReadPage table_page, blob_page;
 
 /* A snapshot often writes a few bytes out of every row. Read whole file
@@ -1181,6 +1188,16 @@ static uint32_t feed_next(void *reached) {
         if (trace_frames) frame_progress("write", RAM + *at, 0);
         feed.error = feed_write(&feed.next);
         feed.done++;
+        /* Mark real progress through long but finite jobs. Keep normal log
+         * traffic bounded and don't emit while a transfer or GPU call stalls. */
+        if (!trace_frames && !feed.error && (feed.done & 15u) == 0) {
+            uint64_t now = sceKernelGetProcessTimeWide();
+            if (now - feed.heartbeat >= 2000000) {
+                record("PROGRESS writes=%u/%u pc=%08x\n", (unsigned)feed.done, (unsigned)feed.count,
+                        (unsigned)(RAM + *at));
+                feed.heartbeat = now;
+            }
+        }
         if (!feed.error) feed_load();
     }
     *at = !feed.error && feed.loaded ? feed.next.at : ~0u;
@@ -1230,6 +1247,7 @@ static int recorded_frame(Ge *ge, SceUID f, unsigned index, const Recorded *r) {
     gpu_reset(ge);
     if (!rc) rc = ge_start(ge, RAM);
     uint64_t began = sceKernelGetProcessTimeWide();
+    feed.heartbeat = began;
     if (!rc) rc = gpu_render(ge, 1, guest, guest_write, NULL, &job, &pixels, &stride);
     unsigned elapsed = (unsigned)(sceKernelGetProcessTimeWide() - began);
     if (!rc) rc = feed.error;
