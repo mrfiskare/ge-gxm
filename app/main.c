@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "buffers loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "buffers loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -621,6 +621,23 @@ static void fixture(unsigned mode) {
             vertex_float(corner[i][0]/256*w, corner[i][1]/256*w, w, 0xffffffff);
         }
         cmd(0x04, 3 << 16 | 6);
+    }
+    if (mode==129) {
+        /* Columns of red and green, halved by a texture that is nearest when
+         * minified and linear when magnified, then doubled by one that is
+         * the other way round: nearest both times. */
+        for (unsigned i=0; i<64; ++i) ram[TEXELS/4+i] = 0xff000000 | (i&1 ? GREEN : RED);
+        cmd(0xa0, TEXELS); cmd(0xa8, 0x080008); cmd(0xb8, 0x0303);
+        cmd(0xc2, 0); cmd(0xc3, 3); cmd(0xc7, 0); cmd(0xc8, 0); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        for (unsigned i=0; i<2; ++i) {
+            unsigned size = i ? 32 : 128;
+            cmd(0xc6, i ? 0x0001 : 0x0100);
+            cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+            ram[cursor++] = 0; vertex(i*64, 0, 10000, 0xffffffff);
+            ram[cursor++] = size<<16 | size; vertex(i*64+64, 64, 10000, 0xffffffff);
+            cmd(0x04, 6 << 16 | 2);
+        }
     }
     if (mode==127) {
         /* A buffer shrunk onto itself in one piece, 512 by 480 into 480 by
@@ -1243,6 +1260,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==123) return x>=64 && x<320 && y>=64 && y<192 ? RED : BLUE;
     if (mode==124) return GREEN;
     if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? 0x0000ff00 : BLUE;
+    if (mode==129) return y>=64 || x>=128 ? BLUE : x<64 || x&2 ? GREEN : RED;
     if (mode==128) return x<448 && y<64 ? GREEN : BLUE;
     if (mode==127) return ((x*512+256)/480/64 + (y*480+240)/272/60)&1 ? RED : GREEN;
     if (mode==126) return x>=80 && x<336 && y>=60 && y<220 ? GREEN : BLUE;

@@ -456,6 +456,11 @@ struct Side { origin: u32, offset: u32, pitch: u32, span: u32, wrap: bool, shown
 /// 4-bit index, and for an 8-bit one only into the second half of 512 16-bit
 /// colours. Every other combination comes back to the start (PPSSPP
 /// FuncId.cpp, from gpu/probe exp90).
+/// The least 1/w whose logarithm, the way the GE takes it, is at least this:
+/// nearer than that its level is above 0 and the texture minified.
+fn minified_below(base: i32) -> f32 {
+    f32::from_bits(((base + 127*16).clamp(0, 255*16) as u32) << 19)
+}
 fn level_palette(ge: &GeState, desc: &nativeres_core::frame::TextureDescriptor, level: usize) -> usize {
     if ge.used(0xc2)&0x100 == 0 { return 0 }
     match (desc.format, desc.clut_format&3) {
@@ -1528,22 +1533,24 @@ impl Visitor<'_> {
                         textures.declared.1 as f32/raster.texture_height as f32,0.0,0.0],
                     None => [1.0,1.0,0.0,0.0],
                 };
+                // With it goes the 1/w below which the texture is minified: a
+                // texture of one level has no other use for the GE's level.
                 let lod=|parts:&[[f32;4];6],gradient:f32| {
                     // No usable planes leaves automatic mode without a
                     // gradient, and the level at 0.
-                    let usable=levels>1 && parts[4][3]!=0.0;
                     let base=match level_mode {
                         2 => slope_base,
                         0 if gradient>0.0 => texture::ge_log16(gradient)+level_offset,
-                        _ => return whole,
+                        0 => return (whole,0.0),
+                        _ => return (whole,if level_offset>0 {f32::MAX} else {0.0}),
                     };
-                    if !usable { return whole; }
-                    [base as f32,th as f32,((levels-1)*16) as f32,(ge.used(0xc6)&2!=0) as u32 as f32]
+                    if levels<=1 || parts[4][3]==0.0 { return (whole,minified_below(base)); }
+                    ([base as f32,th as f32,((levels-1)*16) as f32,(ge.used(0xc6)&2!=0) as u32 as f32],0.0)
                 };
                 if let Some((parts,gradient))=sprite {
                     raster.pixel[1][3]=flag(&parts);
                     raster.pixel[19..23].copy_from_slice(&parts[..4]);
-                    raster.pixel[23]=lod(&parts,gradient);
+                    (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient);
                     let code=(self.draw)(self.user,v.as_ptr(),v.len() as u32,&raster);
                     return if code==0 { Ok(()) } else { Err(if code<0 {code} else {-5}) };
                 }
@@ -1552,7 +1559,7 @@ impl Visitor<'_> {
                     let (parts,gradient)=tri_uv_planes(tri,tw,th,through).unwrap_or(([[0.0;4];6],0.0));
                     raster.pixel[1][3]=flag(&parts);
                     raster.pixel[19..23].copy_from_slice(&parts[..4]);
-                    raster.pixel[23]=lod(&parts,gradient);
+                    (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient);
                     let code=(self.draw)(self.user,tri.as_ptr(),3,&raster);
                     if code!=0 { return Err(if code<0 {code} else {-5}); }
                 }
@@ -2466,6 +2473,23 @@ mod tests {
         let seen = seen.1;
         assert_eq!(seen.len(), 5, "{seen:?}");
         assert!(seen[0] != 0 && seen[..3].iter().all(|&p| p == seen[0]) && seen[3] == seen[4] && seen[3] != seen[0], "{seen:?}");
+    }
+
+    /// The shader compares 1/w with one number where the GE subtracts two
+    /// logarithms: they agree for any 1/w, next to each step included.
+    #[test]
+    fn one_number_tells_a_minified_texture() {
+        for base in -600..600 {
+            let below = minified_below(base);
+            for at in base-2..=base+2 {
+                let step = minified_below(at).to_bits();
+                for bits in [step-1, step, step+1, step+0x3_ffff] {
+                    let q = f32::from_bits(bits);
+                    assert_eq!(q < below, base - texture::ge_log16(q) > 0, "{base} {q}");
+                }
+            }
+        }
+        assert_eq!(minified_below(i32::MIN/2), 0.0);
     }
 
     /// Which part of the palette each level of an indexed texture takes when

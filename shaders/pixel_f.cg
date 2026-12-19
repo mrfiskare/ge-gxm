@@ -76,14 +76,15 @@ float4 atlasLevel(sampler2D tex, float2 uv, float2 size, float top, float2 atlas
 // Sampler.cpp). sizeInfo.z packs the magnifying filter with the wrap modes,
 // sizeInfo.w is the minifying filter, and lod.y is level 0's height: the
 // atlas stacks the levels, so sizeInfo.xy is taller than the texture.
-float4 sampleGE(sampler2D tex, float2 uv, float4 size, float4 lod, float detail) {
+// With one level, `nearer` above 1 says the texture is minified.
+float4 sampleGE(sampler2D tex, float2 uv, float4 size, float4 lod, float detail, float nearer) {
     float code=size.z;
     float2 held;
     held.y=floor(code*0.25); code-=held.y*4;
     held.x=floor(code*0.5);
-    // The sampler repeats a texture of its own itself.
-    if (lod.z<=0) return sampleLevel(tex,uv,size.xy,size.w,lod,max(held,1-lod.w));
     float mag=code-held.x*2;
+    // The sampler repeats a texture of its own itself.
+    if (lod.z<=0) return sampleLevel(tex,uv,size.xy,nearer>1 ? size.w : mag,lod,max(held,1-lod.w));
     float2 base=float2(size.x,lod.y);
     if (detail<=0) return atlasLevel(tex,uv,base,0,size.xy,held,mag);
     // A whole number of sixteenths: the GE's logarithm is one, and it never
@@ -168,7 +169,7 @@ __nativecolor __regformat unsigned char4 main(
         // costs whole levels rather than a fraction of one: measured, and
         // recorded in docs/validation.md with the probes it leaves failing.
         float detail=uvLod.x+16*log2(max(over,1e-30));
-        float4 t=sampleGE(tex,st,sizeInfo,uvLod,detail);
+        float4 t=sampleGE(tex,st,sizeInfo,uvLod,detail,over*env.w);
         float3 rgb;
         if (texMode.x<0.5) rgb=(src.rgb+1)*t.rgb;
         else if (texMode.x<1.5) rgb=texMode.y>0 ? (src.rgb+1)*(255-t.a)+(t.rgb+1)*t.a : t.rgb*256;
