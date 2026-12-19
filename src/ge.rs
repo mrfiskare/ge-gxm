@@ -1354,7 +1354,20 @@ impl Visitor<'_> {
             if f.index_format() == IndexFormat::None { self.vram.clean(&self.host, ge.vertex_address, count*size)?; }
             else {
                 self.vram.clean(&self.host, ge.index_address, count*4)?;
-                self.vram.clean(&self.host, ge.vertex_address, vram::VRAM)?;
+                // Only the vertices it names: cleaning more would write
+                // back every buffer the list is drawing into, each time.
+                if ge.vertex_address & 0x3f80_0000 == 0x0400_0000 {
+                    let mut last = 0;
+                    for i in 0..count {
+                        last = last.max(match f.index_format() {
+                            IndexFormat::U8 => u32::from(PspMemory::read_u8(mem, ge.index_address + i).ok_or(-3)?),
+                            IndexFormat::U16 => u32::from(PspMemory::read_u16(mem, ge.index_address + 2*i).ok_or(-3)?),
+                            _ => u32::from(PspMemory::read_u16(mem, ge.index_address + 4*i).ok_or(-3)?)
+                                | u32::from(PspMemory::read_u16(mem, ge.index_address + 4*i+2).ok_or(-3)?) << 16,
+                        });
+                    }
+                    self.vram.clean(&self.host, ge.vertex_address, last.saturating_add(1).saturating_mul(size).min(vram::VRAM))?;
+                }
             }
         }
         let frame_source = if textured { frame_texture(ge, self.vram) } else { None };
@@ -1441,6 +1454,9 @@ impl Visitor<'_> {
                 ((ge_math::floor(reach[2]) as i32).saturating_add(1)).min(right as i32+1),((ge_math::floor(reach[3]) as i32).saturating_add(1)).min(bottom as i32+1)];
             if reach[0]>=reach[2] || reach[1]>=reach[3] { return Ok(()) }
             vram.claim(&host,into,reach.map(|v| v as u32),true)?;
+            if raster.depth_write!=0 && (raster.depth_test!=0 || raster.clear!=0) {
+                vram.claim_depth(&host,&raster.target,reach.map(|v| v as u32))?;
+            }
             // Past the buffer's last row or column the texture goes on with
             // whatever memory holds there, another buffer included.
             let frame_source = frame_source.filter(|&(_,_,_,w,h)| {

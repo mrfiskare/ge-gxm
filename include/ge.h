@@ -92,11 +92,15 @@ int ge_run_memory(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, GeDraw
  * `store` gives rows of a buffer as it is now, one ABGR8888 value per PSP
  * pixel, with how many pixels apart the rows lie: valid until the next
  * callback. At most 512 rows are asked for.
- * `forget` says that a buffer's pixels are no longer needed. */
+ * `forget` says that a buffer's pixels are no longer needed.
+ * `depth`, which may be NULL, gives the first rows of the depth buffer behind a
+ * buffer in the same way, each value 0 to 65535, and returns how many rows it
+ * has of those asked for. Without it, depth never reaches guest memory. */
 typedef struct {
     int (*reserve)(void *, const GeSurface *);
     int (*store)(void *, const GeSurface *, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch);
     void (*forget)(void *, const GeSurface *);
+    int (*depth)(void *, const GeSurface *, uint32_t rows, const uint32_t **values, uint32_t *pitch);
 } GeBuffers;
 int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
 /* Call before anything but the list touches video memory: the CPU, or a

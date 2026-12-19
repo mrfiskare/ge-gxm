@@ -418,7 +418,12 @@ static void forget(void *p, const GeSurface *what) {
         && g->target.format == what->format) end(g);
     surfaces_forget(&g->surfaces, what);
 }
-static const GeBuffers buffer_calls = {reserve, store, forget};
+static int depth_rows(void *p, const GeSurface *of, uint32_t rows, const uint32_t **values, uint32_t *pitch) {
+    unsigned width, height;
+    int rc = ge_gxm_depth(((Submission *)p)->g, of->depth, of->depth_stride, values, pitch, &width, &height);
+    return rc < 0 ? rc : rc ? 0 : (int)(height < rows ? height : rows);
+}
+static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows};
 
 static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaster *r) {
     Submission *s = p;
