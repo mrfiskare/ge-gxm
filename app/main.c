@@ -1102,13 +1102,43 @@ static uint8_t *guest_write(void *p, uint32_t address, uint32_t size);
 typedef struct { uint32_t magic, memory, rows, words, writes, blobs, address, display; } Recorded;
 typedef struct { uint32_t at, to, size, pitch, rows, from; } Write;
 #define TRANSLATION 0xfffffe00u
+typedef struct { uint64_t first; unsigned size; uint8_t bytes[JOB_READ_PAGE]; } ReadPage;
 static struct { SceUID file; SceOff table, blobs; uint32_t count, done, blob_bytes; Write next; int loaded, error; } feed;
+static ReadPage table_page, blob_page;
+
+/* A snapshot often writes a few bytes out of every row. Read whole file
+ * pages once, separately for the write descriptors and their payloads, to
+ * avoid seeking between the table and VRAM data for each piece. Only the
+ * requested bytes are copied into VRAM, after its normal synchronization. */
+static int feed_read(ReadPage *page, SceOff base, uint64_t limit, uint64_t at, void *out, unsigned size) {
+    if (at > limit || size > limit-at) return -61;
+    uint8_t *dest = out;
+    while (size) {
+        if (!page->size || at < page->first || at-page->first >= page->size) {
+            uint64_t first = at & ~((uint64_t)JOB_READ_PAGE-1);
+            unsigned count = limit-first < JOB_READ_PAGE ? (unsigned)(limit-first) : JOB_READ_PAGE;
+            page->size = 0;
+            if (sceIoLseek(feed.file, base+(SceOff)first, SCE_SEEK_SET) < 0 ||
+                sceIoRead(feed.file, page->bytes, count) != (int)count) return -60;
+            page->first = first;
+            page->size = count;
+        }
+        unsigned offset = (unsigned)(at-page->first), part = page->size-offset;
+        if (part > size) part = size;
+        memcpy(dest, page->bytes+offset, part);
+        dest += part;
+        at += part;
+        size -= part;
+    }
+    return 0;
+}
 
 static int feed_load(void) {
     feed.loaded = 0;
     if (feed.done == feed.count) return 0;
-    if (sceIoLseek(feed.file, feed.table + (SceOff)feed.done*sizeof(Write), SCE_SEEK_SET) < 0 ||
-        sceIoRead(feed.file, &feed.next, sizeof(Write)) != (int)sizeof(Write)) return feed.error = -60;
+    feed.error = feed_read(&table_page, feed.table, (uint64_t)feed.count*sizeof(Write),
+                           (uint64_t)feed.done*sizeof(Write), &feed.next, sizeof(Write));
+    if (feed.error) return feed.error;
     feed.loaded = 1;
     return 0;
 }
@@ -1136,9 +1166,11 @@ static int feed_write(const Write *w) {
         return 0;
     }
     if ((uint64_t)w->from + (uint64_t)(w->rows-1)*w->pitch + w->size > feed.blob_bytes) return -61;
-    for (unsigned y=0; y<w->rows; y++)
-        if (sceIoLseek(feed.file, feed.blobs + w->from + y*w->pitch, SCE_SEEK_SET) < 0 ||
-            sceIoRead(feed.file, vram_memory + w->to + y*w->pitch, w->size) != (int)w->size) return -60;
+    for (unsigned y=0; y<w->rows; y++) {
+        int rc = feed_read(&blob_page, feed.blobs, feed.blob_bytes, w->from + (uint64_t)y*w->pitch,
+                           vram_memory + w->to + y*w->pitch, w->size);
+        if (rc) return rc;
+    }
     return 0;
 }
 /* GpuJob.next: the first call has nothing due, each later one comes when the
@@ -1178,6 +1210,7 @@ static int recorded_frame(Ge *ge, SceUID f, unsigned index, const Recorded *r) {
     probe_size = r->memory;
     memset(vram_memory, 0, sizeof(vram_memory));
     memset(&feed, 0, sizeof(feed));
+    table_page.size = blob_page.size = 0;
     feed.file = f; feed.table = start + r->memory; feed.blobs = feed.table + (SceOff)r->writes*sizeof(Write);
     feed.count = r->writes; feed.blob_bytes = r->blobs;
     if (!rc) rc = feed_load();

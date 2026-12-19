@@ -17,7 +17,7 @@
 #define USER_BUDGET (240*MIB)
 /* What the program's own data already took of that: the job memory, less the
  * 6 MiB it was when the figure above was read. */
-#define JOB_GROWTH (JOB_MEMORY - 6*MIB)
+#define JOB_GROWTH (JOB_MEMORY - 6*MIB + 2*JOB_READ_PAGE)
 #define HEAP_BYTES (64*MIB)
 #define VDM_RING (32u*SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE)
 #define VERTEX_RING (32u*SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE)

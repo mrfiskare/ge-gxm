@@ -5,6 +5,7 @@ int gpu_init(void);
 int gpu_shutdown(void);
 /* The most guest memory a recorded frame may need (tools/ppplay.py LIMIT). */
 #define JOB_MEMORY (40u*1024u*1024u)
+#define JOB_READ_PAGE (64u*1024u)
 /* A recorded frame: `next` does the memory writes that are due and returns
  * the address the list runs to before the following ones, or 0 for its end. */
 typedef struct {
