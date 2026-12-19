@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -967,6 +967,24 @@ static void fixture(unsigned mode) {
             cmd(0x04, 0 << 16 | 4);
         }
     }
+    if (mode==140) {
+        /* -1/32 rounds to texel zero, but -1/16 belongs to texel -1.
+         * The two edges of the texture have distinct colours. */
+        for (unsigned y=0; y<8; ++y) for (unsigned x=0; x<8; ++x)
+            ram[TEXELS/4+y*8+x] = 0xff000000 | (x==0 ? GREEN : RED);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 3); cmd(0x01, cursor*4);
+        cmd(0xa0, TEXELS); cmd(0xa8, 0x080008); cmd(0xb8, 0x0303);
+        cmd(0xc3, 3); cmd(0xc6, 0); cmd(0xc7, 0); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        for (unsigned i=0; i<2; ++i) {
+            float uv[] = {i==0 ? -1.0f/32 : -1.0f/16, 0.0f};
+            for (unsigned j=0; j<2; ++j) {
+                memcpy(ram+cursor, uv, sizeof(uv)); cursor += 2;
+                vertex(64+64*(i+j), 64+64*j, 10000, 0xffffffff);
+            }
+            cmd(4, 6<<16 | 2);
+        }
+    }
     if (mode==89) {
         /* The colour test against a texel colour: the GE tests the colour
          * the texture function left, not the primitive's (ppsspp-ref
@@ -1480,6 +1498,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==124) return GREEN;
     if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? 0x0000ff00 : BLUE;
     if (mode==134) return x<256 && y<128 ? GREEN : BLUE;
+    if (mode==140) return y>=64 && y<128 && x>=64 && x<192 ? (x<128 ? GREEN : RED) : BLUE;
     if (mode==139) return x<256 && y<64 && !(y&3) ? GREEN : BLUE;
     if (mode==138) return x<64 && y<64 && (x&3)>=2 ? GREEN : BLUE;
     if (mode==137) return x<128 && y<160 ? x<64 ? RED : GREEN : x<160 && y<32 ? GREEN : BLUE;

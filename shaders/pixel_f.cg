@@ -24,9 +24,7 @@ float3 factor(float id, float3 other, float src, float dst, float3 fixedColor) {
     return frac(id*0.5)>0 ? 255-f : f;
 }
 // A texture with no mip levels, the GE's way: point filtering is a single
-// fetch, and the GE's 1/16 truncation cannot move which texel that is, so the
-// sampler picks it (and wraps); linear filtering is the four taps the GE
-// mixes with 1/16 weights.
+// fetch; linear filtering is the four taps the GE mixes with 1/16 weights.
 // `part` says how much of the texture the sampler has (xy), and whether it
 // is repeated here: a drawn buffer may hold less than the texture's size, and
 // a console refuses to repeat a texture whose rows have a stride.
@@ -38,7 +36,15 @@ float2 wrapped(float2 uv, float4 part, float2 held, float2 size) {
     return part.w>0 ? clamp(at,edge,1-edge) : at;
 }
 float4 sampleLevel(sampler2D tex, float2 uv, float2 size, float filt, float4 part, float2 held) {
-    if (filt==0) return floor(tex2D<float4>(tex,wrapped(uv,part,held,size))*255+0.03125);
+    if (filt==0) {
+        // The GE truncates to 1/16 of a texel before the arithmetic shift
+        // to an integer texel (PPSSPP Sampler.cpp). For negative coordinates
+        // just below an integer this can cross the texel boundary, including
+        // the repeat seam at zero. Sample at the selected texel's center.
+        float2 st=uv*size*16;
+        float2 texel=floor(sign(st)*floor(abs(st))*(1.0/16));
+        return floor(tex2D<float4>(tex,wrapped((texel+0.5)/size,part,held,size))*255+0.03125);
+    }
     float2 st=uv*size*16;
     float2 grid=(sign(st)*floor(abs(st))-8)*(1.0/16);
     float2 lo=(floor(grid)+0.5)/size;
