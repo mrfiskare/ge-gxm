@@ -6,4 +6,6 @@ The app's lifecycle follows the GPL-3.0-or-later `homebrew/gxm-standalone` probe
 
 Line interpolation, patch-line indexing, fixed-plane setup and fragment operations use algorithms from PPSSPP's `GPU/Software/` and `GPU/Common/SplineCommon.cpp`, copyright the PPSSPP Project, GPL-2.0-or-later, distributed here under GPL-3.0-or-later.
 
+The recorded-frame depth readback follows the hardware capture convention in [pspautotests `utils/ppdmp-playback`](https://github.com/hrydgard/pspautotests/tree/56b23ce9491ff1a69b8a1639a40c6923e38131dd/utils/ppdmp-playback). The nearest-filter coordinate rule is documented in [PPSSPP's GE raster pipeline](https://www.ppsspp.org/docs/psp-hardware/gpu/raster-pipeline/#texturing).
+
 No vitaGL, Sony shader compiler, Adrenaline module, game dump, or pspautotests binary is included in the VPK. `tools/geprobe.py` and `tools/ppdmp.py` consume local reference data separately. Regenerating the shaders uses the NativeRes compiler utility from the pinned checkout together with a `libshacccg.suprx` that you extract from a PS Vita you own; that module is not redistributable and is not in this repository.

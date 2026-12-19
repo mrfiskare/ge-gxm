@@ -28,6 +28,21 @@ executable SHA-256: `b344fb177d264ff35f4a45ec01c3be87960e623b003e8cb5e13daad527d
 The machine-readable framedump report, pictures, raw logs and device evidence are in ignored
 `build/` directories and are not part of the repository.
 
+### Checks after consolidation
+
+- The point-sampling change (`1910793`, VPK SHA-256
+  `2cf8f3a719af0a5eb89df2a2a0096464f6be7bcff21cc953a629ef6210bebdab`) passed 141/141
+  built-in fixtures at each scale, on official Vita3K 4691 and on a physical Vita. The
+  new case checks that a repeated point sample at −1/32 texel selects texel 0, while
+  −1/16 selects the last texel. Vita3K crashed during shutdown after a passing suite;
+  the console logged `DONE rc=0 cleanup=0`.
+- After switching recorded-frame depth capture to the PSP's VRAM mirror view (`b6797f8`),
+  59 Rust host tests and 5 Python tooling tests pass and the Vita target builds. The
+  historical corpus measurements below do not describe the changed depth capture.
+- `tools/build.sh` now writes a `.build.json` beside the VPK. It identifies the source
+  Git tree for clean builds and records the executable and package hashes. Preserve
+  both files when moving a tested package.
+
 ### PPSSPP framedump collection
 
 The collection is `hrydgard/ppsspp-framedumps` commit
@@ -61,7 +76,12 @@ address. No palette or vertex data were synthesized and the refusals are retaine
 The three hangs are `11573 Call Of Duty Road To Victory Lucky Thirteen Mission Graphics`,
 `12858 Mana Khemia 2 Background Disappear During Conversation on Vulkan_3`, and
 `ULUS10092_0001 SpongeBob The Yellow Avenger`. Each reached `JOB 0` but did not complete before
-the 90-second stall timeout, including its isolated retry.
+the 90-second stall timeout, including its isolated retry in the baseline. All three
+completed the display list in a host front end with a mock backend. A subsequent isolated
+Vita3K run with write/stall checkpoints completed Mana Khemia in approximately 168 seconds
+of guest render time, without a 90-second lapse in progress. This demonstrates that the
+original timeout does not establish a deadlock for that case; it is not a passing batch result.
+Call of Duty still stopped inside a GXM submission, before the next write checkpoint.
 
 Grouping the wrong outcomes by collection issue/game family (a useful ranking, not proof of a shared
 cause), the largest groups are: issue 16131 "Software renderer issues" (17 dumps), issue 20002
@@ -106,7 +126,7 @@ what, and which is closer to a console, has not been established.
 | | |
 |---|---|
 | Date | 2026-12-19 |
-| Revision | Current working revision on `framedump-compat` |
+| Revision | Consolidated baseline executable, as identified above |
 | Package SHA-256 | `9da5fc1773b2b0b64fff50b45e925efe1ea09c979cf39a88de81c50960954794` |
 | Command | `vitactl.py run-app --vpk build/vita/gecheck.vpk --log ux0:data/gegpu0001.log --until '^SUITE cases=' --timeout 900 --stop-file ux0:data/gegpu0001.stop --stopped '^DONE ' --out build/vita-hw/final-probes.log` |
 | Result | `SUITE cases=280 failed=0`; probes `100/107`; `DONE rc=-9 cleanup=0` after the requested stop |
