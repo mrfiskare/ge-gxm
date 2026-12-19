@@ -121,6 +121,9 @@ int ge_sync(Ge *, uint32_t address, uint32_t bytes, int writing, GeRead, GeWrite
  * shuffle video memory, for textures, transfers and ge_sync. The callbacks
  * are always given the plain address of the bytes themselves. */
 int ge_address_translation(Ge *, uint32_t translation);
+/* Fills 32768 words with the GE's reciprocals, for a backend that divides
+ * texture coordinates the way it does (ge.rs). */
+void ge_reciprocals(uint32_t *table);
 uint32_t ge_fault(const Ge *); /* failing command word or bad address */
 uint32_t ge_stage(const Ge *); /* diagnostic stage, not an implementation status */
 /* Whether submission accepts this command word: for replaying a recorded

@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -705,6 +705,30 @@ static void fixture(unsigned mode) {
         cmd(0x1e, 0); cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4); rect(0, 0, 480, 272, 10000, BLUE);
         fill_buffer(0, 512, 256, 128, 0, 0xcc000, 128, 128, 64);
     }
+    if (mode==135) {
+        /* Squares facing the viewer, drawn again where the depth is exactly
+         * theirs, larger and with corners at other distances: they stay as
+         * deep as they are, which times w and divided by it again only nearly
+         * gives, where w is not a power of two. */
+        static const float one[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        static const float away[] = {1,0,0,0, 0,1,0,0, 0,0,0,1, 0,0,0,0};
+        static const uint16_t depths[6] = {0, 1, 1000, 12345, 33333, 65535};
+        static const uint8_t corner[6][3] = {{0,0,3}, {1,0,5}, {0,1,7}, {1,0,5}, {1,1,3}, {0,1,7}};
+        cmd(0x3a, 0); for (unsigned i=0; i<12; ++i) cmd_float(0x3b, one[i + i/3]);
+        cmd(0x3c, 0); for (unsigned i=0; i<12; ++i) cmd_float(0x3d, one[i + i/3]);
+        cmd(0x3e, 0); for (unsigned i=0; i<16; ++i) cmd_float(0x3f, away[i]);
+        cmd_float(0x42, 512); cmd_float(0x43, 512); cmd_float(0x44, 1);
+        cmd_float(0x45, 0); cmd_float(0x46, 0); cmd(0x4c, 0); cmd(0x4d, 0);
+        cmd(0xd6, 0); cmd(0xd7, 65535); cmd(0x23, 1); cmd(0xe7, 0); cmd(0x1e, 0); cmd(0x12, 0x180 | 0x1c);
+        for (unsigned again=0; again<2; ++again) for (unsigned i=0; i<6; ++i) {
+            cmd_float(0x47, depths[i]); cmd(0xde, again ? 2 : 1); cmd(0x01, cursor*4);
+            for (unsigned k=0; k<6; ++k) {
+                float w = again ? corner[k][2] : 1, more = again ? 8 : 0;
+                vertex_float((8 + i*64 + (corner[k][0] ? 64 + more : -more))*w/512, (8 + (corner[k][1] ? 64 + more : -more))*w/512, w, again ? GREEN : RED);
+            }
+            cmd(0x04, 3 << 16 | 6);
+        }
+    }
     if (mode==133) {
         /* Slopes the alpha, color or stencil test drops, nearer than what is
          * there: no color, and no depth either, so that a square between the
@@ -1356,6 +1380,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==124) return GREEN;
     if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? 0x0000ff00 : BLUE;
     if (mode==134) return x<256 && y<128 ? GREEN : BLUE;
+    if (mode==135) return x>=8 && x<392 && y>=8 && y<72 ? GREEN : BLUE;
     if (mode==133) return x<384 && y<64 ? GREEN : BLUE;
     if (mode==132) return x>=256 || y>=64 ? BLUE : x>=40 && x<44 ? GREEN : RED;
     if (mode==131) return y<24 ? GREEN : BLUE;

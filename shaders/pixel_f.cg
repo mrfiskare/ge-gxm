@@ -115,8 +115,8 @@ float4 sampleGE(sampler2D tex, float2 uv, float4 size, float4 lod, float detail,
 // three components are written out rather than factored into a function: the
 // shader compiler shares the gradient between calls to one, so s's step ends
 // up in q.
-#define PLANE_AT(p0, p1, px) (((p0).x + (p0).y*(px).x + (p0).z*(px).y \
-    + floor(((p1).x + (p1).y*(px).x + (p1).z*(px).y)*(1.0/16384))) * (p0).w)
+#define PLANE_AT(p0, p1, px) ((p0).x + (p0).y*(px).x + (p0).z*(px).y \
+    + floor(((p1).x + (p1).y*(px).x + (p1).z*(px).y)*(1.0/16384)))
 // Alpha as the buffer's format holds it: 565 has none and reads back as opaque
 // where it is sampled, 5551 has one bit and 4444 four.
 float heldAlpha(float4 frame, float a) {
@@ -136,7 +136,7 @@ __nativecolor __regformat unsigned char4 main(
     __regformat unsigned char4 target:FRAGCOLOR, float4 pos:WPOS,
     float2 uv:TEXCOORD0, float4 color:TEXCOORD1, float3 fog:TEXCOORD2,
     float2 pixelPos:TEXCOORD3, float3 specular:TEXCOORD4,
-    uniform sampler2D tex, uniform float4 sizeInfo, uniform float4 texMode,
+    uniform sampler2D tex:TEXUNIT0, uniform sampler2D reciprocals:TEXUNIT1, uniform float4 sizeInfo, uniform float4 texMode,
     uniform float4 env, uniform float4 fogColor, uniform float4 blendMode,
     uniform float4 fixA, uniform float4 fixB, uniform float4 writeMask,
     uniform float4 d0, uniform float4 d1, uniform float4 d2, uniform float4 d3,
@@ -149,10 +149,9 @@ __nativecolor __regformat unsigned char4 main(
     , uniform float4 depth0, uniform float4 depth1, out float depth:DEPTH
 #endif
     ) : COLOR {
-    // The pixel the fragment covers, from pixel_v.cg's varying (times w, like
-    // the colour and the fog): WPOS does reach the shader, but a texture
+    // The pixel the fragment covers, from pixel_v.cg's varying: WPOS does reach the shader, but a texture
     // coordinate derived from it comes out constant over the primitive.
-    float2 at=pixelPos/fog.y;
+    float2 at=pixelPos;
     float2 px=floor(at);
     // The GE's depth is a whole number, stepped from pixel to pixel on a plane
     // in fixed point (ge.rs depth_plane). Interpolated and left unrounded, two
@@ -169,44 +168,59 @@ __nativecolor __regformat unsigned char4 main(
     // equal numbers to compare equal, and lost parts of the first row and
     // column on Vita3K 4691.
     if (any(at<scissor.xy-0.0625) || any(at>=scissor.zw+1.0625)) DROP;
-    float4 src=floor(color*(255/fog.y)+0.01);
+    float4 src=floor(color*255+0.01);
     float4 dst=(float4)target;
     // To blending and the stencil the alpha 565 lacks is 0 (ppsspp-ref
     // DrawPixel.cpp GetPixelColor, GetPixelStencil).
     if (frame.y>0 && frame.x==0) dst.a=0;
     if (texMode.x>=0) {
-        // 1/q, where q is the screen-linear 1/w: w, less the third coordinate
-        // a projective texgen gives.
-        float over=fog.y;
-        if (texMode.w<0) over=fog.z>0 ? fog.y/fog.z : 0;
+        // Without planes s and t come over w, and q is 1/w, or the third
+        // coordinate a projective texgen gives over w (pixel_v.cg).
+        float over=texMode.w<0 ? fog.z : fog.y;
         // The q the mip level comes from: one for each four pixels in a row,
         // that of the second in the direction the GE walks the triangle.
         float levelQ=1;
-        float2 st=texMode.w<0 ? (over>0 ? uv/fog.z : float2(0.999984741,0.999984741)) : uv;
+        float q=1;
+        float2 st=over>1e-30 ? uv/over : float2(0.999984741,0.999984741);
         if (texMode.w>0) {
             float sp=PLANE_AT(uvS0,uvS1,px);
             float tp=PLANE_AT(uvT0,uvT1,px);
             if (texMode.w>1.5 && texMode.w<2.5) {
                 // Through mode never divides: its q is the constant 1.
-                st=float2(sp,tp);
+                st=float2(sp*uvS0.w,tp*uvT0.w);
             } else {
                 // q has a plane of its own too, which w does not follow.
-                float q=PLANE_AT(uvQ0,uvQ1,px);
-                over=q>1e-30 ? 1/q : 0;
+                q=PLANE_AT(uvQ0,uvQ1,px);
                 float2 of=float2(floor(px.x*0.25)*4+uvQ1.w,px.y);
                 levelQ=PLANE_AT(uvQ0,uvQ1,of);
-                // The GE divides s and t by q. Where q is not
-                // positive the GE samples the last texel, whatever s and t
-                // are (PPSSPP GE_NONPOSITIVE_Q_UV).
-                st=q>1e-30 ? float2(sp,tp)*over : float2(0.999984741,0.999984741);
+                st=float2(sp,tp);
             }
+        }
+        // Both q are whole numbers: here they are moved up to 16 bits, with
+        // how far each went. log2 may come out one off next to a power of two.
+        float2 both=max(float2(q,levelQ),(float2)0.00001);
+        float2 exponent=floor(log2(both));
+        float2 up=exp2(15-exponent);
+        float2 high=step((float2)65536,both*up);
+        float2 low=step(both*up,(float2)32767.5);
+        exponent+=high-low;
+        up*=1-high*0.5+low;
+        both*=up;
+        // The GE divides s and t by q with a reciprocal of 17 bits (ge.rs
+        // ge_reciprocals), and keeps 24 bits of the product. Where q is not
+        // positive the GE samples the last texel, whatever s and t are
+        // (PPSSPP GE_NONPOSITIVE_Q_UV).
+        if (texMode.w>0 && (texMode.w<1.5 || texMode.w>2.5)) {
+            float upper=floor(both.x*(1.0/256));
+            float4 r=floor(tex2D<float4>(reciprocals,float2((both.x-upper*256+0.5)*(1.0/256),(upper-127.5)*(1.0/128)))*255+0.5);
+            float2 size=abs(st);
+            float2 whole=size*(256+r.y+r.z*256)+floor(size*r.x*(1.0/256));
+            st=q>0.5 ? sign(st)*whole*(1.0/16777216)*(float2(uvS0.w,uvT0.w)*up.x) : float2(0.999984741,0.999984741);
         }
         // The GE's logarithm is the float's own bits: its exponent and the top
         // four bits of its mantissa, in 1/16 (ppsspp-ref GEMath.h GELog16).
-        levelQ=max(levelQ,1e-30);
-        float whole=floor(log2(levelQ)+0.00001);
-        float detail=uvLod.x-whole*16-floor((levelQ*exp2(-whole)-1)*16);
-        float4 t=sampleGE(tex,st,sizeInfo,uvLod,detail,env.w/levelQ);
+        float detail=uvLod.x-exponent.y*16-(floor(both.y*(1.0/2048))-16);
+        float4 t=sampleGE(tex,st,sizeInfo,uvLod,detail,env.w/max(levelQ,0.00001));
         float3 rgb;
         if (texMode.x<0.5) rgb=(src.rgb+1)*t.rgb;
         else if (texMode.x<1.5) rgb=texMode.y>0 ? (src.rgb+1)*(255-t.a)+(t.rgb+1)*t.a : t.rgb*256;
@@ -217,8 +231,8 @@ __nativecolor __regformat unsigned char4 main(
         if (texMode.y>0 && texMode.x!=1) src.a=texMode.x==3 ? t.a : floor((src.a+1)*t.a*(1.0/256));
     }
     // The second colour goes on top of the texture, doubled with it.
-    src.rgb+=floor(specular*(255/fog.y)+0.01)*texMode.z;
-    float f=min(floor(saturate(fog.x/fog.y)*256+0.01),255);
+    src.rgb+=floor(specular*255+0.01)*texMode.z;
+    float f=min(floor(saturate(fog.x)*256+0.01),255);
     if (fogColor.a>0) src.rgb=floor((f*(src.rgb-fogColor.rgb)+fogColor.rgb*255+255)*(1.0/256));
     // The colour test takes the fragment's own colour, as the texture
     // function and the fog left it (ppsspp-ref DrawPixel.cpp, which tests

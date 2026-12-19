@@ -6,8 +6,13 @@
 // pixel_f evaluates the GE's texture coordinate planes per pixel, so it needs
 // that position. WPOS cannot serve: a texture coordinate derived from it comes
 // out constant over the primitive, because the compiler's texture address path
-// does not iterate it. A varying does iterate, so the position travels as one,
-// times w like the colour and fog, and pixel_f divides it back out.
+// does not iterate it. A varying does iterate, so the position travels as one.
+//
+// The position has a w of 1, so nothing is divided on the way to the screen:
+// times w and divided again, x, y and z come back a little off, and what is at
+// one depth no longer is. The colour and the fog are linear on the screen, and
+// so is all that pixel_f takes; only texture coordinates without planes follow
+// w, and they travel over it, next to 1/w.
 
 // The GE's scissor where GXM's region clip (per 32-pixel tile) isn't exact:
 // four user clip distances, uScissorClip = (-left, -top, right+1, bottom+1).
@@ -33,16 +38,16 @@ void main(
 	out float vClip3 : CLP3
 	)
 {
-	vPosition = mul(float4(aPosition.xyz, 1.0f), wvp) * aPosition.w;
-	float4 scissorDistance = float4(aPosition.x * aPosition.w, aPosition.y * aPosition.w, -(aPosition.x * aPosition.w), -(aPosition.y * aPosition.w)) + aPosition.w * uScissorClip;
+	vPosition = mul(float4(aPosition.xyz, 1.0f), wvp);
+	float4 scissorDistance = float4(aPosition.xy, -aPosition.xy) + uScissorClip;
 	vClip0 = scissorDistance.x;
 	vClip1 = scissorDistance.y;
 	vClip2 = scissorDistance.z;
 	vClip3 = scissorDistance.w;
-	vTexcoord = aTexcoord;
-	// Times w, so the fragment program gets them linear on the screen.
-	vColor = aColor * aPosition.w;
-	vFog = float3(float2(aFog, 1.0f) * aPosition.w, aProjected);
-	vSpecular = aSpecular.rgb * aPosition.w;
-	vPixel = aPosition.xy * aPosition.w;
+	float over = 1.0f / aPosition.w;
+	vTexcoord = aTexcoord * over;
+	vColor = aColor;
+	vFog = float3(aFog, over, aProjected * over);
+	vSpecular = aSpecular.rgb;
+	vPixel = aPosition.xy;
 }

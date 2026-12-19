@@ -5,6 +5,9 @@
 #include <string.h>
 
 enum { INDEX_COUNT = 192, INDEX_BYTES = INDEX_COUNT * sizeof(uint16_t), LIMIT_BYTES = 16,
+    /* The GE's reciprocals, a texture of 256 by 128, on pages of their own so
+     * that an emulator does not look at them again with every draw. */
+    TABLE = 4096, TABLE_BYTES = 32768 * sizeof(uint32_t),
     /* The parts of a pixel program's uniforms ge.rs fills. */
     PIXEL = 30 };
 static const struct { const char *name; float value[4]; } blend_state[] = {
@@ -27,6 +30,9 @@ struct GeGxm {
     const SceGxmProgramParameter *blend_params[2][sizeof(blend_state)/sizeof(blend_state[0])];
     uint8_t *arena;
     uint32_t bytes, used, registered;
+    /* The GE's reciprocals, and where the arena is free after them. */
+    SceGxmTexture reciprocals;
+    uint32_t table_end;
     uint32_t texture_offset, texture_bytes;
     /* Which decoded texture the arena copy above holds. */
     const uint8_t *last_texture;
@@ -66,7 +72,7 @@ struct GeGxm {
 };
 
 static void recycle(GeGxm *g) {
-    g->used = INDEX_BYTES + LIMIT_BYTES;
+    g->used = g->table_end;
     g->texture_bytes = 0;
     g->last_texture = NULL;
 }
@@ -83,7 +89,7 @@ void ge_gxm_destroy(GeGxm *g) {
 }
 
 int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patch, const GeGxmMemory *memory) {
-    if (!out || !context || !patch || !memory || !memory->arena || (uintptr_t)memory->arena % 16 || memory->arena_bytes < 4096
+    if (!out || !context || !patch || !memory || !memory->arena || (uintptr_t)memory->arena % 16 || memory->arena_bytes < TABLE + TABLE_BYTES + 3*4096
         || !memory->buffers || (uintptr_t)memory->buffers % 4096 || memory->buffer_bytes <= GE_GXM_READBACK || !memory->readback) return -1;
     *out = NULL;
     GeGxm *g = calloc(1, sizeof(*g));
@@ -202,6 +208,17 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         static const float limits[4]={0,0,1024,1024};
         memcpy(g->arena+INDEX_BYTES,limits,sizeof(limits));
     }
+    {
+        uint8_t *table = (uint8_t *)(((uintptr_t)g->arena + TABLE + 4095) & ~(uintptr_t)4095);
+        ge_reciprocals((uint32_t *)table);
+        rc = sceGxmTextureInitLinear(&g->reciprocals, table, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 256, 128, 0);
+        if (!rc) rc = sceGxmTextureSetMagFilter(&g->reciprocals, SCE_GXM_TEXTURE_FILTER_POINT);
+        if (!rc) rc = sceGxmTextureSetMinFilter(&g->reciprocals, SCE_GXM_TEXTURE_FILTER_POINT);
+        if (!rc) rc = sceGxmTextureSetUAddrMode(&g->reciprocals, SCE_GXM_TEXTURE_ADDR_CLAMP);
+        if (!rc) rc = sceGxmTextureSetVAddrMode(&g->reciprocals, SCE_GXM_TEXTURE_ADDR_CLAMP);
+        if (rc) goto fail;
+        g->table_end = table + TABLE_BYTES - g->arena;
+    }
     recycle(g);
     *out = g;
     return 0;
@@ -226,6 +243,7 @@ static void context(GeGxm *g, unsigned s) {
      * centre never lands on the wrong side of an edge through rounding. */
     sceGxmSetViewport(ctx, 512*s, 512*s, 512*s, -512.0f*s, 0, 1);
     sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+    sceGxmSetFragmentTexture(ctx, 1, &g->reciprocals);
     sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, 1023, 1023);
     sceGxmSetTwoSidedEnable(ctx, SCE_GXM_TWO_SIDED_DISABLED);
     sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,

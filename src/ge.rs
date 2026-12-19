@@ -1547,12 +1547,12 @@ impl Visitor<'_> {
                 };
                 // With it goes the 1/w below which the texture is minified: a
                 // texture of one level has no other use for the GE's level.
-                let lod=|parts:&[[f32;4];6],gradient:f32| {
+                let lod=|parts:&[[f32;4];6],gradient:f32,scale:i32| {
                     // No usable planes leaves automatic mode without a
                     // gradient, and the level at 0.
                     let base=match level_mode {
-                        2 => slope_base,
-                        0 if gradient>0.0 => texture::ge_log16(gradient)+level_offset,
+                        2 => slope_base.saturating_sub(scale),
+                        0 if gradient>0.0 => texture::ge_log16(gradient)+level_offset-scale,
                         0 => return (whole,0.0),
                         _ => return (whole,if level_offset>0 {f32::MAX} else {0.0}),
                     };
@@ -1560,10 +1560,11 @@ impl Visitor<'_> {
                     ([base as f32,th as f32,((levels-1)*16) as f32,(ge.used(0xc6)&2!=0) as u32 as f32],0.0)
                 };
                 if let Some((parts,gradient))=sprite {
+                    let (parts,scale)=over_q(parts,through);
                     raster.pixel[1][3]=flag(&parts);
                     raster.pixel[19..23].copy_from_slice(&parts[..4]);
                     raster.pixel[27..29].copy_from_slice(&parts[4..]);
-                    (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient);
+                    (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient,scale);
                     [raster.pixel[25],raster.pixel[26]]=depth_plane(&v[..3]);
                     let code=(self.draw)(self.user,v.as_ptr(),v.len() as u32,&raster);
                     return if code==0 { Ok(()) } else { Err(if code<0 {code} else {-5}) };
@@ -1571,10 +1572,11 @@ impl Visitor<'_> {
                 stage.set(5);
                 for tri in v.chunks_exact(3) {
                     let (parts,gradient)=tri_uv_planes(tri,tw,th,through).unwrap_or(([[0.0;4];6],0.0));
+                    let (parts,scale)=over_q(parts,through);
                     raster.pixel[1][3]=flag(&parts);
                     raster.pixel[19..23].copy_from_slice(&parts[..4]);
                     raster.pixel[27..29].copy_from_slice(&parts[4..]);
-                    (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient);
+                    (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient,scale);
                     [raster.pixel[25],raster.pixel[26]]=depth_plane(tri);
                     let code=(self.draw)(self.user,tri.as_ptr(),3,&raster);
                     if code!=0 { return Err(if code<0 {code} else {-5}); }
@@ -1926,7 +1928,7 @@ impl Visitor<'_> {
 // float32 shader reproduces floor((base + kx*x + ky*y) / 2^14) exactly:
 // the whole pixel steps separately from the remainders, which stay below
 // 2^24 over a 480x272 frame. `post` is an extra power-of-two scale.
-fn fixed_plane(x:&[i64;3],y:&[i64;3],value:&[f64;3],post:f64)->Option<([[f32;4];2],f64)> {
+fn fixed_plane(x:&[i64;3],y:&[i64;3],value:&[f64;3],post:f64,through:bool)->Option<([[f32;4];2],f64)> {
     let pow2=|n:i32| if (-1022..=1023).contains(&n) { Some(f64::from_bits(((n+1023) as u64)<<52)) } else { None };
     let mut top=i32::MIN;
     for &v in value {
@@ -1956,8 +1958,8 @@ fn fixed_plane(x:&[i64;3],y:&[i64;3],value:&[f64;3],post:f64)->Option<([[f32;4];
         let right=walks_left(x,y);
         anchor=order.into_iter().min_by_key(|&i|(if right {-x[i]} else {x[i]},y[i]))?;
     }
-    if kx==0 && ky==0 {
-        // A constant plane needs no fixed point: 16384*2^-14 and the like are
+    if kx==0 && ky==0 && through {
+        // A constant plane nothing divides needs no fixed point: 16384*2^-14 and the like are
         // exactly where the shader compiler's arithmetic stops being reliable,
         // so hand the value over directly.
         let flat=value[anchor]*post;
@@ -2010,15 +2012,36 @@ fn tri_uv_planes(tri:&[Vertex],tw:u32,th:u32,through:bool)->Option<([[f32;4];6],
     let (mut s,mut t,mut q)=([0.0;3],[0.0;3],[0.0;3]);
     for i in 0..3 { (s[i],t[i],q[i])=vertex_stq(&tri[i],through,size)?; }
     let after=|n:u32| if through {1.0/f64::from(n.max(1))} else {1.0};
-    let (ps,gs)=fixed_plane(&x,&y,&s,after(tw))?;
-    let (pt,gt)=fixed_plane(&x,&y,&t,after(th))?;
-    let (mut pq,_)=fixed_plane(&x,&y,&q,1.0)?;
+    let (ps,gs)=fixed_plane(&x,&y,&s,after(tw),through)?;
+    let (pt,gt)=fixed_plane(&x,&y,&t,after(th),through)?;
+    let (mut pq,_)=fixed_plane(&x,&y,&q,1.0,through)?;
     // Which of four pixels in a row gives them all their mip level.
     pq[1][3]=if walks_left(&x,&y) {2.0} else {1.0};
     // Through mode's planes already hold texels; the others hold normalized
     // coordinates, which the texture's size turns into texels.
     let (fs,ft)=if through {(1.0,1.0)} else {(f64::from(tw.max(1)),f64::from(th.max(1)))};
     Some(([ps[0],ps[1],pt[0],pt[1],pq[0],pq[1]],(gs*fs).max(gt*ft) as f32))
+}
+
+/// The shader divides the whole numbers on the planes, so the powers of two
+/// that go with them are put together here: those of s and t over q's, and
+/// q's logarithm in 1/16, which belongs to the mip level. Through mode never
+/// divides.
+fn over_q(mut parts:[[f32;4];6],through:bool)->([[f32;4];6],i32) {
+    let q=parts[4][3];
+    if through || q==0.0 { return (parts,0) }
+    parts[0][3]/=q; parts[2][3]/=q;
+    (parts,texture::ge_log16(q))
+}
+/// What the GE's reciprocal makes of each 1.m, its mantissa's 15 bits: the
+/// number in 1/131072, less 65536. The backend gives it to the shader as a
+/// texture, so that a coordinate on the edge of a texel falls where the GE's
+/// does.
+#[no_mangle]
+pub unsafe extern "C" fn ge_reciprocals(table:*mut u32) {
+    for i in 0..32768u32 {
+        table.add(i as usize).write((ge_math::recip(f32::from_bits(0x3f80_0000|i<<8))*131072.0) as u32-65536);
+    }
 }
 
 // A sprite's planes (PPSSPP DrawRectangle): three corners whose s, t and q
@@ -2045,9 +2068,9 @@ fn sprite_uv_planes(a:&Vertex,b:&Vertex,through:bool,tw:u32,th:u32)->Option<([[f
         t[k]=stq[if swap {xs} else {ys}].1;
         q[k]=stq[xs].2;
     }
-    let (ps,gs)=fixed_plane(&cx,&cy,&s,1.0)?;
-    let (pt,gt)=fixed_plane(&cx,&cy,&t,1.0)?;
-    let (mut pq,_)=fixed_plane(&cx,&cy,&q,1.0)?;
+    let (ps,gs)=fixed_plane(&cx,&cy,&s,1.0,through)?;
+    let (pt,gt)=fixed_plane(&cx,&cy,&t,1.0,through)?;
+    let (mut pq,_)=fixed_plane(&cx,&cy,&q,1.0,through)?;
     pq[1][3]=1.0;
     Some(([ps[0],ps[1],pt[0],pt[1],pq[0],pq[1]],
         (gs*f64::from(tw.max(1))).max(gt*f64::from(th.max(1))) as f32))
@@ -2542,6 +2565,33 @@ mod tests {
         let seen = seen.1;
         assert_eq!(seen.len(), 5, "{seen:?}");
         assert!(seen[0] != 0 && seen[..3].iter().all(|&p| p == seen[0]) && seen[3] == seen[4] && seen[3] != seen[0], "{seen:?}");
+    }
+
+    /// The shader's division, in floats of 24 bits as it has them, is the
+    /// GE's: its reciprocal, times the coordinate, cut to 24 bits. From a q
+    /// of 16 up: a triangle's largest is at least 16384, and what is a
+    /// thousandth of that repeats a texture more often than 24 bits can say.
+    #[test]
+    fn coordinates_are_divided_like_the_ge_s() {
+        let mut table = vec![0u32; 32768];
+        unsafe { ge_reciprocals(table.as_mut_ptr()) }
+        assert!(table.iter().all(|&r| r <= 65536));
+        let mut seed = 9u32;
+        let mut next = |n: u32| { seed ^= seed<<13; seed ^= seed>>17; seed ^= seed<<5; seed%n };
+        for _ in 0..200_000 {
+            let (s, q) = (next(32768) as f32, 16.0 + next(32752) as f32);
+            // pixel_f.cg's, step by step.
+            let k = (15.0 - q.log2().floor()).exp2();
+            let x = q*k;
+            let (hi, lo) = ((x/256.0).floor(), x-(x/256.0).floor()*256.0);
+            let r = table[((hi-128.0)*256.0+lo) as usize];
+            let (rh, rl) = (256.0 + (r>>8) as f32, (r&255) as f32);
+            let shader = (s*rh + (s*rl/256.0).floor())*(1.0/16_777_216.0)*k;
+            let ge = f64::from(s)*f64::from(ge_math::recip(q));
+            for texels in [8.0, 64.0, 512.0] {
+                assert_eq!((shader*texels*16.0).floor(), (f64::from(ge_math::uv_product(ge))*f64::from(texels)*16.0).floor() as f32, "{s}/{q}");
+            }
+        }
     }
 
     /// The depth the shader makes of a plane is the one the GE's integers give
@@ -3179,9 +3229,9 @@ mod tests {
                     s.iter().all(|s| *s >= 0.0) || s.iter().all(|s| *s <= 0.0)
                 });
                 if replay.at.is_some_and(|at| !covers(at)) { return 0 }
-                println!("DRAW {} n={n} prim={} shader={} to={:x}/{}f{} from={:x}+{},{} {}x{} blend={}:{:x} write={} clear={} read={} scissor={:?} depth={}{}{} func={:x} alpha={:?} stencil={:?} uv={:?} lod={:?} mode={:?} v={:?}", replay.draws, r.primitive, r.shader,
+                println!("DRAW {} n={n} prim={} shader={} to={:x}/{}f{} from={:x}+{},{} {}x{} blend={}:{:x} write={} clear={} read={} scissor={:?} depth={}{}{} func={:x} alpha={:?} stencil={:?} uv={:?} lod={:?} mode={:?} q={:?} size={:?} env={:?} levels={} v={:?}", replay.draws, r.primitive, r.shader,
                     r.target.address, r.target.stride, r.target.format, r.source.address, r.source_column, r.source_row, r.texture_width, r.texture_height,
-                    r.blend, r.equation, r.color_write, r.clear, r.frame_read, r.scissor, r.depth_test, r.depth_func, r.depth_write, r.texture_func, r.alpha, r.stencil, &r.pixel[19..23], r.pixel[23], r.pixel[1],
+                    r.blend, r.equation, r.color_write, r.clear, r.frame_read, r.scissor, r.depth_test, r.depth_func, r.depth_write, r.texture_func, r.alpha, r.stencil, &r.pixel[19..23], r.pixel[23], r.pixel[1], &r.pixel[27..29], r.pixel[0], r.pixel[2], r.texture_levels,
                     v.iter().take(6).map(|v| (v.x, v.y, v.z, v.u, v.v, v.rgba)).collect::<Vec<_>>());
             }
             0
