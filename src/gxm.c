@@ -19,9 +19,9 @@ static const struct { const char *name; float value[4]; } blend_state[] = {
 struct GeGxm {
     SceGxmContext *ctx;
     SceGxmShaderPatcher *patch;
-    SceGxmShaderPatcherId ids[15];
+    SceGxmShaderPatcherId ids[16];
     SceGxmVertexProgram *vs[4];
-    SceGxmFragmentProgram *fs[12];
+    SceGxmFragmentProgram *fs[13];
     /* General and fixed LOD fragment programs, with and without depth. */
     const SceGxmProgramParameter *pixel_params[4][PIXEL];
     const SceGxmProgramParameter *planes[5];
@@ -103,7 +103,8 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         (const SceGxmProgram *)nativeres_textured_v, (const SceGxmProgram *)nativeres_textured_fix_ge_f,
         (const SceGxmProgram *)nativeres_textured_read_nodepth_f,(const SceGxmProgram *)planes_f,(const SceGxmProgram *)pixel_f,
         (const SceGxmProgram *)pixel_v, (const SceGxmProgram *)depth_f, (const SceGxmProgram *)pixel_depth_f,
-        (const SceGxmProgram *)pixel_fixed_f, (const SceGxmProgram *)pixel_fixed_depth_f};
+        (const SceGxmProgram *)pixel_fixed_f, (const SceGxmProgram *)pixel_fixed_depth_f,
+        (const SceGxmProgram *)depth_load_f};
     int rc;
     /* A scene's notification has to lie in the region GXM sets aside for
      * them: a console refuses to end the scene with any other address. */
@@ -188,16 +189,16 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         g->pixel_params[j][i]=sceGxmProgramFindParameterByName(programs[pixel_programs[j]],pixel_names[i]);
         if (!g->pixel_params[j][i] && j<2 && (j || (i!=25 && i!=26))) { rc=-5; goto fail; }
     }
-    static const unsigned fragment_id[] = {1, 1, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14};
+    static const unsigned fragment_id[] = {1, 1, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 15};
     for (unsigned i = 0; i < sizeof(fragment_id)/sizeof(fragment_id[0]); ++i) {
-        SceGxmBlendInfo blend = {.colorMask = i ? SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B : 0,
+        SceGxmBlendInfo blend = {.colorMask = i && i != 12 ? SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B : 0,
             .colorFunc = SCE_GXM_BLEND_FUNC_NONE, .alphaFunc = SCE_GXM_BLEND_FUNC_NONE};
-        if (i == 3 || i == 5 || i >= 7) blend.colorMask |= SCE_GXM_COLOR_MASK_A;
+        if (i == 3 || i == 5 || (i >= 7 && i != 12)) blend.colorMask |= SCE_GXM_COLOR_MASK_A;
         rc = sceGxmShaderPatcherCreateFragmentProgram(patch, g->ids[fragment_id[i]], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
             SCE_GXM_MULTISAMPLE_NONE, &blend,
             /* Pair each fragment program with the vertex program it runs
              * behind: the varyings are matched against that one. */
-            programs[i == 8 ? 2 : i>=6 ? 10 : i==4 || i==5 ? 5 : i == 2 ? 2 : 0], &g->fs[i]);
+            programs[i == 8 || i == 12 ? 2 : i>=6 ? 10 : i==4 || i==5 ? 5 : i == 2 ? 2 : 0], &g->fs[i]);
         if (rc) goto fail;
     }
     for (unsigned i = 0; i < INDEX_COUNT; ++i) ((uint16_t *)g->arena)[i] = i;
@@ -587,10 +588,11 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     uint32_t bytes = count * sizeof(*vertices);
     if (count > INDEX_COUNT) return -47;
     unsigned advanced=r->shader==1 || r->shader==3;
+    unsigned depth_load=r->shader==4;
     /* Both programs that evaluate the GE's planes need the pixel's position,
      * which only pixel_v.cg hands them. */
     unsigned planes=r->shader==2 && r->color_write;
-    unsigned textured = (r->texture || r->source.address) && (r->color_write || advanced);
+    unsigned textured = (r->texture || r->source.address) && (r->color_write || advanced || depth_load);
     /* The arena holds a scene's vertices and textures until it is rendered.
      * When it fills, the scene ends and another begins on the same buffer,
      * which keeps what it holds, and the arena starts again: everything the
@@ -628,7 +630,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         }
         aside = &g->surfaces.shade;
     }
-    if (g->aside.valid && same_buffer(&g->aside.of, &r->target)) {
+    if (g->aside.valid && same_buffer(&g->aside.of, &r->target) && r->color_write) {
         float part[4];
         /* Pixels brought in from memory were never in the copy. */
         if (!r->primitive) g->aside.valid = 0;
@@ -659,6 +661,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         unsigned writes_depth=slopes(vertices, count, r);
         fragment=r->pixel[23][1]<0 ? 10+writes_depth : writes_depth ? 9 : 7;
     }
+    if (depth_load) fragment=12;
     unsigned generic = r->shader==3;
     void *f = NULL;
     /* The GE's scissor, which it applies to every primitive: inclusive, in
@@ -799,7 +802,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         static const float white[] = {1,1,1,1};
         /* The GE integer path's uniforms are the only ones its draws write,
          * and they are compared below: nothing is reserved for them here. */
-        if (!rc && !f && !generic) {
+        if (!rc && !f && !generic && !depth_load) {
             rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
             g->state.pixels = 0;
         }
@@ -820,7 +823,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
                 if (!rc) rc=sceGxmSetUniformDataF(f,g->tex_size[j],0,4,size_info);
                 if (!rc && j) rc=sceGxmSetUniformDataF(f,g->alpha,0,4,r->alpha);
             }
-        } else if (!rc) rc = sceGxmSetUniformDataF(f, g->tint, 0, 4, white);
+        } else if (!rc && !depth_load) rc = sceGxmSetUniformDataF(f, g->tint, 0, 4, white);
         if (rc) return rc;
     }
     void *uniform;

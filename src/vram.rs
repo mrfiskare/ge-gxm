@@ -99,26 +99,35 @@ impl Held {
     const NONE: Self = Self { surface: Surface::NONE, live: false, wanted: 0, known: [(0,[0;4]);2] };
 }
 
-/// A depth buffer some of whose values guest memory lacks. They are never
-/// loaded from there: what a backend holds is what was drawn.
+/// A depth buffer followed in guest memory: its entries in `sunk` are `i + 1`
+/// when they match guest memory, or `(i + 1) | NEWER` when the backend holds
+/// newer values.
 #[derive(Clone,Copy)]
 struct Deep {
     surface: Surface,
     live: bool,
     wanted: u32,
     layout: Layout,
-    known: (u32,Rect),
+    width: u32,
+    height: u32,
+    /// The part known to be this buffer's, written (0) or read (1), for as
+    /// long as the map stays at that epoch.
+    known: [(u32,Rect);2],
 }
 impl Deep {
-    const NONE: Self = Self { surface: Surface::NONE, live: false, wanted: 0, layout: Layout::new(0,false), known: (0,[0;4]) };
+    const NONE: Self = Self { surface: Surface::NONE, live: false, wanted: 0, layout: Layout::new(0,false), width: 0, height: 0, known: [(0,[0;4]);2] };
+}
+/// Depth dimensions allocated for a surface, matching `surfaces.c`.
+fn depth_size(want: &Surface) -> (u32, u32) {
+    (want.stride.max(want.depth_stride), if want.height > 272 || want.stride < 480 { want.height } else { 272 })
 }
 /// How many depth buffers are followed at once.
 const DEEP: usize = 8;
 
 pub(crate) struct Vram {
-    /// For each 32 bytes, 0 or one more than the index of the depth buffer
-    /// that has newer values for them than guest memory. Their block is then
-    /// no drawn buffer's.
+    /// For each 32 bytes, 0 for guest memory, `i + 1` if depth buffer `i`
+    /// matches guest memory, or `(i + 1) | NEWER` if depth buffer `i` holds
+    /// newer values. Dirty depth runs belong to no drawn colour buffer.
     sunk: [u8;(VRAM/Layout::RUN) as usize],
     deep: [Deep;DEEP],
     /// 0 for guest memory, or one more than the index of the buffer.
@@ -203,6 +212,7 @@ impl Vram {
                 let s = *s;
                 if moved {
                     self.held[i].wanted = self.clock;
+                    self.evict_matching_depth(host, &s)?;
                     self.reserve(host, &s, Some(i))?;
                 }
                 i
@@ -213,6 +223,7 @@ impl Vram {
                     Some(i) => i,
                     None => self.evict_oldest(host)?,
                 };
+                self.evict_matching_depth(host, want)?;
                 self.reserve(host, want, None)?;
                 self.held[free] = Held { surface: *want, live: true, ..Held::NONE };
                 free
@@ -255,19 +266,21 @@ impl Vram {
 
     /// Whether a depth buffer has newer values for any of these blocks.
     fn deeper(&self, range: core::ops::Range<usize>) -> bool {
-        self.sunk[range.start*4..range.end*4].iter().any(|&s| s != 0)
+        self.sunk[range.start*4..range.end*4].iter().any(|&s| s & NEWER != 0)
     }
     /// Writes back every depth buffer that has newer values in these blocks,
     /// and all it has: one reading brings the whole of it.
     fn surface_depth(&mut self, host: &Host, range: core::ops::Range<usize>) -> Result<(),i32> {
         for run in range.start*4..range.end*4 {
-            if self.sunk[run] != 0 { self.store_depth(host, self.sunk[run] as usize-1)?; }
+            let s = self.sunk[run];
+            if s & NEWER != 0 { self.store_depth(host, (s & !NEWER) as usize - 1)?; }
         }
         Ok(())
     }
     fn store_depth(&mut self, host: &Host, index: usize) -> Result<(),i32> {
         let Deep { surface: s, layout, .. } = self.deep[index];
-        let mine = index as u8+1;
+        let mine = index as u8 + 1;
+        let dirty = mine | NEWER;
         let (base, pitch) = (s.depth & (VRAM-1), s.depth_stride*2);
         // Where a byte of memory lies in the buffer.
         let pixel = |at: u32| {
@@ -275,80 +288,241 @@ impl Vram {
             (offset%pitch/2, offset/pitch)
         };
         let mut rows = 0;
-        for (run, _) in self.sunk.iter().enumerate().filter(|(_,&s)| s == mine) {
+        for (run, _) in self.sunk.iter().enumerate().filter(|(_,&s)| s == dirty) {
             let (from, to) = (pixel(run as u32*Layout::RUN).1, pixel(run as u32*Layout::RUN + Layout::RUN-1).1);
             for row in [from, to] { if row < STORE_ROWS { rows = rows.max(row+1); } }
         }
+        if rows == 0 { return Ok(()) }
         let (mut values, mut across) = (core::ptr::null::<u32>(), 0u32);
         let held = match host.buffers.and_then(|b| b.depth) {
-            Some(depth) if rows != 0 => (depth)(host.user, &s, rows, &mut values, &mut across),
-            _ => 0,
+            Some(depth) => (depth)(host.user, &s, rows, &mut values, &mut across),
+            None => 0,
         };
         if held < 0 { return Err(held) }
         let held = if values.is_null() { 0 } else { (held as u32).min(rows) };
         for run in 0..self.sunk.len() {
-            if self.sunk[run] != mine { continue }
-            self.sunk[run] = 0;
+            if self.sunk[run] != dirty { continue }
+            let mut clean = held != 0;
             let at = run as u32*Layout::RUN;
-            let (Some(write), true) = (host.write, held != 0) else { continue };
-            let out = write(host.user, 0x0400_0000 + at, Layout::RUN);
-            if out.is_null() { return Err(-3) }
-            for byte in (0..Layout::RUN).step_by(2) {
-                let (x, y) = pixel(at+byte);
-                if y >= held || x >= across { continue }
-                let value = unsafe { values.add((y*across+x) as usize).read() } as u16;
-                unsafe { out.add(byte as usize).cast::<[u8;2]>().write(value.to_le_bytes()); }
+            if let (Some(write), true) = (host.write, held != 0) {
+                let out = write(host.user, 0x0400_0000 + at, Layout::RUN);
+                if out.is_null() { return Err(-3) }
+                for byte in (0..Layout::RUN).step_by(2) {
+                    let (x, y) = pixel(at+byte);
+                    if y >= held || x >= across { clean = false; continue }
+                    let value = unsafe { values.add((y*across+x) as usize).read() } as u16;
+                    unsafe { out.add(byte as usize).cast::<[u8;2]>().write(value.to_le_bytes()); }
+                }
             }
+            self.sunk[run] = if clean { mine } else { 0 };
         }
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
     }
+    /// Drops a tracked depth buffer after writing back anything newer.
+    fn evict_depth(&mut self, host: &Host, index: usize) -> Result<(),i32> {
+        self.store_depth(host, index)?;
+        let mine = index as u8 + 1;
+        for sunk in &mut self.sunk { if *sunk & !NEWER == mine { *sunk = 0; } }
+        self.deep[index].live = false;
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(())
+    }
+    /// If `surfaces.c` is about to reallocate a depth buffer because the new
+    /// target needs a larger one, write it back and stop tracking it first.
+    fn evict_matching_depth(&mut self, host: &Host, want: &Surface) -> Result<(),i32> {
+        if want.depth_stride == 0 { return Ok(()) }
+        let (w, h) = depth_size(want);
+        if let Some(i) = self.deep.iter().position(|d| d.live && (d.surface.depth, d.surface.depth_stride) == (want.depth, want.depth_stride) && (d.width < w || d.height < h)) {
+            self.evict_depth(host, i)?;
+        }
+        Ok(())
+    }
 
-    /// Notes that a draw writes depth behind this part of a buffer. The
-    /// values stay with the backend until something reads that memory.
-    pub(crate) fn claim_depth(&mut self, host: &Host, target: &Surface, rect: Rect) -> Result<(),i32> {
+    /// Makes a depth buffer hold guest memory's newest values for this part of
+    /// it before a draw reads (`!writes`) or writes (`writes`) depth.
+    /// `overwrite` says the draw unconditionally overwrites every pixel in
+    /// `rect`, so completely covered 32-byte runs need not be loaded first.
+    pub(crate) fn claim_depth(&mut self, host: &Host, target: &Surface, rect: Rect, writes: bool, overwrite: bool) -> Result<(),i32> {
         if target.depth_stride == 0 || host.buffers.is_none_or(|b| b.depth.is_none()) { return Ok(()) }
+        let cols = target.depth_stride.min(target.stride);
+        let rect = [rect[0].min(cols), rect[1].min(target.height), rect[2].min(cols), rect[3].min(target.height)];
+        if rect[0] >= rect[2] || rect[1] >= rect[3] { return Ok(()) }
         self.clock = self.clock.wrapping_add(1);
         let layout = Layout::new(self.translation, target.format == 3);
+        let (dw, dh) = depth_size(target);
         let found = self.deep.iter().position(|d| d.live && (d.surface.depth, d.surface.depth_stride) == (target.depth, target.depth_stride));
         let index = match found {
             Some(i) => {
                 // The same values in another order.
-                if self.deep[i].layout != layout { self.store_depth(host, i)?; self.deep[i].layout = layout; }
+                if self.deep[i].layout != layout {
+                    self.evict_depth(host, i)?;
+                    self.deep[i] = Deep { surface: *target, live: true, layout, width: dw, height: dh, ..Deep::NONE };
+                }
                 i
             }
             None => {
                 let i = self.deep.iter().position(|d| !d.live).unwrap_or_else(|| (0..DEEP)
                     .min_by_key(|&i| self.deep[i].wanted.wrapping_sub(self.clock)).unwrap_or(0));
-                if self.deep[i].live { self.store_depth(host, i)?; }
-                self.deep[i] = Deep { surface: *target, live: true, layout, ..Deep::NONE };
+                if self.deep[i].live { self.evict_depth(host, i)?; }
+                self.deep[i] = Deep { surface: *target, live: true, layout, width: dw, height: dh, ..Deep::NONE };
                 i
             }
         };
         let deep = &mut self.deep[index];
         (deep.surface, deep.wanted) = (*target, self.clock);
-        let (epoch, known) = deep.known;
-        if epoch == self.epoch && holds(&known, &rect) { return Ok(()) }
+        deep.width = deep.width.max(dw);
+        deep.height = deep.height.max(dh);
+        if deep.known[0].0 == self.epoch && holds(&deep.known[0].1, &rect) { return Ok(()) }
+        if !writes && deep.known[1].0 == self.epoch && holds(&deep.known[1].1, &rect) { return Ok(()) }
+        let mine = index as u8 + 1;
         let (base, pitch) = (target.depth & (VRAM-1), target.depth_stride*2);
-        let runs = || (rect[1]..rect[3]).flat_map(move |y| {
-            let from = base + y*pitch + rect[0]*2;
-            (from & !(Layout::RUN-1)..base + y*pitch + (rect[2]*2).min(pitch)).step_by(Layout::RUN as usize)
-                .map(move |at| layout.stored(at & (VRAM-1)))
-        });
-        // Pixels that lie there go back to memory first, all at once: each
-        // time is a wait for the GPU and a copy of their buffer.
-        let (low, high) = runs().filter(|at| self.owner[(at/BLOCK) as usize] != 0)
-            .fold((u32::MAX, 0), |(low,high),at| (low.min(at/BLOCK), high.max(at/BLOCK+1)));
-        if low < high {
-            self.clean(host, 0x0400_0000 + low*BLOCK, (high-low)*BLOCK)?;
-            for at in runs() { self.owner[(at/BLOCK) as usize] = 0; }
-            self.epoch = self.epoch.wrapping_add(1);
+        let mut dirty_depths = 0u8;
+        let mut dirty_owners = 0u32;
+        let (mut low, mut high) = (usize::MAX, 0usize);
+        for y in rect[1]..rect[3] {
+            let row_base = base + y*pitch;
+            let from = (row_base + rect[0]*2) & !(Layout::RUN-1);
+            let to = row_base + rect[2]*2;
+            let mut off = from;
+            while off < to {
+                let at = layout.stored(off & (VRAM-1));
+                let run = (at/Layout::RUN) as usize;
+                let s = self.sunk[run];
+                if s & NEWER != 0 && s & !NEWER != mine {
+                    dirty_depths |= 1 << ((s & !NEWER) - 1);
+                }
+                let block = (at/BLOCK) as usize;
+                let owner = self.owner[block];
+                if owner & NEWER != 0 && (writes || s & !NEWER != mine) {
+                    dirty_owners |= 1u32 << ((owner & !NEWER) - 1);
+                    low = low.min(block);
+                    high = high.max(block + 1);
+                }
+                off += Layout::RUN;
+            }
         }
-        for at in runs() { self.sunk[(at/Layout::RUN) as usize] = index as u8+1; }
+        for d in 0..DEEP {
+            if dirty_depths & (1 << d) != 0 { self.store_depth(host, d)?; }
+        }
+        if low < high {
+            for c in 0..MAX {
+                if dirty_owners & (1u32 << c) != 0 { self.store(host, c, low..high)?; }
+            }
+        }
+        let mut missing = [0u32; (VRAM/Layout::RUN/32) as usize];
+        let (mut first_row, mut last_row) = (u32::MAX, 0u32);
+        let mut bumped = false;
+        for y in rect[1]..rect[3] {
+            let row_base = base + y*pitch;
+            let from = (row_base + rect[0]*2) & !(Layout::RUN-1);
+            let to = row_base + rect[2]*2;
+            let mut off = from;
+            while off < to {
+                let at = layout.stored(off & (VRAM-1));
+                let run = (at/Layout::RUN) as usize;
+                if writes {
+                    let block = (at/BLOCK) as usize;
+                    if self.owner[block] != 0 { self.owner[block] = 0; bumped = true; }
+                }
+                if self.sunk[run] & !NEWER != mine {
+                    if self.sunk[run] != 0 { bumped = true; }
+                    let full = overwrite && off >= row_base + rect[0]*2 && off + Layout::RUN <= row_base + rect[2]*2;
+                    if !full {
+                        missing[run/32] |= 1 << (run%32);
+                        first_row = first_row.min(y);
+                        last_row = last_row.max(y);
+                    }
+                    self.sunk[run] = mine;
+                }
+                if writes { self.sunk[run] |= NEWER; }
+                off += Layout::RUN;
+            }
+        }
+        if bumped { self.epoch = self.epoch.wrapping_add(1); }
+        let slot = (!writes) as usize;
+        let (epoch, known) = self.deep[index].known[slot];
         let known = if epoch == self.epoch && known[0]==rect[0] && known[2]==rect[2] && rect[1] <= known[3] && known[1] <= rect[3]
             { [rect[0], known[1].min(rect[1]), rect[2], known[3].max(rect[3])] } else { rect };
-        self.deep[index].known = (self.epoch, known);
+        self.deep[index].known[slot] = (self.epoch, known);
+        if first_row != u32::MAX {
+            self.load_depth(host, target, layout, &missing, first_row, last_row, cols)?;
+        }
         Ok(())
+    }
+
+    /// Uploads missing 16-bit GE depth runs from guest VRAM into the backend's
+    /// depth surface without modifying colour pixels.
+    fn load_depth(&mut self, host: &Host, target: &Surface, layout: Layout,
+        missing: &[u32; (VRAM/Layout::RUN/32) as usize], first_row: u32, last_row: u32, cols: u32) -> Result<(),i32> {
+        let Some(draw) = host.draw else { return Err(-25) };
+        let tex_w = cols.div_ceil(8)*8;
+        let rows = last_row - first_row + 1;
+        let count = (tex_w*rows) as usize;
+        let texels = unsafe { crate::malloc(count*4).cast::<u32>() };
+        if texels.is_null() { return Err(-6) }
+        let result = (|| {
+            unsafe { texels.write_bytes(0, count); }
+            let (base, pitch) = (target.depth & (VRAM-1), target.depth_stride*2);
+            let mut batch = [Vertex::default();192];
+            let mut n = 0;
+            let mut rect = |r: Rect| -> Result<(),i32> {
+                let raster = Raster::load_depth(target, texels.cast(), tex_w, rows);
+                if r[1] != r[3] {
+                    let corner = |x: u32, y: u32| Vertex { x: x as f32, y: y as f32, rgba: !0, w: 1.0, q: 1.0,
+                        u: x as f32/tex_w as f32, v: (y-first_row) as f32/rows as f32, ..Vertex::default() };
+                    batch[n..n+6].copy_from_slice(&[corner(r[0],r[1]), corner(r[2],r[1]), corner(r[0],r[3]),
+                        corner(r[2],r[1]), corner(r[2],r[3]), corner(r[0],r[3])]);
+                    n += 6;
+                }
+                if n == batch.len() || (r[1] == r[3] && n != 0) {
+                    let code = draw(host.user, batch.as_ptr(), n as u32, &raster);
+                    n = 0;
+                    if code != 0 { return Err(if code < 0 {code} else {-5}) }
+                }
+                Ok(())
+            };
+            let mut open: [Rect;16] = [[0;4];16];
+            let mut opened = 0;
+            for y in first_row..=last_row {
+                let row_base = base + y*pitch;
+                let row_end = row_base + cols*2;
+                let mut runs: [(u32,u32);16] = [(0,0);16];
+                let mut found = 0;
+                let mut off = row_base & !(Layout::RUN-1);
+                while off < row_end {
+                    let at = layout.stored(off & (VRAM-1));
+                    let run = (at/Layout::RUN) as usize;
+                    if missing[run/32]>>(run%32)&1 != 0 {
+                        let guest = (host.read)(host.user, 0x0400_0000 + at, Layout::RUN);
+                        if guest.is_null() { return Err(-3) }
+                        let src = unsafe { slice::from_raw_parts(guest, Layout::RUN as usize) };
+                        for b in (0..Layout::RUN).step_by(2) {
+                            let pos = off + b;
+                            if pos < row_base || pos >= row_end { continue }
+                            let x = (pos - row_base)/2;
+                            let z = u16::from_le_bytes([src[b as usize], src[b as usize + 1]]);
+                            unsafe { texels.add(((y-first_row)*tex_w + x) as usize).write(z as u32); }
+                        }
+                        let x0 = (off.max(row_base) - row_base)/2;
+                        let x1 = ((off + Layout::RUN).min(row_end) - row_base)/2;
+                        if found > 0 && (runs[found-1].1 == x0 || found == runs.len()) { runs[found-1].1 = x1; }
+                        else { runs[found] = (x0, x1); found += 1; }
+                    }
+                    off += Layout::RUN;
+                }
+                let same = found == opened && (0..found).all(|i| (open[i][0],open[i][2]) == runs[i]);
+                if same { for r in &mut open[..opened] { r[3] = y+1; } } else {
+                    for r in &open[..opened] { rect(*r)?; }
+                    for i in 0..found { open[i] = [runs[i].0, y, runs[i].1, y+1]; }
+                    opened = found;
+                }
+            }
+            for r in &open[..opened] { rect(*r)?; }
+            rect([0,first_row,0,first_row])
+        })();
+        unsafe { crate::free(texels.cast()); }
+        result
     }
 
     /// Writes back what this buffer has newer in these blocks.
@@ -508,21 +682,29 @@ impl Vram {
         let mut missing = [0u32;BLOCKS/32];
         let (mut first, mut last) = (usize::MAX, 0);
         let end = Self::blocks(s.offset(), (s.pitch()*(rect[3]-1) + rect[2]*s.bpp()).min(VRAM-s.offset())).end;
+        let mut bumped = false;
         for range in self.spans(&s, &rect) {
             for block in range {
                 let owner = self.owner[block];
                 if owner & !NEWER != mine {
                     if self.deeper(block..block+1) { self.surface_depth(host, block..block+1)?; }
                     if owner & NEWER != 0 { self.store(host, (owner & !NEWER) as usize-1, block..end)?; }
-                    if owner != 0 { self.epoch = self.epoch.wrapping_add(1); }
+                    if owner != 0 { bumped = true; }
                     self.owner[block] = mine;
                     missing[block/32] |= 1<<(block%32);
                     first = first.min(block);
                     last = last.max(block);
                 }
-                if drawn { self.owner[block] |= NEWER; }
+                if drawn {
+                    if self.deeper(block..block+1) { self.surface_depth(host, block..block+1)?; }
+                    for sunk in &mut self.sunk[block*4..block*4+4] {
+                        if *sunk != 0 { *sunk = 0; bumped = true; }
+                    }
+                    self.owner[block] |= NEWER;
+                }
             }
         }
+        if bumped { self.epoch = self.epoch.wrapping_add(1); }
         // Parts that grow into each other, as a list draws down the screen,
         // are kept as one.
         let known = if epoch != self.epoch { rect } else if known[0]==rect[0] && known[2]==rect[2]
@@ -648,27 +830,66 @@ mod tests {
     }
     extern "C" fn draw(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
         let (s, v, r) = unsafe { (&mut *p.cast::<Screen>(), slice::from_raw_parts(v, n as usize), &*r) };
-        let source = (r.source.address != 0).then(|| s.at(&r.source).1.clone());
-        if r.depth_write != 0 {
+        if r.shader == 4 {
             let depth = s.depth.entry(r.target.depth).or_insert_with(|| vec![0; 1024*512]);
-            for q in v.chunks_exact(6) { for y in q[0].y as u32..q[4].y as u32 { for x in q[0].x as u32..q[4].x as u32 {
-                depth[(y*1024+x) as usize] = (q[0].z*65536.0) as u32;
-            } } }
+            for q in v.chunks_exact(6) {
+                let (a, b) = (q[0], q[4]);
+                for y in a.y as u32..b.y as u32 { for x in a.x as u32..b.x as u32 {
+                    let across = |from: f32, to: f32, at: u32, p: f32, q: f32| from + (to-from)*(at as f32 + 0.5 - p)/(q-p);
+                    let (u, w) = (across(a.u,b.u,x,a.x,b.x), across(a.v,b.v,y,a.y,b.y));
+                    let (tx, ty) = ((u*r.texture_width as f32) as u32, (w*r.texture_height as f32) as u32);
+                    let z = unsafe { r.texture.cast::<u32>().add((ty*r.texture_width+tx) as usize).read() } & 0xffff;
+                    depth[(y*1024+x) as usize] = z;
+                } }
+            }
+            return 0
         }
-        if r.color_write == 0 { return 0 }
-        let pixels = &mut s.at(&r.target).1;
-        for q in v.chunks_exact(6) {
-            let (a, b) = (q[0], q[4]);
-            for y in a.y as u32..b.y as u32 { for x in a.x as u32..b.x as u32 {
-                let across = |from: f32, to: f32, at: u32, p: f32, q: f32| from + (to-from)*(at as f32 + 0.5 - p)/(q-p);
-                let (u, w) = (across(a.u,b.u,x,a.x,b.x), across(a.v,b.v,y,a.y,b.y));
-                let (tx, ty) = ((u*r.texture_width as f32) as u32, (w*r.texture_height as f32) as u32);
-                pixels[(y*r.target.stride+x) as usize] = if let Some(source) = &source {
-                    source[((ty+r.source_row)*r.source.stride + tx + r.source_column) as usize]
-                } else if r.texture.is_null() { b.rgba } else {
-                    unsafe { r.texture.cast::<u32>().add((ty*r.texture_width+tx) as usize).read() }
-                };
-            } }
+        let source = (r.source.address != 0).then(|| s.at(&r.source).1.clone());
+        let depth_pass = |existing: u32, incoming: u32| match r.depth_func {
+            0 => false,
+            1 => true,
+            2 => incoming == existing,
+            3 => incoming != existing,
+            4 => incoming < existing,
+            5 => incoming <= existing,
+            6 => incoming > existing,
+            7 => incoming >= existing,
+            _ => true,
+        };
+        if r.color_write != 0 {
+            let mut depth = (r.depth_test != 0 || r.depth_write != 0).then(|| s.depth.entry(r.target.depth).or_insert_with(|| vec![0; 1024*512]).clone());
+            let pixels = &mut s.at(&r.target).1;
+            for q in v.chunks_exact(6) {
+                let (a, b) = (q[0], q[4]);
+                let z = (q[0].z*65536.0) as u32;
+                for y in a.y as u32..b.y as u32 { for x in a.x as u32..b.x as u32 {
+                    if r.depth_test != 0 {
+                        let existing = depth.as_ref().unwrap()[(y*1024+x) as usize];
+                        if !depth_pass(existing, z) { continue }
+                    }
+                    if r.depth_write != 0 {
+                        if let Some(d) = depth.as_mut() { d[(y*1024+x) as usize] = z; }
+                    }
+                    let across = |from: f32, to: f32, at: u32, p: f32, q: f32| from + (to-from)*(at as f32 + 0.5 - p)/(q-p);
+                    let (u, w) = (across(a.u,b.u,x,a.x,b.x), across(a.v,b.v,y,a.y,b.y));
+                    let (tx, ty) = ((u*r.texture_width as f32) as u32, (w*r.texture_height as f32) as u32);
+                    pixels[(y*r.target.stride+x) as usize] = if let Some(source) = &source {
+                        source[((ty+r.source_row)*r.source.stride + tx + r.source_column) as usize]
+                    } else if r.texture.is_null() { b.rgba } else {
+                        unsafe { r.texture.cast::<u32>().add((ty*r.texture_width+tx) as usize).read() }
+                    };
+                } }
+            }
+            if let Some(d) = depth { s.depth.insert(r.target.depth, d); }
+        } else if r.depth_write != 0 {
+            let depth = s.depth.entry(r.target.depth).or_insert_with(|| vec![0; 1024*512]);
+            for q in v.chunks_exact(6) {
+                let z = (q[0].z*65536.0) as u32;
+                for y in q[0].y as u32..q[4].y as u32 { for x in q[0].x as u32..q[4].x as u32 {
+                    if r.depth_test != 0 && !depth_pass(depth[(y*1024+x) as usize], z) { continue }
+                    depth[(y*1024+x) as usize] = z;
+                } }
+            }
         }
         0
     }
@@ -953,6 +1174,74 @@ mod tests {
                 let at = (i*0x8000) as usize;
                 assert_eq!((screen.word(at), screen.word(at+4)), (0xff000000|(i+1), 0xff000000|(i+1)<<8), "room {room} buffer {i}");
             }
+        }
+    }
+
+    #[test]
+    fn depth_written_by_cpu_is_loaded_for_depth_test() {
+        let mut screen = Screen::new();
+        let layout = Layout::new(0x400, false);
+        for x in 0..32u32 {
+            let z: u16 = if x & 1 == 0 { 0x9a96 } else { 0x0070 };
+            let to = layout.stored(0x20000 + x * 2) as usize;
+            screen.vram[to..to+2].copy_from_slice(&z.to_le_bytes());
+        }
+        let mut list = List::new();
+        list.buffer(0x10000, 512, 0).rect([0, 0, 32, 1], 0xff0000ff);
+        list.words.extend([0x9e020000, 0x9f000200, 0x23000001, 0xde000007, 0xe7000001]);
+        list.rect([0, 0, 32, 1], 0xff00ff00);
+        let at = list.data.len();
+        (list.data[at-4], list.data[at-1]) = (16000, 16000);
+        show(&mut list, &mut screen);
+        for x in 0..32usize {
+            let want = if x & 1 == 0 { 0x001f } else { 0x07e0 };
+            assert_eq!(screen.half(0x10000 + x * 2), want, "x={x}");
+        }
+    }
+
+    #[test]
+    fn colour_drawn_into_depth_memory_is_loaded_and_reloaded() {
+        for format in [0u32, 3] {
+            let mut screen = Screen::new();
+            let ge = ge_create();
+            let layout = Layout::new(0x400, format == 3);
+            let c32 = |v: u16| decode(0, v as u32);
+            let mut list = List::new();
+            list.buffer(0x10000, 512, format).rect([0, 0, 32, 32], 0xff0000ff);
+            // Fill depth rows 0 and 16 via colour draws into the stored layout addresses.
+            for (row, z) in [(0u32, 0x8000u16), (16u32, 0x1000u16)] {
+                for x in (0..32u32).step_by(16) {
+                    list.buffer(layout.stored(0x80000 + row * 1024 + x * 2), 16, 0).rect([0, 0, 16, 1], c32(z));
+                }
+            }
+            list.buffer(0x10000, 512, format);
+            list.words.extend([0x9e080000, 0x9f000200, 0x23000001, 0xde000006, 0xe7000001]);
+            list.rect([0, 0, 32, 1], 0xff00ff00);
+            let at = list.data.len(); (list.data[at-4], list.data[at-1]) = (16000, 16000);
+            list.rect([0, 16, 32, 17], 0xff00ff00);
+            let at = list.data.len(); (list.data[at-4], list.data[at-1]) = (16000, 16000);
+            list.run(&mut screen, ge);
+            unsafe { assert_eq!(ge_sync(ge, 0x0401_0000, 0x10000, 0, Some(read), Some(write), &CALLS, screen.user()), 0); }
+            let bpp = if format == 3 { 4 } else { 2 };
+            let read_px = |s: &Screen, row: usize| if format == 3 { s.word(0x10000 + row * 512 * bpp) & 0xffffff } else { s.half(0x10000 + row * 512 * bpp) as u32 };
+            let (blue, green) = if format == 3 { (0x0000ff, 0x00ff00) } else { (0x001f, 0x07e0) };
+            assert_eq!(read_px(&screen, 0), blue, "format={format} row 0 should be protected initially");
+            assert_eq!(read_px(&screen, 16), green, "format={format} row 16 should pass initially");
+
+            // Overwrite row 0's depth memory via colour draw to 0x1000 and re-test row 0.
+            let mut list2 = List::new();
+            list2.words.push(0x23000000);
+            for x in (0..32u32).step_by(16) {
+                list2.buffer(layout.stored(0x80000 + x * 2), 16, 0).rect([0, 0, 16, 1], c32(0x1000));
+            }
+            list2.buffer(0x10000, 512, format);
+            list2.words.extend([0x9e080000, 0x9f000200, 0x23000001, 0xde000006, 0xe7000001]);
+            list2.rect([0, 0, 32, 1], 0xff00ff00);
+            let at = list2.data.len(); (list2.data[at-4], list2.data[at-1]) = (16000, 16000);
+            list2.run(&mut screen, ge);
+            unsafe { assert_eq!(ge_sync(ge, 0x0400_0000, VRAM, 0, Some(read), Some(write), &CALLS, screen.user()), 0); ge_destroy(ge); }
+            assert_eq!(read_px(&screen, 0), green, "format={format} row 0 should pass after reload");
+            assert_eq!(read_px(&screen, 16), green, "format={format} row 16 should stay green");
         }
     }
 }

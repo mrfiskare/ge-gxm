@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -811,6 +811,23 @@ static void fixture(unsigned mode) {
             cmd(0x04, 6 << 16 | 2);
         }
     }
+    if (mode==142) {
+        /* Draw depth values as 16-bit RGB5650 colour pixels: rows 0..63 hold
+         * 0x8000 (z=32768) and rows 64..127 hold 0x1000 (z=4096). Under the
+         * default translation (0x400), the 32-bit depth layout permutes only
+         * bits inside 0x23e0, so each 64-row (0x10000-byte) half maps to
+         * itself. A subsequent depth-tested draw at z=16000 (GREATER) must
+         * keep BLUE on rows 0..63 and draw GREEN on rows 64..127. */
+        cmd(0x9c, 0x160000); cmd(0x9d, 512); cmd(0xd2, 0);
+        cmd(0x16, 127<<10 | 511); cmd(0xd5, 127<<10 | 511);
+        rect(0, 0, 512, 64, 0, 0xff800000);
+        rect(0, 64, 512, 128, 0, 0xff100000);
+        cmd(0x9c, 0); cmd(0x9d, 512); cmd(0xd2, 3);
+        cmd(0x16, 271<<10 | 479); cmd(0xd5, 271<<10 | 479);
+        cmd(0x9e, 0x160000); cmd(0x9f, 512);
+        cmd(0x23, 1); cmd(0xde, 6); cmd(0xe7, 1);
+        rect(0, 0, 480, 128, 16000, GREEN);
+    }
     if (mode==135) {
         /* Squares facing the viewer, drawn again where the depth is exactly
          * theirs, larger and with corners at other distances: they stay as
@@ -1581,6 +1598,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==123) return x>=64 && x<320 && y>=64 && y<192 ? y<128 ? GREEN : RED : BLUE;
     if (mode==124) return GREEN;
     if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? 0x0000ff00 : BLUE;
+    if (mode==142) return y>=64 && y<128 ? GREEN : BLUE;
     if (mode==134) return x<256 && y<128 ? GREEN : BLUE;
     if (mode==140) return y>=64 && y<128 && x>=64 && x<192 ? (x<128 ? GREEN : RED) : BLUE;
     if (mode==139) return x<256 && y<64 && !(y&3) ? GREEN : BLUE;

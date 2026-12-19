@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// shacc: precise
+// Writes 16-bit GE depth values packed in a texture's red (low byte) and
+// green (high byte) channels into the depth buffer as (z + 1)/131072
+// (gxm.c `projection`). Behind nativeres_texture_v.cg, with colorMask = 0.
+float4 main(float2 uv : TEXCOORD0, uniform sampler2D tex : TEXUNIT0, out float depth : DEPTH) : COLOR {
+    float4 c = tex2D(tex, uv);
+    float z = floor(c.r * 255.0 + 0.5) + floor(c.g * 255.0 + 0.5) * 256.0;
+    depth = (z + 1.0) * (1.0 / 131072.0);
+    return float4(0.0, 0.0, 0.0, 0.0);
+}

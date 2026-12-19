@@ -68,6 +68,17 @@ impl Raster {
             scissor: [0, 0, target.stride-1, target.height-1], target: *target, source: Surface::NONE,
             source_row: 0, source_column: 0, primitive: 0, pixel }
     }
+    /// Draws 16-bit GE depth values packed in the low two bytes of each texel
+    /// into the target's depth buffer without touching colour.
+    fn load_depth(target: &Surface, texels: *const u8, width: u32, rows: u32) -> Self {
+        Self { clear: 0, depth_test: 0, depth_func: 1, depth_write: 1, color_write: 0, blend: 0,
+            texture_width: width, texture_height: rows, texture_wrap: 0x101, texture_levels: 1, texture: texels,
+            stencil: nativeres_core::blend::stencil_uniforms(None), write: [0.0;4], frame_read: 0, equation: 0,
+            filter: 0, texture_func: 0, fog_color: 0, shader: 4, alpha: [0.0;4], fixed_a: 0, fixed_b: 0,
+            planes: [[0.0;4];4], depth_fail: 0, texture_serial: 0,
+            scissor: [0, 0, target.stride-1, target.height-1], target: *target, source: Surface::NONE,
+            source_row: 0, source_column: 0, primitive: 0, pixel: [[0.0;4];33] }
+    }
 }
 /// How many bits each channel of a buffer of this format keeps, for the
 /// native-color shader.
@@ -1553,8 +1564,21 @@ impl Visitor<'_> {
             // texture has been read: one that overlaps the buffer writes it
             // back, and memory would pass for newer than what is drawn next.
             vram.claim(&host,into,reach.map(|v| v as u32),true)?;
-            if raster.depth_write!=0 && (raster.depth_test!=0 || raster.clear!=0) {
-                vram.claim_depth(&host,&raster.target,reach.map(|v| v as u32))?;
+            let reads_depth = raster.depth_test != 0 && raster.depth_func != 0 && raster.depth_func != 1;
+            let writes_depth = raster.depth_write != 0
+                && (raster.clear != 0 || (raster.depth_test != 0 && raster.depth_func != 0));
+            if reads_depth || writes_depth {
+                let overwrite = raster.clear != 0 && raster.depth_write != 0 && prim == 6 && !v.is_empty() && v.len() % 6 == 0 && {
+                    let mut cursor = reach[0] as f32;
+                    let (y0, y1) = (reach[1] as f32, reach[3] as f32);
+                    v.chunks_exact(6).all(|q| {
+                        let ok = q[0].y == y0 && q[4].y == y1 && q[0].x == cursor && q[4].x > q[0].x
+                            && q[1].x == q[4].x && q[1].y == y0 && q[2].x == q[0].x && q[2].y == y1;
+                        cursor = q[4].x;
+                        ok
+                    }) && cursor == reach[2] as f32
+                };
+                vram.claim_depth(&host, &raster.target, reach.map(|v| v as u32), writes_depth, overwrite)?;
             }
             if textured {
                 // The GE reads texture coordinates off a fixed-point plane
