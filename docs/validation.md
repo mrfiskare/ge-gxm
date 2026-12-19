@@ -30,15 +30,18 @@ The machine-readable framedump report, pictures, raw logs and device evidence ar
 
 ### Checks after consolidation
 
-- The point-sampling change (`1910793`, VPK SHA-256
+- The point-sampling change (Git tree `ada82e30a70b0747c83fe39a279ef01c3a21639d`, VPK SHA-256
   `2cf8f3a719af0a5eb89df2a2a0096464f6be7bcff21cc953a629ef6210bebdab`) passed 141/141
   built-in fixtures at each scale, on official Vita3K 4691 and on a physical Vita. The
   new case checks that a repeated point sample at −1/32 texel selects texel 0, while
   −1/16 selects the last texel. Vita3K crashed during shutdown after a passing suite;
   the console logged `DONE rc=0 cleanup=0`.
-- After switching recorded-frame depth capture to the PSP's VRAM mirror view (`b6797f8`),
-  59 Rust host tests and 5 Python tooling tests pass and the Vita target builds. The
-  historical corpus measurements below do not describe the changed depth capture.
+- After switching recorded-frame depth capture to the PSP's VRAM mirror view (Git tree
+  `515429be392df62a4b33428b949f57c4756eefe3`), 59 Rust host tests and 5 Python tooling tests
+  pass and the Vita target builds. An isolated Vita3K batch of 26 targeted captures stayed at
+  10 exact, 7 close, 7 wrong and 2 without colour references. Of its 24 depth comparisons,
+  nine moved from different to exact: 19 exact, 5 different and no regressions. The
+  historical full-corpus measurements below do not describe the changed depth capture.
 - `tools/build.sh` now writes a `.build.json` beside the VPK. It identifies the source
   Git tree for clean builds and records the executable and package hashes. Preserve
   both files when moving a tested package.
@@ -82,6 +85,10 @@ Vita3K run with write/stall checkpoints completed Mana Khemia in approximately 1
 of guest render time, without a 90-second lapse in progress. This demonstrates that the
 original timeout does not establish a deadlock for that case; it is not a passing batch result.
 Call of Duty still stopped inside a GXM submission, before the next write checkpoint.
+SpongeBob continued making progress through a stream of 45,674 memory-write descriptors,
+but did not complete before the diagnostic run's overall deadline. An additional replay-only
+change buffers reads of the descriptors and payloads; its effect on that workload has not yet
+been measured.
 
 Grouping the wrong outcomes by collection issue/game family (a useful ranking, not proof of a shared
 cause), the largest groups are: issue 16131 "Software renderer issues" (17 dumps), issue 20002
