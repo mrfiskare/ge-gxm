@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "buffers loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "buffers loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -571,14 +571,16 @@ static void fixture(unsigned mode) {
     if (mode==125) {
         /* The stencil of each pixel format, seen through the alpha of a
          * texture: one count from nothing is the smallest step the format
-         * has. 565 has none, which a test against 0 passes. */
+         * has. 565 has none, which a test against 0 passes. Every format
+         * holds this green exactly. */
         static const unsigned counted[4] = {0, 255, 17, 1};
+        cmd(0xe9, 0);
         for (unsigned format=0; format<4; ++format) {
             cmd(0x9c, 0x88000); cmd(0xd2, format);
             cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x1e, 0); cmd(0x22, 0);
             cmd(0xd3, 0x301); rect(0,0,64,64,0,RED); cmd(0xd3, 0);
             cmd(0x24, 1); cmd(0xdc, 0xff0000 | (format ? 1 : 2)); cmd(0xdd, 0x040000);
-            rect(0,0,64,64,10000,GREEN);
+            rect(0,0,64,64,10000,0x0000ff00);
             cmd(0x24, 0); cmd(0x9c, 0); cmd(0xd2, 3);
             cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
             cmd(0xa0, 0x88000); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0606);
@@ -592,8 +594,9 @@ static void fixture(unsigned mode) {
     }
     if (mode==126) {
         /* Three mip levels of one opaque colour on a floor that runs away
-         * from the eye, so that every mix of two of them is drawn: each is
-         * that colour still, as opaque as before (an alpha test asks). */
+         * from the eye, so that every mix of two of them is drawn, and the
+         * first alone, magnified, where it is nearest: each is that colour
+         * still, as opaque as before (an alpha test asks). */
         static const float one[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
         static const float away[] = {1,0,0,0, 0,1,0,0, 0,0,0.5f,1, 0,0,0,0};
         static const float corner[6][3] = {{80,60,1}, {336,60,1}, {80,220,3}, {336,60,1}, {336,220,3}, {80,220,3}};
@@ -608,7 +611,7 @@ static void fixture(unsigned mode) {
         for (unsigned level=0; level<3; ++level) {
             cmd(0xa0+level, TEXELS); cmd(0xa8+level, 0x080008); cmd(0xb8+level, 0x0303 - level*0x0101);
         }
-        cmd(0xc2, 0x020000); cmd(0xc3, 3); cmd(0xc6, 0x0107); cmd(0xc7, 0); cmd(0xc8, 0x020002);
+        cmd(0xc2, 0x020000); cmd(0xc3, 3); cmd(0xc6, 0x0107); cmd(0xc7, 0); cmd(0xc8, 0xf00002);
         cmd_float(0xd0, 1); cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
         cmd(0x22, 1); cmd(0xdb, 0xffff02);
         cmd(0x12, 0x180 | 0x1c | 3); cmd(0x01, cursor*4);
@@ -618,6 +621,22 @@ static void fixture(unsigned mode) {
             vertex_float(corner[i][0]/256*w, corner[i][1]/256*w, w, 0xffffffff);
         }
         cmd(0x04, 3 << 16 | 6);
+    }
+    if (mode==127) {
+        /* A buffer shrunk onto itself in one piece, 512 by 480 into 480 by
+         * 272, as Crazy Taxi does: every texel read is the one from before
+         * the draw, however far the draw has got. Squares of 64 and 60
+         * pixels, so those that end up beside each other differ. */
+        cmd(0x16, 479<<10 | 511); cmd(0xd5, 479<<10 | 511);
+        for (unsigned i=0; i<64; ++i)
+            rect(i%8*64, i/8*60, i%8*64+64, i/8*60+60, 10000, (i + i/8)&1 ? RED : GREEN);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0, 0); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0909);
+        cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        ram[cursor++] = 0; vertex(0, 0, 10000, 0xffffffff);
+        ram[cursor++] = 480<<16 | 512; vertex(480, 272, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
     }
     if (mode==85) {
         /* A rectangle whose depth runs across it, with a depth range that
@@ -1206,7 +1225,8 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==122) return x>=91 && x<=257 && y>=65 && y<=174 ? x<176 ? GREEN : RED : BLUE;
     if (mode==123) return x>=64 && x<320 && y>=64 && y<192 ? RED : BLUE;
     if (mode==124) return GREEN;
-    if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? GREEN : BLUE;
+    if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? 0x0000ff00 : BLUE;
+    if (mode==127) return ((x*512+256)/480/64 + (y*480+240)/272/60)&1 ? RED : GREEN;
     if (mode==126) return x>=80 && x<336 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==114) return x>=80 && x<336 && y>=60 && y<220 ? GREEN : BLUE;
     if (mode==85) return x>=144 && x<272 && y>=60 && y<220 ? GREEN : BLUE;

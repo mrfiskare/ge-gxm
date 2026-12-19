@@ -312,6 +312,83 @@ static int end_copy(GeGxm *g, unsigned width, unsigned height, int rc) {
     return rc;
 }
 
+/* Draws texels as they are, every channel, over this many PSP pixels. */
+static int copy_quad(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned height, float u, float v) {
+    /* ge.rs Raster::load. */
+    float pixel[PIXEL][4] = {
+        [0] = {width, height, 6, 0}, [1] = {3, 1, 1, 0}, [12] = {0, 0.5f, -1, 0}, [13] = {-0.5f, 255.5f, 1, 255},
+        [14] = {-1, 256, 1, 0}, [15] = {-1, 0, 0, 0}, [23] = {1, 1, 0, 0}, [24] = {3, 0, 0, 0},
+        [25] = {0, 0, 1024, 1024}};
+    void *f;
+    int rc = sceGxmSetFragmentTexture(g->ctx, 0, t);
+    sceGxmSetVertexProgram(g->ctx, g->vs[3]);
+    sceGxmSetFragmentProgram(g->ctx, g->fs[7]);
+    if (!rc) rc = sceGxmSetVertexUniformBuffer(g->ctx, 1, g->arena + INDEX_BYTES);
+    if (!rc) rc = sceGxmReserveFragmentDefaultUniformBuffer(g->ctx, &f);
+    for (unsigned i = 0; i < PIXEL && !rc; ++i) rc = sceGxmSetUniformDataF(f, g->pixel_params[i], 0, 4, pixel[i]);
+    return rc ? rc : quad(g, 3, width, height, u, v);
+}
+
+/* The part of its own buffer a draw samples and the part it covers, each as
+ * the first column and row and those past the last: whether they meet. */
+static int reads_itself(const GeVertex *v, uint32_t count, const GeRaster *r, uint32_t read[4]) {
+    float low[4] = {1e9f, 1e9f, 1e9f, 1e9f}, high[4] = {-1e9f, -1e9f, -1e9f, -1e9f};
+    const uint32_t size[2] = {r->texture_width, r->texture_height}, from[2] = {r->source_column, r->source_row};
+    int whole = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!(v[i].q > 0)) { whole = 1; continue; }
+        const float at[4] = {v[i].x, v[i].y, v[i].u/v[i].q*r->pixel[0][0], v[i].v/v[i].q*r->pixel[0][1]};
+        for (unsigned j = 0; j < 4; ++j) {
+            if (at[j] < low[j]) low[j] = at[j];
+            if (at[j] > high[j]) high[j] = at[j];
+        }
+    }
+    int meet = 1;
+    for (unsigned j = 0; j < 2; ++j) {
+        float l = low[j+2] - 1, h = high[j+2] + 2;
+        /* Past an edge it may repeat. */
+        if (whole || !(l >= -1 && h <= size[j] + 2.0f)) { l = 0; h = size[j]; }
+        read[j] = from[j] + (l > 0 ? (uint32_t)l : 0);
+        read[j+2] = from[j] + (h < size[j] ? (uint32_t)h : size[j]);
+        float first = low[j] > r->scissor[j] ? low[j] : r->scissor[j];
+        float past = high[j] < r->scissor[j+2] + 1.0f ? high[j] : r->scissor[j+2] + 1.0f;
+        if (whole) { first = r->scissor[j]; past = r->scissor[j+2] + 1.0f; }
+        if (first >= read[j+2] || past <= read[j]) meet = 0;
+    }
+    return meet;
+}
+
+/* Copies this part of a buffer to where a draw into that buffer can sample it.
+ * The GE reads a texel long before the same draw covers it, or not at all;
+ * here tiles are finished in an order of their own, and one finished early
+ * would be read as it is after the draw. */
+static Color *copy_aside(GeGxm *g, const GeSurface *of, const uint32_t part[4]) {
+    if (end(g)) return NULL;
+    Color *to = surfaces_shade(&g->surfaces, of);
+    const Color *from = surfaces_color(&g->surfaces, of);
+    if (!to || !from) return NULL;
+    uint32_t width = to->is.stride*g->scale, height = from->is.height*g->scale;
+    SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, width, to->is.height*g->scale);
+    if (!shape || sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &to->surface, NULL)) return NULL;
+    g->open = 1;
+    memset(&g->target, 0, sizeof g->target);
+    context(g, g->scale);
+    sceGxmSetFrontDepthFunc(g->ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(g->ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    /* It works by tiles, which is close enough: more is copied, never less. */
+    sceGxmSetRegionClip(g->ctx, SCE_GXM_REGION_CLIP_OUTSIDE, part[0]*g->scale, part[1]*g->scale,
+        part[2]*g->scale - 1, part[3]*g->scale - 1);
+    SceGxmTexture t;
+    int rc = sceGxmTextureInitLinearStrided(&t, sceGxmColorSurfaceGetData(&from->surface),
+        SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width, height, width*4);
+    if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
+    if (!rc) rc = sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    if (!rc) rc = copy_quad(g, &t, from->is.stride, from->is.height, 1, 1);
+    int ended = end(g);
+    return rc || ended ? NULL : to;
+}
+
 /* The pixels of a buffer, for the CPU: every `step`th one drawn, from this row
  * on, in PSP pixels. */
 static int copy_out(GeGxm *g, const GeSurface *from, unsigned row, unsigned width, unsigned height, unsigned step) {
@@ -321,27 +398,15 @@ static int copy_out(GeGxm *g, const GeSurface *from, unsigned row, unsigned widt
     if (!color || width > GE_GXM_READBACK_STRIDE || height > GE_GXM_READBACK_ROWS) return -25;
     rc = begin_copy(g);
     if (rc) return rc;
-    /* ge.rs Raster::load: the texels as they are, every channel. */
-    float pixel[PIXEL][4] = {
-        [0] = {width, height, 6, 0}, [1] = {3, 1, 1, 0}, [12] = {0, 0.5f, -1, 0}, [13] = {-0.5f, 255.5f, 1, 255},
-        [14] = {-1, 256, 1, 0}, [15] = {-1, 0, 0, 0}, [23] = {1, 1, 0, 0}, [24] = {3, 0, 0, 0},
-        [25] = {0, 0, 1024, 1024}};
     uint32_t pitch = color->is.stride*g->scale;
     SceGxmTexture t;
-    void *f;
     /* Sampling every second pixel takes the first of each two. */
     rc = sceGxmTextureInitLinearStrided(&t, (uint32_t *)sceGxmColorSurfaceGetData(&color->surface) + (size_t)row*g->scale*pitch,
         SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width*step, height*step, pitch*4);
     if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
     if (!rc) rc = sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
     if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
-    if (!rc) rc = sceGxmSetFragmentTexture(g->ctx, 0, &t);
-    sceGxmSetVertexProgram(g->ctx, g->vs[3]);
-    sceGxmSetFragmentProgram(g->ctx, g->fs[7]);
-    if (!rc) rc = sceGxmSetVertexUniformBuffer(g->ctx, 1, g->arena + INDEX_BYTES);
-    if (!rc) rc = sceGxmReserveFragmentDefaultUniformBuffer(g->ctx, &f);
-    for (unsigned i = 0; i < PIXEL && !rc; ++i) rc = sceGxmSetUniformDataF(f, g->pixel_params[i], 0, 4, pixel[i]);
-    if (!rc) rc = quad(g, 3, width, height, 1, 1);
+    if (!rc) rc = copy_quad(g, &t, width, height, 1, 1);
     return end_copy(g, width, height, rc);
 }
 
@@ -476,8 +541,14 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     }
     /* What has been drawn into the open scene is not in memory to be sampled
      * until the scene ends. */
+    const Color *aside = NULL;
     if (r->source.address && r->source.address == r->target.address && r->source.stride == r->target.stride
         && r->source.format == r->target.format) {
+        uint32_t part[4];
+        if (reads_itself(vertices, count, r, part)) {
+            aside = copy_aside(g, &r->target, part);
+            if (!aside) return -25;
+        }
         int rc = begin(g, &r->target);
         if (rc) return rc;
     }
@@ -528,6 +599,9 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (!held || g->state.fragment != fragment) {
         sceGxmSetFragmentProgram(ctx, g->fs[fragment]);
         g->state.fragment = fragment;
+        /* The uniforms reserved for a program go with it: a console refuses
+         * the next draw that counts on them, which Vita3K does not. */
+        g->state.pixels = 0;
     }
     g->state.held = 1;
     if (fragment==6) {
@@ -608,7 +682,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         if (feedback) {
             /* The pixels are read where they lie, at the row and column of
              * the buffer the texture starts at. */
-            const Color *color = surfaces_color(&g->surfaces, &r->source);
+            const Color *color = aside ? aside : surfaces_color(&g->surfaces, &r->source);
             if (!color) return -25;
             const uint32_t *drawn = sceGxmColorSurfaceGetData(&color->surface);
             uint32_t pitch = color->is.stride*g->scale;

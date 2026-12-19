@@ -9,9 +9,10 @@ static int place(const Surfaces *s, uint32_t bytes, uint32_t *at) {
     uint32_t from = 0;
     for (int moved = 1; moved;) {
         moved = 0;
-        for (unsigned i = 0; i < COLORS + DEPTHS; ++i) {
-            uint32_t start = i < COLORS ? s->colors[i].at : s->depths[i - COLORS].at;
-            uint32_t size = i < COLORS ? s->colors[i].bytes : s->depths[i - COLORS].bytes;
+        for (unsigned i = 0; i <= COLORS + DEPTHS; ++i) {
+            const Color *c = i < COLORS ? &s->colors[i] : &s->shade;
+            const Depth *d = i < COLORS || i == COLORS + DEPTHS ? NULL : &s->depths[i - COLORS];
+            uint32_t start = d ? d->at : c->at, size = d ? d->bytes : c->bytes;
             if (size && from < start + size && start < from + bytes) { from = start + size; moved = 1; }
         }
     }
@@ -99,10 +100,7 @@ static int add_depth(Surfaces *s, const GeSurface *want) {
     return 0;
 }
 
-static int add_color(Surfaces *s, const GeSurface *want) {
-    Color *c = NULL;
-    for (unsigned i = 0; i < COLORS && !c; ++i) if (!s->colors[i].bytes) c = &s->colors[i];
-    if (!c) return 1;
+static int make_color(Surfaces *s, Color *c, const GeSurface *want) {
     uint32_t width = want->stride*s->scale, height = want->height*s->scale, at;
     uint32_t bytes = (width*height*4 + ALIGN-1) & ~(ALIGN-1u);
     if (!place(s, bytes, &at)) return 1;
@@ -111,6 +109,16 @@ static int add_color(Surfaces *s, const GeSurface *want) {
     if (rc) return rc;
     c->is = *want; c->at = at; c->bytes = bytes;
     return 0;
+}
+static int add_color(Surfaces *s, const GeSurface *want) {
+    for (unsigned i = 0; i < COLORS; ++i) if (!s->colors[i].bytes) return make_color(s, &s->colors[i], want);
+    return 1;
+}
+Color *surfaces_shade(Surfaces *s, const GeSurface *want) {
+    Color *c = &s->shade;
+    if (c->bytes && c->is.stride == want->stride && c->is.height >= want->height) return c;
+    c->bytes = 0;
+    return make_color(s, c, want) ? NULL : c;
 }
 
 int surfaces_reserve(Surfaces *s, const GeSurface *want) {
@@ -121,6 +129,8 @@ int surfaces_reserve(Surfaces *s, const GeSurface *want) {
         int rc = c ? 0 : add_color(s, want);
         if (!rc && !surfaces_depth(s, want)) rc = add_depth(s, want);
         if (rc != 1) return rc;
+        /* The copy can be made again. */
+        if (s->shade.bytes) { s->shade.bytes = 0; continue; }
         /* Depth that no draw wants now goes first; then it is up to the
          * caller, whose pixels have to be kept. */
         if (!drop_depth(s)) return 1;
@@ -133,6 +143,7 @@ void surfaces_forget(Surfaces *s, const GeSurface *what) {
 }
 void surfaces_forget_all(Surfaces *s) {
     for (unsigned i = 0; i < COLORS; ++i) s->colors[i].bytes = 0;
+    s->shade.bytes = 0;
     for (unsigned i = 0; i < DEPTHS; ++i) s->depths[i].bytes = 0;
 }
 

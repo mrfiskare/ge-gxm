@@ -30,6 +30,8 @@ typedef struct {
     unsigned scale;
     Color colors[COLORS];
     Depth depths[DEPTHS];
+    /* What a draw that samples its own buffer reads: a copy of that buffer. */
+    Color shade;
     Shape shapes[SHAPES];
 } Surfaces;
 
@@ -42,5 +44,7 @@ Color *surfaces_color(Surfaces *, const GeSurface *);
 Depth *surfaces_depth(Surfaces *, const GeSurface *);
 /* The depth buffer at this address, however large. */
 const Depth *surfaces_depth_at(const Surfaces *, uint32_t address, uint32_t stride);
+/* Somewhere to copy this buffer to, or NULL if there is no room. */
+Color *surfaces_shade(Surfaces *, const GeSurface *);
 SceGxmRenderTarget *surfaces_shape(Surfaces *, uint32_t width, uint32_t height);
 #endif
