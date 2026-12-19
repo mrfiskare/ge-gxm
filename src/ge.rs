@@ -43,7 +43,7 @@ pub struct Raster {
     filter: u32, texture_func: u32, fog_color: u32, shader: u32,
     alpha: [f32;4], fixed_a: u32, fixed_b: u32,
     planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4],
-    target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, pixel: [[f32;4];30],
+    target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, pixel: [[f32;4];33],
 }
 
 impl Raster {
@@ -51,7 +51,7 @@ impl Raster {
     /// written, nothing tested or mixed.
     fn load(target: &Surface, texels: *const u8, rows: u32) -> Self {
         let (width, height) = (target.stride, rows);
-        let mut pixel = [[0.0;4];30];
+        let mut pixel = [[0.0;4];33];
         pixel[0] = [width as f32, height as f32, 6.0, 0.0];
         pixel[1] = [3.0, 1.0, 1.0, 0.0];
         pixel[12] = [0.0, 0.5, -1.0, 0.0];
@@ -1468,7 +1468,7 @@ impl Visitor<'_> {
             texture_func:if textured {ge.used(0xc9)} else {0},fog_color:ge.used(0xcf),shader:if generic {3} else {shader as u32},
             alpha, fixed_a:ge.used(0xe0), fixed_b:ge.used(0xe1), planes:[[0.0;4];4], depth_fail:0, texture_serial:0,
             scissor:[left as u32,top as u32,right as u32,bottom as u32], target,
-            source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, pixel:[[0.0;4];30] };
+            source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, pixel:[[0.0;4];33] };
         if generic {
             let packed = |v:u32| [(v&255) as f32,((v>>8)&255) as f32,((v>>16)&255) as f32,0.0];
             raster.pixel[0] = [tw as f32,th as f32,
@@ -1603,6 +1603,7 @@ impl Visitor<'_> {
                     if levels<=1 || parts[4][3]==0.0 { return (whole,minified_below(base)); }
                     ([base as f32,th as f32,((levels-1)*16) as f32,(ge.used(0xc6)&2!=0) as u32 as f32],0.0)
                 };
+                raster.pixel[30..33].copy_from_slice(&NO_EDGES);
                 if let Some((parts,gradient))=sprite {
                     let (parts,scale)=over_q(parts,through);
                     raster.pixel[1][3]=flag(&parts);
@@ -1622,6 +1623,9 @@ impl Visitor<'_> {
                     raster.pixel[27..29].copy_from_slice(&parts[4..]);
                     (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient,scale);
                     [raster.pixel[25],raster.pixel[26]]=depth_plane(tri);
+                    // Only a level that follows q asks which pixel it is of.
+                    let edges=if level_mode==1 || level_mode==3 {NO_EDGES} else {edge_functions(tri)};
+                    raster.pixel[30..33].copy_from_slice(&edges);
                     let code=(self.draw)(self.user,tri.as_ptr(),3,&raster);
                     if code!=0 { return Err(if code<0 {code} else {-5}); }
                 }
@@ -1971,7 +1975,9 @@ impl Visitor<'_> {
 // and SharedShift. One component of a texture coordinate plane, split so a
 // float32 shader reproduces floor((base + kx*x + ky*y) / 2^14) exactly:
 // the whole pixel steps separately from the remainders, which stay below
-// 2^24 over a 480x272 frame. `post` is an extra power-of-two scale.
+// 2^24 over a 480x272 frame. It starts at the triangle's first pixel
+// (`first_pixel`), since one seen from its edge is far too steep for numbers
+// that fit the whole frame. `post` is an extra power-of-two scale.
 fn fixed_plane(x:&[i64;3],y:&[i64;3],value:&[f64;3],post:f64,through:bool)->Option<([[f32;4];2],f64)> {
     let pow2=|n:i32| if (-1022..=1023).contains(&n) { Some(f64::from_bits(((n+1023) as u64)<<52)) } else { None };
     let mut top=i32::MIN;
@@ -2013,16 +2019,25 @@ fn fixed_plane(x:&[i64;3],y:&[i64;3],value:&[f64;3],post:f64,through:bool)->Opti
     let base=((z[anchor] as i128)<<14)-kx*x[anchor] as i128-ky*y[anchor] as i128;
     // Pixel centres sit at 16 px + 8 subpixels.
     let split=|v:i128| (v>>14,v-((v>>14)<<14));
-    let (whole,part)=split(base+8*(kx+ky));
+    let (column,row)=first_pixel(x,y);
+    let (whole,part)=split(base+(16*column+8) as i128*kx+(16*row+8) as i128*ky);
     let (step_x,rest_x)=split(16*kx);
     let (step_y,rest_y)=split(16*ky);
-    if whole.unsigned_abs()+512*(step_x.unsigned_abs()+step_y.unsigned_abs())>=1<<23 { return None; }
+    // As far as it is drawn, and to the end of a span of four pixels.
+    let reach=|c:&[i64;3],from:i64| ((c[0].max(c[1]).max(c[2])>>4).min(1023)-from+4).max(0) as u128;
+    if whole.unsigned_abs()+reach(x,column)*step_x.unsigned_abs()+reach(y,row)*step_y.unsigned_abs()>=1<<24 { return None; }
     // The steepest of the two directions, in value units per pixel: what the
     // GE's automatic level selection measures (ppsspp-ref Rasterizer.cpp
     // UVPlaneGradient).
     let gradient=(kx.abs().max(ky.abs()) as f64)*(16.0/16384.0)*down;
     Some(([[whole as f32,step_x as f32,step_y as f32,(down*post) as f32],
         [part as f32,rest_x as f32,rest_y as f32,0.0]],gradient))
+}
+
+/// The column and row a triangle begins at, as far as it is on the screen.
+fn first_pixel(x:&[i64;3],y:&[i64;3])->(i64,i64) {
+    let near=|c:&[i64;3]| (c[0].min(c[1]).min(c[2])>>4).max(0);
+    (near(x),near(y))
 }
 
 // The s, t and q a vertex contributes (PPSSPP ComputeUVPlanes).
@@ -2046,6 +2061,29 @@ fn walks_left(x:&[i64;3],y:&[i64;3])->bool {
     y[t]!=y[m] && y[m]!=y[b] && (x[b]-x[t])*(y[m]-y[t])>(y[b]-y[t])*(x[m]-x[t])
 }
 
+/// Edges that have every pixel inside.
+const NO_EDGES: [[f32;4];3] = [[0.0;4],[0.0;4],[1.0,1.0,1.0,0.0]];
+/// The triangle's three edges as functions of a pixel, each 0 or more where
+/// the GE draws that pixel: what they grow by to the right, downwards, and
+/// what they are at the first pixel. A pixel right on an edge belongs to the
+/// triangle unless that is a right one or a flat bottom (PPSSPP
+/// IsRightSideOrFlatBottomLine).
+fn edge_functions(tri:&[Vertex])->[[f32;4];3] {
+    let at:[(i64,i64);3]=core::array::from_fn(|i| (line::subpixel(tri[i].x),line::subpixel(tri[i].y)));
+    let turn=((at[1].0-at[0].0)*(at[2].1-at[0].1)-(at[2].0-at[0].0)*(at[1].1-at[0].1)).signum();
+    if turn==0 { return NO_EDGES }
+    let mut edges=NO_EDGES;
+    for i in 0..3 {
+        let ((ax,ay),(bx,by))=(at[i],at[(i+1)%3]);
+        let (across,down)=(turn*(ay-by),turn*(bx-ax));
+        let outside=across<0 || across==0 && down<0;
+        edges[0][i]=(16*across) as f32;
+        edges[1][i]=(16*down) as f32;
+        edges[2][i]=(across*(8-ax)+down*(8-ay)-outside as i64) as f32;
+    }
+    edges
+}
+
 // A triangle's planes. Through mode keeps texel coordinates in the plane and
 // divides afterwards, which sets the plane's own quantum; the decoder has
 // already normalized the coordinates, so they go back to texels first.
@@ -2056,8 +2094,10 @@ fn tri_uv_planes(tri:&[Vertex],tw:u32,th:u32,through:bool)->Option<([[f32;4];6],
     let (mut s,mut t,mut q)=([0.0;3],[0.0;3],[0.0;3]);
     for i in 0..3 { (s[i],t[i],q[i])=vertex_stq(&tri[i],through,size)?; }
     let after=|n:u32| if through {1.0/f64::from(n.max(1))} else {1.0};
-    let (ps,gs)=fixed_plane(&x,&y,&s,after(tw),through)?;
-    let (pt,gt)=fixed_plane(&x,&y,&t,after(th),through)?;
+    let (mut ps,gs)=fixed_plane(&x,&y,&s,after(tw),through)?;
+    let (mut pt,gt)=fixed_plane(&x,&y,&t,after(th),through)?;
+    let (column,row)=first_pixel(&x,&y);
+    (ps[1][3],pt[1][3])=(column as f32,row as f32);
     let (mut pq,_)=fixed_plane(&x,&y,&q,1.0,through)?;
     // Which of four pixels in a row gives them all their mip level.
     pq[1][3]=if walks_left(&x,&y) {2.0} else {1.0};
@@ -2112,10 +2152,13 @@ fn sprite_uv_planes(a:&Vertex,b:&Vertex,through:bool,tw:u32,th:u32)->Option<([[f
         t[k]=stq[if swap {xs} else {ys}].1;
         q[k]=stq[xs].2;
     }
-    let (ps,gs)=fixed_plane(&cx,&cy,&s,1.0,through)?;
-    let (pt,gt)=fixed_plane(&cx,&cy,&t,1.0,through)?;
+    let (mut ps,gs)=fixed_plane(&cx,&cy,&s,1.0,through)?;
+    let (mut pt,gt)=fixed_plane(&cx,&cy,&t,1.0,through)?;
+    let (column,row)=first_pixel(&cx,&cy);
+    (ps[1][3],pt[1][3])=(column as f32,row as f32);
     let (mut pq,_)=fixed_plane(&cx,&cy,&q,1.0,through)?;
-    pq[1][3]=1.0;
+    // Every pixel of a sprite has a level of its own.
+    pq[1][3]=0.0;
     Some(([ps[0],ps[1],pt[0],pt[1],pq[0],pq[1]],
         (gs*f64::from(tw.max(1))).max(gt*f64::from(th.max(1))) as f32))
 }
@@ -2145,8 +2188,7 @@ fn depth_plane(v:&[Vertex])->[[f32;4];2] {
     let right=walks_left(&x,&y);
     let mut k=order[0];
     for i in order { if (if right {-x[i]} else {x[i]},y[i]) < (if right {-x[k]} else {x[k]},y[k]) { k=i; } }
-    let near=|c:[i64;3]| (c[0].min(c[1]).min(c[2])>>4).max(0);
-    let (column,row)=(near(x),near(y));
+    let (column,row)=first_pixel(&x,&y);
     let base=(z[k]<<14)+kx*(column*16+8-x[k])+ky*(row*16+8-y[k]);
     let whole=|v:i64| (v>>14) as f32;
     let part=|v:i64| (v&16383) as f32;
@@ -2638,6 +2680,43 @@ mod tests {
         }
     }
 
+    /// The coordinates on a triangle's planes are the GE's integers at every
+    /// pixel it draws, also where it is seen from its edge and they go from one
+    /// end of the texture to the other in a pixel.
+    #[test]
+    fn texture_planes_are_the_ge_s() {
+        let mut seed = 11u32;
+        let mut next = |n: u32| { seed ^= seed<<13; seed ^= seed>>17; seed ^= seed<<5; seed%n };
+        let (mut thin, mut all, mut lost) = (0, 0, 0);
+        for turn in 0..3000 {
+            // Up to 480 wide and as little as 1 tall.
+            let tall = [1, 2, 6, 270][turn%4];
+            let (left, top) = (next(200) as i64, next(272-tall) as i64);
+            let x = [0;3].map(|_| left*16+next(280*16) as i64);
+            let y = [0;3].map(|_| top*16+next(tall*16) as i64);
+            let det = (x[1]-x[0])*(y[2]-y[0])-(x[2]-x[0])*(y[1]-y[0]);
+            if det.abs() < 4096 { continue }
+            let value = [0;3].map(|_| f64::from(next(32768))/32768.0);
+            let Some((p,_)) = fixed_plane(&x,&y,&value,1.0,false) else { lost += 1; continue };
+            all += 1;
+            let (column,row) = first_pixel(&x,&y);
+            thin += (tall <= 2 && p[0][1].abs()+p[0][2].abs() >= 16384.0) as u32;
+            for (px,py) in (column..=x.iter().max().unwrap()>>4).step_by(7).flat_map(|px| (row..=y.iter().max().unwrap()>>4).map(move |py| (px,py))) {
+                let side = |i: usize| ((x[(i+1)%3]-x[i])*(16*py+8-y[i])-(y[(i+1)%3]-y[i])*(16*px+8-x[i]))*det.signum();
+                if (0..3).any(|i| side(i) < 0) { continue }
+                let (dx,dy) = ((px-column) as f32,(py-row) as f32);
+                let shader = (p[0][0]+p[0][1]*dx+p[0][2]*dy+((p[1][0]+p[1][1]*dx+p[1][2]*dy)/16384.0).floor())*p[0][3];
+                let exact = value[0]+(((value[1]-value[0])*(y[2]-y[0]) as f64-(value[2]-value[0])*(y[1]-y[0]) as f64)*(16*px+8-x[0]) as f64
+                    +((value[2]-value[0])*(x[1]-x[0]) as f64-(value[1]-value[0])*(x[2]-x[0]) as f64)*(16*py+8-y[0]) as f64)/det as f64;
+                // The GE's reciprocal of the triangle's area is good to about 17 bits.
+                let off = 4.0/32768.0+(p[0][1].abs()*dx+p[0][2].abs()*dy) as f64*f64::from(p[0][3])/32768.0;
+                assert!((f64::from(shader)-exact).abs() <= off, "{x:?} {y:?} {value:?} at {px},{py}: {shader} for {exact}");
+            }
+        }
+        // Only slivers that lie across both directions are beyond a float.
+        assert!(thin > 100 && lost*50 < all, "{thin} thin, {lost} lost of {all}");
+    }
+
     /// The depth the shader makes of a plane is the one the GE's integers give
     /// at every pixel, whichever way the triangle lies.
     #[test]
@@ -2708,6 +2787,30 @@ mod tests {
             let five = |v: u32| (v&31)<<3 | (v&31)>>2;
             let want = if colors == 3 { 0xff00_0000 | entry } else { five(entry) | five(entry>>5)<<8 | five(entry>>10)<<16 | (entry>>15)*0xff00_0000 };
             assert_eq!(watch(rig, &list).texel, want, "format {format}, colours {colors}, level {level}");
+        }
+    }
+
+    /// The three edges have exactly the pixels inside that the GE draws: two
+    /// triangles that share an edge share no pixel and leave none out.
+    #[test]
+    fn edges_hold_the_pixels_the_ge_draws() {
+        let vertex=|x:i32,y:i32| Vertex { x: x as f32/16.0, y: y as f32/16.0, ..Vertex::default() };
+        let inside=|e:&[[f32;4];3],x:i32,y:i32| (0..3).all(|i| e[0][i]*x as f32+e[1][i]*y as f32+e[2][i] > -0.5);
+        // Corners in sixteenths; 8 is a pixel's centre.
+        for q in [[(0,0),(320,0),(320,160),(0,160)],[(8,8),(328,24),(296,168),(40,136)],[(24,8),(168,8),(168,152),(24,152)],[(130,3),(250,120),(120,250),(5,121)]] {
+            for (a,b) in [([0,1,2],[0,2,3]),([2,1,0],[3,0,2])] {
+                let [one,two]=[a,b].map(|t| edge_functions(&t.map(|i:usize| vertex(q[i].0,q[i].1))));
+                let whole=|x:i64,y:i64| (0..4).all(|i| {
+                    let ((ax,ay),(bx,by))=(q[i],q[(i+1)%4]);
+                    let (across,down)=((ay-by) as i64,(bx-ax) as i64);
+                    let e=across*(16*x+8-ax as i64)+down*(16*y+8-ay as i64);
+                    e>0 || e==0 && (across>0 || across==0 && down>0)
+                });
+                for (x,y) in (0..24).flat_map(|x| (0..18).map(move |y| (x,y))) {
+                    let n=inside(&one,x,y) as u32+inside(&two,x,y) as u32;
+                    assert_eq!(n,whole(x as i64,y as i64) as u32,"{q:?} {a:?} at {x},{y}");
+                }
+            }
         }
     }
 

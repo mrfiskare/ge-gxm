@@ -161,7 +161,8 @@ __nativecolor __regformat unsigned char4 main(
     uniform float4 alphaOp, uniform float4 colorRef, uniform float4 colorMask,
     uniform float4 failOp, uniform float4 uvS0, uniform float4 uvS1,
     uniform float4 uvT0, uniform float4 uvT1, uniform float4 uvLod,
-    uniform float4 frame, uniform float4 uvQ0, uniform float4 uvQ1, uniform float4 mips, uniform float4 scissor
+    uniform float4 frame, uniform float4 uvQ0, uniform float4 uvQ1, uniform float4 mips,
+    uniform float4 edgeX, uniform float4 edgeY, uniform float4 edgeC, uniform float4 scissor
 #ifdef WRITE_DEPTH
     , uniform float4 depth0, uniform float4 depth1, out float depth:DEPTH
 #endif
@@ -195,20 +196,38 @@ __nativecolor __regformat unsigned char4 main(
         // coordinate a projective texgen gives over w (pixel_v.cg).
         float over=texMode.w<0 ? fog.z : fog.y;
         // The q the mip level comes from: one for each four pixels in a row,
-        // that of the second in the direction the GE walks the triangle.
+        // that of the second in the direction the GE walks the triangle (1
+        // rightwards, 2 leftwards), or where the triangle does not have that
+        // one, of the first it has. This pixel it does have, which leaves two
+        // to ask about. A sprite (0) takes every pixel's own.
         float levelQ=1;
         float q=1;
         float2 st=over>1e-30 ? uv/over : float2(0.999984741,0.999984741);
         if (texMode.w>0) {
-            float sp=PLANE_AT(uvS0,uvS1,px);
-            float tp=PLANE_AT(uvT0,uvT1,px);
+            // The planes start at the triangle's first pixel.
+            float2 first=float2(uvS1.w,uvT1.w);
+            float2 from=px-first;
+            float sp=PLANE_AT(uvS0,uvS1,from);
+            float tp=PLANE_AT(uvT0,uvT1,from);
             if (texMode.w>1.5 && texMode.w<2.5) {
                 // Through mode never divides: its q is the constant 1.
                 st=float2(sp*uvS0.w,tp*uvT0.w);
             } else {
                 // q has a plane of its own too, which w does not follow.
-                q=PLANE_AT(uvQ0,uvQ1,px);
-                float2 of=float2(floor(px.x*0.25)*4+uvQ1.w,px.y);
+                q=PLANE_AT(uvQ0,uvQ1,from);
+                float2 of=px;
+                if (uvQ1.w>0.5) {
+                    float span=floor(px.x*0.25)*4;
+                    float left=uvQ1.w>1.5 ? 1.0 : 0.0;
+                    float way=1-2*left;
+                    float begin=span+3*left;
+                    float3 here=edgeY.xyz*px.y+edgeC.xyz;
+                    bool second=all(edgeX.xyz*(begin+way)+here>(float3)-0.5);
+                    bool third=all(edgeX.xyz*(begin+2*way)+here>(float3)-0.5);
+                    float steps=second ? 1.0 : (px.x-begin)*way<0.5 ? 0.0 : third ? 2.0 : 3.0;
+                    of.x=begin+way*steps;
+                }
+                of-=first;
                 levelQ=PLANE_AT(uvQ0,uvQ1,of);
                 st=float2(sp,tp);
             }

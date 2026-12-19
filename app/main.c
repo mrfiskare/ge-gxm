@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -704,6 +704,54 @@ static void fixture(unsigned mode) {
         cmd(0x9c, 0); cmd(0x9d, 0x040000 | 512); cmd(0xd5, 271<<10 | 479); cmd(0x16, 271<<10 | 479);
         cmd(0x1e, 0); cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4); rect(0, 0, 480, 272, 10000, BLUE);
         fill_buffer(0, 512, 256, 128, 0, 0xcc000, 128, 128, 64);
+    }
+    if (mode==139) {
+        /* A whole texture in one pixel's height, as of a floor seen from its
+         * edge: the level is the last. */
+        for (unsigned level=0; level<4; ++level) {
+            for (unsigned i=0; i<64; ++i) ram[TEXELS/4 + 64*level + i] = 0xff000000 | (level==3 ? GREEN : RED);
+            cmd(0xa0+level, TEXELS + 256*level); cmd(0xa8+level, 0x080008); cmd(0xb8+level, 0x0303 - level*0x0101);
+        }
+        cmd(0xc2, 0x030000); cmd(0xc3, 3); cmd(0xc6, 4); cmd(0xc7, 0x101); cmd(0xc8, 0);
+        cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        for (unsigned i=0; i<16; ++i) {
+            static const unsigned char corner[6][2] = {{0,0}, {1,0}, {0,1}, {1,0}, {1,1}, {0,1}};
+            for (unsigned k=0; k<6; ++k) {
+                ram[cursor++] = corner[k][1]*8 << 16 | corner[k][0]*8;
+                vertex(corner[k][0]*256, 4*i+corner[k][1], 10000, 0xffffffff);
+            }
+        }
+        cmd(0x04, 3 << 16 | 96);
+    }
+    if (mode==138) {
+        /* Strips two pixels wide, the last two of each four: the pixel the GE
+         * takes the four's mip level from, the second, is outside, where 1/w
+         * would give level 3, and the first inside gives level 1. */
+        static const float one[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        static const float away[] = {1,0,0,0, 0,1,0,0, 0,0,0.5f,1, 0,0,0,0};
+        static const unsigned char corner[6][2] = {{0,0}, {1,0}, {0,1}, {1,0}, {1,1}, {0,1}};
+        cmd(0x3a, 0); for (unsigned i=0; i<12; ++i) cmd_float(0x3b, one[i + i/3]);
+        cmd(0x3c, 0); for (unsigned i=0; i<12; ++i) cmd_float(0x3d, one[i + i/3]);
+        cmd(0x3e, 0); for (unsigned i=0; i<16; ++i) cmd_float(0x3f, away[i]);
+        cmd_float(0x42, 256); cmd_float(0x43, 256); cmd_float(0x44, 65280);
+        cmd_float(0x45, 0); cmd_float(0x46, 0); cmd_float(0x47, 0);
+        cmd_float(0x48, 1); cmd_float(0x49, 1); cmd_float(0x4a, 0); cmd_float(0x4b, 0);
+        cmd(0x4c, 0); cmd(0x4d, 0); cmd(0x1c, 1);
+        for (unsigned level=0; level<4; ++level) {
+            for (unsigned i=0; i<64; ++i) ram[TEXELS/4 + 64*level + i] = 0xff000000 | (level==1 ? GREEN : RED);
+            cmd(0xa0+level, TEXELS + 256*level); cmd(0xa8+level, 0x080008); cmd(0xb8+level, 0x0303 - level*0x0101);
+        }
+        cmd(0xc2, 0x030000); cmd(0xc3, 3); cmd(0xc6, 4); cmd(0xc7, 0); cmd(0xc8, 0xfb0002);
+        cmd_float(0xd0, 1); cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
+        cmd(0x12, 0x180 | 0x1c | 3); cmd(0x01, cursor*4);
+        for (unsigned i=0; i<96; ++i) {
+            const unsigned char *c = corner[i%6];
+            float w = c[0] ? 1/1.3f : 1/0.5f;
+            ram[cursor++] = 0; ram[cursor++] = 0;
+            vertex_float((i/6*4+2+c[0]*2)/256.0f*w, c[1]*0.25f*w, w, 0xffffffff);
+        }
+        cmd(0x04, 3 << 16 | 96);
     }
     if (mode==137) {
         /* Five levels from 128x64 down, each RED on its left and GREEN on its
@@ -1432,6 +1480,8 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==124) return GREEN;
     if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? 0x0000ff00 : BLUE;
     if (mode==134) return x<256 && y<128 ? GREEN : BLUE;
+    if (mode==139) return x<256 && y<64 && !(y&3) ? GREEN : BLUE;
+    if (mode==138) return x<64 && y<64 && (x&3)>=2 ? GREEN : BLUE;
     if (mode==137) return x<128 && y<160 ? x<64 ? RED : GREEN : x<160 && y<32 ? GREEN : BLUE;
     if (mode==136) return x>=128 || y>=64 ? BLUE : y<32 ? RED : GREEN;
     if (mode==135) return x>=8 && x<392 && y>=8 && y<72 ? GREEN : BLUE;

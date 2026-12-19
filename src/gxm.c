@@ -9,7 +9,7 @@ enum { INDEX_COUNT = 192, INDEX_BYTES = INDEX_COUNT * sizeof(uint16_t), LIMIT_BY
      * that an emulator does not look at them again with every draw. */
     TABLE = 4096, TABLE_BYTES = 32768 * sizeof(uint32_t),
     /* The parts of a pixel program's uniforms ge.rs fills. */
-    PIXEL = 31 };
+    PIXEL = 34 };
 static const struct { const char *name; float value[4]; } blend_state[] = {
     {"uDither0", {0}}, {"uDither1", {0}}, {"uDither2", {0}}, {"uDither3", {0}},
     {"uSource", {0}}, {"uDestination", {0}}, {"uBlend", {0}}, {"uMinMax", {0}},
@@ -181,7 +181,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     }
     const char *pixel_names[]={"sizeInfo","texMode","env","fogColor","blendMode","fixA","fixB","writeMask",
         "d0","d1","d2","d3","state","test","stencil","alphaOp","colorRef","colorMask","failOp",
-        "uvS0","uvS1","uvT0","uvT1","uvLod","frame","depth0","depth1","uvQ0","uvQ1","mips","scissor"};
+        "uvS0","uvS1","uvT0","uvT1","uvLod","frame","depth0","depth1","uvQ0","uvQ1","mips","edgeX","edgeY","edgeC","scissor"};
     for (unsigned j=0;j<2;j++) for (unsigned i=0;i<PIXEL;i++) {
         g->pixel_params[j][i]=sceGxmProgramFindParameterByName(programs[j?12:9],pixel_names[i]);
         if (!g->pixel_params[j][i] && (j || (i!=25 && i!=26))) { rc=-5; goto fail; }
@@ -343,7 +343,7 @@ static int copy_quad(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned 
     float pixel[PIXEL][4] = {
         [0] = {width, height, 6, 0}, [1] = {3, 1, 1, 0}, [12] = {0, 0.5f, -1, 0}, [13] = {-0.5f, 255.5f, 1, 255},
         [14] = {-1, 256, 1, 0}, [15] = {-1, 0, 0, 0}, [23] = {1, 1, 0, 0}, [24] = {3, 0, 0, 0},
-        [30] = {0, 0, 1024, 1024}};
+        [33] = {0, 0, 1024, 1024}};
     void *f;
     int rc = sceGxmSetFragmentTexture(g->ctx, 0, t);
     sceGxmSetVertexProgram(g->ctx, g->vs[3]);
@@ -827,7 +827,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         memcpy(pixel,r->pixel,sizeof(r->pixel));
         /* The region clip works by tiles of 32 pixels; the rest of the
          * scissor is the fragment program's. */
-        for (unsigned i=0;i<4;i++) pixel[30][i]=r->scissor[i];
+        for (unsigned i=0;i<4;i++) pixel[33][i]=r->scissor[i];
         pixel[12][1]=1.0f/g->scale;
         /* pixel_f.cg DROP, and whether failing the stencil test changes nothing. */
         pixel[17][3]=r->depth_func==4 || r->depth_func==5;

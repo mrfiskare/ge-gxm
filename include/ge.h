@@ -62,10 +62,10 @@ typedef struct {
      * string of immediate vertices: never 0, which a draw that only brings a
      * buffer's pixels in from memory has. */
     uint32_t primitive;
-    /* The last five are the planes of the triangle's depth and of its q, each
-     * in whole steps and what is left of them, and the size of every mip
-     * level. */
-    float pixel[30][4];
+    /* The last eight are the planes of the triangle's depth and of its q, each
+     * in whole steps and what is left of them, the size of every mip level,
+     * and the triangle's three edges. */
+    float pixel[33][4];
 } GeRaster;
 /* A draw is a triangle list. Vertex positions are in PSP pixels; Z is the GE's
  * 16-bit depth over 65536.
