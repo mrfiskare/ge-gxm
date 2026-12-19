@@ -208,10 +208,7 @@ impl Textures {
             }
             let level=(((lod>>16) as i8 as i32+8)>>4).clamp(0,max as i32) as u8;
             let size=ge.used(0xb8+level);
-            palette_offset=if level!=0 && texture::is_palette_format(desc.format) && ge.used(0xc2)&0x100!=0 {
-                let entries=if desc.format==4 {16*level as usize} else {256*(level as usize&1)};
-                if desc.clut_format&3==3 {entries} else {entries/2}
-            } else {0};
+            palette_offset=level_palette(ge,&desc,level as usize);
             let width=ge.used(0xa8+level);
             desc.address=(ge.used(0xa0+level)&0xfffff0)|(width&0xf0000)<<8;
             desc.buffer_width=width&0x7ff;
@@ -265,13 +262,7 @@ impl Textures {
             self.capacity = total;
         }
         for (which,desc) in [(0usize,&near),(1,&far)] {
-            // A palette format's levels share the CLUT, with the per level
-            // offset the GE applies (TEXTURE_MODE bit 8).
-            let n=level+which;
-            let palette_offset=if n!=0 && texture::is_palette_format(desc.format) && ge.used(0xc2)&0x100!=0 {
-                let entries=if desc.format==4 {16*n} else {256*(n&1)};
-                if desc.clut_format&3==3 {entries} else {entries/2}
-            } else {0};
+            let palette_offset=level_palette(ge,desc,level+which);
             let data=self.level_bytes(desc,vram,host)?;
             let (offset,pitch)=if which==0 {(0,w)} else {(count,fw)};
             let out=unsafe{slice::from_raw_parts_mut(self.pixels.add(offset),total-offset)};
@@ -356,12 +347,7 @@ impl Textures {
         let mut row=0u32;
         for level in 0..mip.count {
             let desc=texture::level_descriptor(base,&mip.levels,level as usize);
-            // A palette format's levels share the CLUT, with the per level
-            // offset the GE applies (TEXTURE_MODE bit 8).
-            let palette_offset=if level!=0 && texture::is_palette_format(desc.format) && ge.used(0xc2)&0x100!=0 {
-                let entries=if desc.format==4 {16*level as usize} else {256*(level as usize&1)};
-                if desc.clut_format&3==3 {entries} else {entries/2}
-            } else {0};
+            let palette_offset=level_palette(ge,&desc,level as usize);
             let offset=(row*w) as usize;
             let count=(w*desc.height as u32) as usize;
             if offset+count>self.capacity { return Err(-6); }
@@ -452,6 +438,22 @@ struct Side { origin: u32, offset: u32, pitch: u32, span: u32, wrap: bool, shown
 /// itself. Any other texture, one that reads the same bytes in another format
 /// or at another stride included, is read from guest memory, which holds what
 /// the GE drew by then (vram.rs).
+/// Where a mip level's palette starts in the one that is loaded, in words.
+/// With a palette for each level (TEXTURE_MODE bit 8) the level goes above the
+/// index's own bits, as far as the palette reaches: past the sixteen of a
+/// 4-bit index, and for an 8-bit one only into the second half of 512 16-bit
+/// colours. Every other combination comes back to the start (PPSSPP
+/// FuncId.cpp, from gpu/probe exp90).
+fn level_palette(ge: &GeState, desc: &nativeres_core::frame::TextureDescriptor, level: usize) -> usize {
+    if ge.used(0xc2)&0x100 == 0 { return 0 }
+    match (desc.format, desc.clut_format&3) {
+        (4, 3) => 16*level,
+        (4, _) => 8*level,
+        (5, 0..=2) => 128*(level&1),
+        _ => 0,
+    }
+}
+
 fn frame_texture(ge: &GeState, vram: &Vram) -> Option<(usize,Surface,u32,u32,u32,u32)> {
     // Swizzled texels and smaller levels are read from memory.
     if ge.used(0xc2)&1 != 0 || ge.used(0xc2)>>16 != 0 && ge.used(0xc6)&4 != 0 { return None }
@@ -2390,6 +2392,29 @@ mod tests {
             list.extend([0x0406_0002, 0x0f00_0000, 0x0c00_0000]);
             rig.words(0x1000, &[0, !0, 10<<16 | 10, 100, 64<<16 | 64, !0, 50<<16 | 50, 100]);
             assert_eq!(watch(rig, &list).texel, 0xff00_0000 | (level+1)*0x10101, "level {level}");
+        }
+    }
+
+    /// Which part of the palette each level of an indexed texture takes when
+    /// every level has its own.
+    #[test]
+    fn mip_levels_have_the_palettes_a_psp_gives_them() {
+        // Index 3 everywhere; each 16-bit colour of the palette says where it is.
+        for (format, colors, level) in (4..8u32).flat_map(|f| [1u32,3].map(move |c| (f,c))).flat_map(|(f,c)| (0..4u32).map(move |l| (f,c,l))) {
+            let mut rig = Rig { ram: vec![0; 0x2_0000], ..Rig::new() };
+            let index = [0x3333_3333, 0x0303_0303, 0x0003_0003, 3][format as usize-4];
+            rig.words(0x4000, &[index; 0x400]);
+            rig.words(0x8000, &(0..512u32).map(|i| if colors == 3 { 0xff00_0000 | i } else { (2*i+1)<<16 | 2*i }).collect::<Vec<_>>());
+            let mut list = vec![0x1008_0000, 0x0100_1000, 0x1280_011e, 0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0x1600_0000 | 271<<10 | 479,
+                0xd500_0000 | 271<<10 | 479, 0xb000_8000, 0xb108_0000, 0xc500_ff00 | colors, 0xc400_0040, 0xc300_0000 | format, 0xc900_0103,
+                0xc203_0100, 0xc600_0004, 0xc800_0001 | level<<20, 0x1e00_0001];
+            for i in 0..4u32 { list.extend([(0xa0+i)<<24 | 0x4000, (0xa8+i)<<24 | 0x8_0010, (0xb8+i)<<24 | 0x303]); }
+            list.extend([0x0406_0002, 0x0f00_0000, 0x0c00_0000]);
+            rig.words(0x1000, &[0, !0, 10<<16 | 10, 100, 8<<16 | 8, !0, 50<<16 | 50, 100]);
+            let entry = 3 + match (format, colors) { (4, _) => 16*level, (5, 1) => 256*(level&1), _ => 0 };
+            let five = |v: u32| (v&31)<<3 | (v&31)>>2;
+            let want = if colors == 3 { 0xff00_0000 | entry } else { five(entry) | five(entry>>5)<<8 | five(entry>>10)<<16 | (entry>>15)*0xff00_0000 };
+            assert_eq!(watch(rig, &list).texel, want, "format {format}, colours {colors}, level {level}");
         }
     }
 
