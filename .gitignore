@@ -1,4 +1,4 @@
-/.deps/
+/.deps
 /build/
 /.claude/
 __pycache__/
