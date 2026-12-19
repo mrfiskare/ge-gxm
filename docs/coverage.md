@@ -22,10 +22,10 @@ alpha checks in stencil cases. A fractional-edge triangle has an independent 2x 
 target is rendered directly. External PSP probes compare actual 1x RGBA output against hardware CRCs.
 The framedump runner compares all available PSP colour images and depth buffers against
 `hrydgard/ppsspp-framedumps` commit `e94a1c214cbda54ec8c9cb8d8a35734239760030`. Current official
-Vita3K 4691 results are 273 exact, 709 close, 148 wrong, 5 refused, 3 hung and 28 without a colour
-reference; depth results are 926 exact, 10 within one step, 170 different and 60 not compared. The
-physical Vita passes the 280-case built-in suite and matches 100/107 PSP probes. The framedump corpus
-has not been run on the physical Vita for this revision. See [validation](validation.md).
+Vita3K 4691 results are 287 exact, 717 close, 129 wrong, 5 refused and 28 without a colour
+reference; depth results are 984 exact, 11 within one step, 114 different and 57 not compared. The
+physical Vita passes the 284-case built-in suite and matches 105/107 PSP probes. Only the dumps that
+were wrong in Vita3K have been run on the console. See [validation](validation.md).
 
 The PPSSPP source used to cross-reference semantics is `de655576d26d54aa77f820d5640f9a13cd5d3197`; the
 PSP probe reference is `pspautotests` `56b23ce9491ff1a69b8a1639a40c6923e38131dd`. `tools/ppplay.py`

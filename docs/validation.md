@@ -8,15 +8,15 @@ profile with a cold shader cache, at a 1x emulator resolution multiplier.
 
 | Check | Result |
 |---|---|
-| Host GE tests | 58/58, including 23 recorded PSP transfer stride/size observations |
-| Built-in GXM suite, official Vita3K Vulkan | 280/280: 140 fixtures at 480×272 and 960×544 |
-| Built-in GXM suite, physical Vita | 280/280 on one console |
+| Host GE tests | 63/63, including 23 recorded PSP transfer stride/size observations |
+| Built-in GXM suite, official Vita3K Vulkan | 284/284: 142 fixtures at 480×272 and 960×544 |
+| Built-in GXM suite, physical Vita | 284/284 on one console |
 | PSP exact-colour probes, official Vita3K 4691 | 105/107 CRC matches |
-| PSP exact-colour probes, physical Vita | 100/107 CRC matches; seven mismatches are listed below |
-| PPSSPP framedumps, official Vita3K 4691 | 1,166 outcomes: 273 exact, 709 close, 148 wrong, 5 refused, 3 hung, 28 without colour reference |
-| Framedump depth references, official Vita3K 4691 | 926 exact, 10 within one step, 170 different, 60 not compared |
+| PSP exact-colour probes, physical Vita | 105/107 CRC matches; `pixel-14` and `pixel-15` differ |
+| PPSSPP framedumps, official Vita3K 4691 | 1,166 outcomes: 287 exact, 717 close, 129 wrong, 5 refused, 0 crashed, 28 without colour reference |
+| Framedump depth references, official Vita3K 4691 | 984 exact, 11 within one step, 114 different, 57 not compared |
 | Opcode inventory | 256 rows: 220 implemented, 10 partial, 4 no-op, 1 untested, 21 unknown |
-| Physical Vita framedump sample | NOT RUN on this revision |
+| PPSSPP framedumps, physical Vita | only the 133 then-wrong dumps: 4 exact, 20 close, 109 wrong |
 
 Baseline package SHA-256: `9da5fc1773b2b0b64fff50b45e925efe1ea09c979cf39a88de81c50960954794`.
 A clean export of Git tree `2fdd92120043c0db0bb00f058d21d13fa0048793` rebuilt the same
@@ -27,6 +27,30 @@ The VPK is a zip whose entry timestamps change from build to build. Official Vit
 executable SHA-256: `b344fb177d264ff35f4a45ec01c3be87960e623b003e8cb5e13daad527d7be22`.
 The machine-readable framedump report, pictures, raw logs and device evidence are in ignored
 `build/` directories and are not part of the repository.
+
+### Final revision of 19 December 2026
+
+The revision is `60389d3` (Git tree `9c87b515945378197d666f6c8f80ecfdf7dc948d`, VPK SHA-256
+`ae6960394210fbc751ebdb4d34e45da78d559f723ae9c6f9639ec6dc3b9600e3`, eboot SHA-256
+`749179e041c7f87afbcf7273946667d2aca09fcf0b6b2da8395df4ba59268af0`). It takes infinite and NaN fog
+registers by their signs, which turned four wrong dumps exact with none worse. Two dumps were lost in a
+batch in the complete run and recovered alone.
+
+### Dumps wrong in Vita3K, run on the console
+
+All 133 dumps that were wrong in Vita3K at `794b69a` were replayed on one physical Vita with that
+package, the Ghost in the Shell ones before the fog fix. 24 pass there (4 exact, 20 close) and 109 are
+wrong, most by about the same number of pixels as in Vita3K. So an emulator result alone does not show
+a renderer fault:
+
+- Princess Maker 5 and Rockman Dash lose the right half of the screen in Vita3K 4691 only. They sample
+  the buffer being drawn from its 512th column.
+- `NPUG80329_0001 Daxter` is much worse on the console (107,844 pixels off) than in Vita3K (9,862), and
+  the two Patlabor dumps are somewhat worse. The cause is not established.
+- `14223 NPJH50625_0004` stopped responding once, as the tenth job of a batch. It completed in a later,
+  shorter batch, so the stall is not reproduced or explained.
+
+After the fog fix the three `12519 ULUS10020` dumps are 2 exact and 1 close on the console.
 
 ### Checks after consolidation
 
@@ -204,11 +228,9 @@ accepted all of the following, and a console did not:
 
 | Platform | Probe(s) | Result and status |
 |---|---|---|
-| Vita3K 4691 | `pixel-14`, `pixel-15` | CRC mismatch; unresolved shader/compiler or GE behaviour difference. |
-| Physical Vita | `coverage-6`, `coverage-7`, `coverage-9`, `coverage-10`, `coverage-11`, `pixel-14`, `pixel-15` | CRC mismatch; each was returned with `rc=0`, so these are pixel differences rather than refused lists. Their hardware causes remain unresolved. |
+| Vita3K 4691 and physical Vita | `pixel-14`, `pixel-15` | CRC mismatch with `rc=0`; unresolved. The five `coverage` probes that differed on the console now match. |
 
-The host GE tests pass 58/58, but that does not establish exact CRC parity for
-these seven hardware cases. Expected CRCs were left unchanged.
+Expected CRCs were left unchanged.
 
 ### The earlier 39-recording smoke test
 
