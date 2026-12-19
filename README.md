@@ -152,7 +152,7 @@ In summary:
 
 - **Vita3K (Vulkan):** the built-in suite passes 284/284 (142 fixtures at both resolutions), and
   external PSP exact-colour probes match 105 of 107 CRCs, in official build 4691 (`8041ef142`). The
-  synchronized depth-capture milestone yielded 276 exact, 711 close, 146 wrong, 5 refused, and 28 without
+  latest complete run yielded 283 exact, 717 close, 133 wrong, 5 refused, and 28 without
   colour references out of 1,166 dumps. One batch timeout recovered in isolation. See
   [docs/validation.md](docs/validation.md) for tested revisions and remaining differences.
 - **Host:** the GE tests pass 61/61.

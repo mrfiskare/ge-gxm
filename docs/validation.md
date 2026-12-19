@@ -67,6 +67,14 @@ The before/after colour totals are:
 | Handoff after its small fixes | 145 | 210 | 632 | 149 | 8 | 22 |
 | Consolidated baseline | 273 | 709 | 148 | 5 | 3 | 28 |
 | Synchronized VRAM depth-capture milestone | 276 | 711 | 146 | 5 | 0 | 28 |
+| Aligned texture pitch and fixed fractional LOD (`74c9e6d`) | 283 | 717 | 133 | 5 | 0 | 28 |
+
+The latest complete corpus run used Git tree `464970b5d6bf62d1b4b4fd2a138c070af557297b`
+and VPK SHA-256 `a92d906c487aee653ac4dbe2b4dc699aa918b9b0703bb1b9258d7a837fbf1b`.
+It passed 1,000 colour comparisons and 995 depth comparisons; 892 dumps passed both.
+Thirteen prior wrong colour outcomes became passes, with no pass-to-fail transition
+and no depth outcome changes relative to the preceding full run. Rock Band Unplugged
+timed out in a batch once and completed alone; the timeout is recorded separately.
 
 The depth-capture milestone used Git tree `515429be392df62a4b33428b949f57c4756eefe3`
 and VPK SHA-256 `695729d8d74a8a8eea0372624caf1173bd6acbdcb265b4fbb8979cfd25a75a0e`.
