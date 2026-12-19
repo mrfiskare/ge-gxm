@@ -69,10 +69,10 @@ impl Layout {
 #[repr(C)]
 #[derive(Clone,Copy)]
 pub struct Buffers {
-    reserve: extern "C" fn(*mut c_void, *const Surface) -> i32,
-    store: extern "C" fn(*mut c_void, *const Surface, u32, u32, *mut *const u32, *mut u32) -> i32,
-    forget: extern "C" fn(*mut c_void, *const Surface),
-    depth: Option<extern "C" fn(*mut c_void, *const Surface, u32, *mut *const u32, *mut u32) -> i32>,
+    pub(crate) reserve: extern "C" fn(*mut c_void, *const Surface) -> i32,
+    pub(crate) store: extern "C" fn(*mut c_void, *const Surface, u32, u32, *mut *const u32, *mut u32) -> i32,
+    pub(crate) forget: extern "C" fn(*mut c_void, *const Surface),
+    pub(crate) depth: Option<extern "C" fn(*mut c_void, *const Surface, u32, *mut *const u32, *mut u32) -> i32>,
 }
 
 /// The callbacks one submission came with.
@@ -330,19 +330,21 @@ impl Vram {
         let (epoch, known) = deep.known;
         if epoch == self.epoch && holds(&known, &rect) { return Ok(()) }
         let (base, pitch) = (target.depth & (VRAM-1), target.depth_stride*2);
-        for y in rect[1]..rect[3] {
+        let runs = || (rect[1]..rect[3]).flat_map(move |y| {
             let from = base + y*pitch + rect[0]*2;
-            for at in (from & !(Layout::RUN-1)..base + y*pitch + (rect[2]*2).min(pitch)).step_by(Layout::RUN as usize) {
-                let at = layout.stored(at & (VRAM-1));
-                let (run, block) = ((at/Layout::RUN) as usize, (at/BLOCK) as usize);
-                if self.owner[block] != 0 {
-                    self.clean(host, 0x0400_0000 + block as u32*BLOCK, BLOCK)?;
-                    self.owner[block] = 0;
-                    self.epoch = self.epoch.wrapping_add(1);
-                }
-                self.sunk[run] = index as u8+1;
-            }
+            (from & !(Layout::RUN-1)..base + y*pitch + (rect[2]*2).min(pitch)).step_by(Layout::RUN as usize)
+                .map(move |at| layout.stored(at & (VRAM-1)))
+        });
+        // Pixels that lie there go back to memory first, all at once: each
+        // time is a wait for the GPU and a copy of their buffer.
+        let (low, high) = runs().filter(|at| self.owner[(at/BLOCK) as usize] != 0)
+            .fold((u32::MAX, 0), |(low,high),at| (low.min(at/BLOCK), high.max(at/BLOCK+1)));
+        if low < high {
+            self.clean(host, 0x0400_0000 + low*BLOCK, (high-low)*BLOCK)?;
+            for at in runs() { self.owner[(at/BLOCK) as usize] = 0; }
+            self.epoch = self.epoch.wrapping_add(1);
         }
+        for at in runs() { self.sunk[(at/Layout::RUN) as usize] = index as u8+1; }
         let known = if epoch == self.epoch && known[0]==rect[0] && known[2]==rect[2] && rect[1] <= known[3] && known[1] <= rect[3]
             { [rect[0], known[1].min(rect[1]), rect[2], known[3].max(rect[3])] } else { rect };
         self.deep[index].known = (self.epoch, known);
@@ -744,6 +746,16 @@ mod tests {
         // 0xf808 is red 8, green 0, blue 31 and 0x8010 red 16, green 0, blue 16.
         assert_eq!((screen.word(0x100000), screen.word(0x100004)), (0xffff_0042, 0xff84_0084));
     }
+    #[test]
+    fn what_is_drawn_from_a_texture_over_its_own_buffer_is_kept() {
+        let mut screen = Screen::new();
+        // The texture's rows reach past the ones drawn, so fetching it writes
+        // back the very blocks the draw goes to. Two strips to a block.
+        show(List::new().buffer(0x10000, 512, 3).rect([0,0,64,32], 0x8010_f808)
+            .texture([0,32,16,64], 0x0401_0000, 1024, 0, 0x909)
+            .texture([16,32,32,64], 0x0401_0000, 1024, 0, 0x909), &mut screen);
+        for x in [0, 16] { assert_eq!((screen.word(0x20000+x*4), screen.word(0x20004+x*4)), (0xffff_0042, 0xff84_0084), "strip at {x}"); }
+    }
     /// The layouts recorded on a PSP (edramswizzle.expected, and its checks of
     /// the second mirror under every translation).
     #[test]
@@ -821,6 +833,43 @@ mod tests {
             unsafe { ge_sync(ge, 0x0410_0000, 0x10000, 0, Some(read), Some(write), &CALLS, screen.user()); ge_destroy(ge); }
             assert_eq!([0x100000, 0x100000+1024*16].map(|at| screen.half(at)), [0x1234,0x4321]);
         }
+    }
+    /// Depth drawn over a buffer's pixels has them written back once, not
+    /// once for every block: each time is a wait for the GPU.
+    #[test]
+    fn depth_over_a_buffer_writes_it_back_once() {
+        let mut screen = Screen::new();
+        let ge = ge_create();
+        let mut list = List::new();
+        list.buffer(0x20000, 512, 3).rect([0,0,480,200], 0xff123456);
+        list.words.extend([0x9e020000, 0x9f000200, 0xd6000000, 0xd700ffff]);
+        list.buffer(0x100000, 512, 3).words.push(0xd3000401);
+        list.rect([0,0,480,64], 0);
+        list.words.push(0xd3000000);
+        list.run(&mut screen, ge);
+        assert_eq!(screen.stores, 1);
+        unsafe { ge_destroy(ge); }
+    }
+    /// A mesh that samples the buffer it draws into, and memory past it,
+    /// reads it once however many batches it is drawn in; the next one reads
+    /// what it drew.
+    #[test]
+    fn a_primitive_samples_memory_as_it_was() {
+        let mut screen = Screen::new();
+        let ge = ge_create();
+        let mut list = List::new();
+        list.buffer(0x10000, 256, 3).rect([0,0,256,272], 0xff0000ff);
+        for _ in 0..2 {
+            list.texture([0,0,1,1], 0x0401_0000, 256, 3, 0x908);
+            list.words.pop();
+            let at = list.data.len()-8;
+            list.data.truncate(at);
+            for i in 0..200u32 { list.data.extend([250<<16, !0, i, 0, 1 | 300<<16, !0, (i+1) | 1<<16, 0]); }
+            list.words.push(0x0406_0000 | 400);
+        }
+        list.run(&mut screen, ge);
+        assert_eq!(screen.stores, 2);
+        unsafe { ge_destroy(ge); }
     }
     /// A buffer drawn over a depth buffer starts with its values, as on a PSP.
     #[test]

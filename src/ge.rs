@@ -105,7 +105,7 @@ struct Textures {
 /// as one call runs the list, until the list flushes the texture cache, loads
 /// a palette or copies a block.
 #[derive(Clone,Copy)]
-struct Decoded { registers: [u32;29], declared: (u32,u32), result: (u32,u32,u32,*const u8), sources: ([(u32,u32);8],usize) }
+struct Decoded { primitive: u32, registers: [u32;29], declared: (u32,u32), result: (u32,u32,u32,*const u8), sources: ([(u32,u32);8],usize) }
 impl Decoded {
     fn registers(ge: &GeState) -> [u32;29] {
         core::array::from_fn(|i| ge.used(match i { 0..=7 => 0xa0+i, 8..=15 => 0xa8+i-8, 16..=23 => 0xb8+i-16,
@@ -164,14 +164,16 @@ impl Textures {
         let registers = Decoded::registers(ge);
         if let Some(last) = &self.last {
             let (sources, count) = &last.sources;
-            if last.registers == registers && !sources[..*count].iter().any(|&(at,len)| vram.newer(at,len)) {
+            // What a primitive has drawn itself does not reach the texels it
+            // samples, in memory no more than in a buffer (gxm.c).
+            if last.registers == registers && (last.primitive == self.primitive || !sources[..*count].iter().any(|&(at,len)| vram.newer(at,len))) {
                 self.declared = last.declared;
                 return Ok(last.result);
             }
         }
         (self.last, self.sources.1) = (None, 0);
         let result = self.decode_again(ge, vram, host)?;
-        self.last = Some(Decoded { registers, declared: self.declared, result, sources: self.sources });
+        self.last = Some(Decoded { primitive: self.primitive, registers, declared: self.declared, result, sources: self.sources });
         Ok(result)
     }
     fn decode_again(&mut self, ge: &GeState, vram: &mut Vram, host: &Host) -> Result<(u32,u32,u32,*const u8),i32> {
@@ -444,23 +446,12 @@ impl PspMemory for Memory {
 /// `shown` is the address itself, whose mirror may shuffle what it shows.
 struct Side { origin: u32, offset: u32, pitch: u32, span: u32, wrap: bool, shown: u32 }
 
-/// The drawn buffer a texture is, when its texels are that buffer's pixels as
-/// they are: the buffer, the row and column the texture starts at, and its
-/// size, clamped to what the buffer holds. The backend then samples the buffer
-/// itself. Any other texture, one that reads the same bytes in another format
-/// or at another stride included, is read from guest memory, which holds what
-/// the GE drew by then (vram.rs).
 /// Where a mip level's palette starts in the one that is loaded, in words.
 /// With a palette for each level (TEXTURE_MODE bit 8) the level goes above the
 /// index's own bits, as far as the palette reaches: past the sixteen of a
 /// 4-bit index, and for an 8-bit one only into the second half of 512 16-bit
 /// colours. Every other combination comes back to the start (PPSSPP
 /// FuncId.cpp, from gpu/probe exp90).
-/// The least 1/w whose logarithm, the way the GE takes it, is at least this:
-/// nearer than that its level is above 0 and the texture minified.
-fn minified_below(base: i32) -> f32 {
-    f32::from_bits(((base + 127*16).clamp(0, 255*16) as u32) << 19)
-}
 fn level_palette(ge: &GeState, desc: &nativeres_core::frame::TextureDescriptor, level: usize) -> usize {
     if ge.used(0xc2)&0x100 == 0 { return 0 }
     match (desc.format, desc.clut_format&3) {
@@ -471,6 +462,18 @@ fn level_palette(ge: &GeState, desc: &nativeres_core::frame::TextureDescriptor, 
     }
 }
 
+/// The least 1/w whose logarithm, the way the GE takes it, is at least this:
+/// nearer than that its level is above 0 and the texture minified.
+fn minified_below(base: i32) -> f32 {
+    f32::from_bits(((base + 127*16).clamp(0, 255*16) as u32) << 19)
+}
+
+/// The drawn buffer a texture is, when its texels are that buffer's pixels as
+/// they are: the buffer, the row and column the texture starts at, and its
+/// size, clamped to what the buffer holds. The backend then samples the buffer
+/// itself. Any other texture, one that reads the same bytes in another format
+/// or at another stride included, is read from guest memory, which holds what
+/// the GE drew by then (vram.rs).
 fn frame_texture(ge: &GeState, vram: &Vram) -> Option<(usize,Surface,u32,u32,u32,u32)> {
     // Swizzled texels and smaller levels are read from memory.
     if ge.used(0xc2)&1 != 0 || ge.used(0xc2)>>16 != 0 && ge.used(0xc6)&4 != 0 { return None }
@@ -1464,8 +1467,6 @@ impl Visitor<'_> {
         let level_offset=((ge.used(0xc8)>>16) & 0xff) as u8 as i8 as i32;
         let (vram, host, textures) = (&mut *self.vram, self.host, &mut *self.textures);
         let mut submit = |v: &[Vertex], sprite: Option<([[f32;4];6],f32)>| -> Result<(), i32> {
-            // The part of the buffer these can reach takes memory's newest
-            // bytes first and is the buffer's own from then on.
             let mut reach = [f32::MAX,f32::MAX,f32::MIN,f32::MIN];
             for v in v {
                 reach = [reach[0].min(v.x),reach[1].min(v.y),reach[2].max(v.x),reach[3].max(v.y)];
@@ -1473,10 +1474,6 @@ impl Visitor<'_> {
             let reach = [(reach[0] as i32).max(left as i32),(reach[1] as i32).max(top as i32),
                 ((ge_math::floor(reach[2]) as i32).saturating_add(1)).min(right as i32+1),((ge_math::floor(reach[3]) as i32).saturating_add(1)).min(bottom as i32+1)];
             if reach[0]>=reach[2] || reach[1]>=reach[3] { return Ok(()) }
-            vram.claim(&host,into,reach.map(|v| v as u32),true)?;
-            if raster.depth_write!=0 && (raster.depth_test!=0 || raster.clear!=0) {
-                vram.claim_depth(&host,&raster.target,reach.map(|v| v as u32))?;
-            }
             // Past the buffer's last row or column the texture goes on with
             // whatever memory holds there, another buffer included.
             let frame_source = frame_source.filter(|&(_,_,_,w,h)| {
@@ -1512,6 +1509,14 @@ impl Visitor<'_> {
                         }
                     }
                 }
+            }
+            // The part of the buffer these can reach takes memory's newest
+            // bytes first and is the buffer's own from then on. Only once the
+            // texture has been read: one that overlaps the buffer writes it
+            // back, and memory would pass for newer than what is drawn next.
+            vram.claim(&host,into,reach.map(|v| v as u32),true)?;
+            if raster.depth_write!=0 && (raster.depth_test!=0 || raster.clear!=0) {
+                vram.claim_depth(&host,&raster.target,reach.map(|v| v as u32))?;
             }
             if textured {
                 // The GE reads texture coordinates off a fixed-point plane
@@ -3057,17 +3062,47 @@ mod tests {
     #[test]
     fn replay_dumps() {
         use std::io::{Read as _, Seek as _, SeekFrom};
-        struct Replay { memory: Vec<u8>, vram: Vec<u8>, draws: u32 }
+        struct Replay { memory: Vec<u8>, vram: Vec<u8>, draws: u32, trace: (u32,u32), at: Option<(f32,f32)>, calls: [u32;4], blank: Vec<u32> }
         extern "C" fn read(p: *mut c_void, address: u32, n: u32) -> *const u8 { write(p, address, n) }
         extern "C" fn write(p: *mut c_void, address: u32, n: u32) -> *mut u8 {
             let r = unsafe { &mut *p.cast::<Replay>() };
             let (from, at) = if address >= 0x0800_0000 { (&mut r.memory, address-0x0800_0000) } else { (&mut r.vram, address & 0x1f_ffff) };
             from.get_mut(at as usize..(at+n) as usize).map_or(core::ptr::null_mut(), |s| s.as_mut_ptr())
         }
-        extern "C" fn draw(p: *mut c_void, _: *const Vertex, _: u32, _: *const Raster) -> i32 {
-            unsafe { (*p.cast::<Replay>()).draws += 1; }
+        // TRACE=first-last prints those draws.
+        extern "C" fn draw(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+            let (replay, r) = unsafe { (&mut *p.cast::<Replay>(), &*r) };
+            replay.draws += 1;
+            if replay.trace.0 <= replay.draws && replay.draws <= replay.trace.1 {
+                let v = unsafe { slice::from_raw_parts(v, n as usize) };
+                // AT=x,y keeps the draws with a triangle over that point.
+                let covers = |(x, y): (f32, f32)| v.chunks_exact(3).any(|t| {
+                    let side = |a: &Vertex, b: &Vertex| (b.x-a.x)*(y-a.y) - (b.y-a.y)*(x-a.x);
+                    let s = [side(&t[0],&t[1]), side(&t[1],&t[2]), side(&t[2],&t[0])];
+                    s.iter().all(|s| *s >= 0.0) || s.iter().all(|s| *s <= 0.0)
+                });
+                if replay.at.is_some_and(|at| !covers(at)) { return 0 }
+                println!("DRAW {} n={n} prim={} shader={} to={:x}/{}f{} from={:x}+{},{} {}x{} blend={}:{:x} write={} clear={} read={} scissor={:?} depth={}{}{} func={:x} alpha={:?} stencil={:?} uv={:?} lod={:?} mode={:?} v={:?}", replay.draws, r.primitive, r.shader,
+                    r.target.address, r.target.stride, r.target.format, r.source.address, r.source_column, r.source_row, r.texture_width, r.texture_height,
+                    r.blend, r.equation, r.color_write, r.clear, r.frame_read, r.scissor, r.depth_test, r.depth_func, r.depth_write, r.texture_func, r.alpha, r.stencil, &r.pixel[19..23], r.pixel[23], r.pixel[1],
+                    v.iter().take(6).map(|v| (v.x, v.y, v.z, v.u, v.v, v.rgba)).collect::<Vec<_>>());
+            }
             0
         }
+        // A backend whose buffers are blank, to count what is asked of it.
+        extern "C" fn reserve(p: *mut c_void, _: *const Surface) -> i32 { unsafe { (*p.cast::<Replay>()).calls[0] += 1; } 0 }
+        extern "C" fn store(p: *mut c_void, _: *const Surface, _: u32, _: u32, pixels: *mut *const u32, across: *mut u32) -> i32 {
+            unsafe { let r = &mut *p.cast::<Replay>(); r.calls[1] += 1; *pixels = r.blank.as_ptr(); *across = 1024; }
+            0
+        }
+        extern "C" fn forget(p: *mut c_void, _: *const Surface) { unsafe { (*p.cast::<Replay>()).calls[2] += 1; } }
+        extern "C" fn depth(p: *mut c_void, _: *const Surface, rows: u32, values: *mut *const u32, across: *mut u32) -> i32 {
+            unsafe { let r = &mut *p.cast::<Replay>(); r.calls[3] += 1; *values = r.blank.as_ptr(); *across = 1024; }
+            rows as i32
+        }
+        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: Some(depth) };
+        let trace = std::env::var("TRACE").ok().and_then(|t| t.split_once('-').map(|(a,b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((1,0));
+        let at = std::env::var("AT").ok().and_then(|t| t.split_once(',').map(|(a,b)| (a.parse().unwrap(), b.parse().unwrap())));
         let Ok(path) = std::env::var("DUMPS") else { return };
         let mut file = std::fs::File::open(&path).expect("jobs");
         let mut number = 0;
@@ -3077,7 +3112,7 @@ mod tests {
             assert_eq!(&head[..4], b"GEPF");
             let field = |i: usize| u32::from_le_bytes(head[4*i..4*i+4].try_into().unwrap());
             let (memory, words, writes, blobs) = (field(1), field(3), field(4), field(5));
-            let mut r = Replay { memory: vec![0; memory as usize], vram: vec![0; 2<<20], draws: 0 };
+            let mut r = Replay { memory: vec![0; memory as usize], vram: vec![0; 2<<20], draws: 0, trace, at, calls: [0;4], blank: vec![0; 1024*1024] };
             file.read_exact(&mut r.memory).unwrap();
             let mut table = vec![0u8; writes as usize*24];
             file.read_exact(&mut table).unwrap();
@@ -3095,7 +3130,7 @@ mod tests {
                 if rc < 0 { break }
                 let stall = if entry.is_some() { BASE+4*w(0) } else { 0 };
                 loop {
-                    rc = unsafe { ge_run_memory(&mut ge, stall, 2_000_000, Some(read), Some(write), Some(draw), user) };
+                    rc = unsafe { ge_run_buffers(&mut ge, stall, 2_000_000, Some(read), Some(write), &BUFFERS, Some(draw), user) };
                     if rc != 2 { break }
                 }
                 if entry.is_none() || rc != 1 { break }
@@ -3110,7 +3145,7 @@ mod tests {
                     file.read_exact(out).unwrap();
                 }
             }
-            println!("DUMP {number} rc={rc} fault={:08x} stage={} draws={} dropped={dropped:08x?}", ge.fault, ge.stage, r.draws);
+            println!("DUMP {number} rc={rc} fault={:08x} stage={} draws={} reserved={} stored={} forgotten={} depths={} dropped={dropped:08x?}", ge.fault, ge.stage, r.draws, r.calls[0], r.calls[1], r.calls[2], r.calls[3]);
             file.seek(SeekFrom::Start(blob+u64::from(blobs))).unwrap();
             number += 1;
         }
