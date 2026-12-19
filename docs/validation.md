@@ -15,7 +15,7 @@ profile with a cold shader cache, at a 1x emulator resolution multiplier.
 | PSP exact-colour probes, physical Vita | 100/107 CRC matches; seven mismatches are listed below |
 | PPSSPP framedumps, official Vita3K 4691 | 1,166 outcomes: 273 exact, 709 close, 148 wrong, 5 refused, 3 hung, 28 without colour reference |
 | Framedump depth references, official Vita3K 4691 | 926 exact, 10 within one step, 170 different, 60 not compared |
-| Opcode inventory | 256 rows: 219 implemented, 10 partial, 4 no-op, 2 untested, 21 unknown |
+| Opcode inventory | 256 rows: 220 implemented, 10 partial, 4 no-op, 1 untested, 21 unknown |
 | Physical Vita framedump sample | NOT RUN on this revision |
 
 Baseline package SHA-256: `9da5fc1773b2b0b64fff50b45e925efe1ea09c979cf39a88de81c50960954794`.
@@ -45,6 +45,14 @@ The machine-readable framedump report, pictures, raw logs and device evidence ar
 - `tools/build.sh` now writes a `.build.json` beside the VPK. It identifies the source
   Git tree for clean builds and records the executable and package hashes. Preserve
   both files when moving a tested package.
+- The fixed fractional LOD path samples the two selected levels separately before
+  mixing. On the specialized fixed-LOD build (`74c9e6d`, VPK SHA-256
+  `a92d906c487aee653ac4dbe2b4dc699aa918b9b0703bb1b925b7361bc8801add`), both Vita3K
+  4691 and physical Vita passed all 142 built-in fixtures at each scale. Probes
+  remain 105/107 and 100/107 respectively. The 140-dump affected-family run had
+  23 exact, 80 close, 34 wrong and 3 without colour references; three prior wrong
+  captures became exact. `16131 ULUS10040_0001` was wrong in that batch but close
+  in an isolated replay of the same code; batch-dependent pixels remain under investigation.
 
 ### PPSSPP framedump collection
 
@@ -58,6 +66,16 @@ The before/after colour totals are:
 | Before the handoff's large fix set | 103 | 138 | 673 | 231 | 1 | 20 |
 | Handoff after its small fixes | 145 | 210 | 632 | 149 | 8 | 22 |
 | Consolidated baseline | 273 | 709 | 148 | 5 | 3 | 28 |
+| Synchronized VRAM depth-capture milestone | 276 | 711 | 146 | 5 | 0 | 28 |
+
+The depth-capture milestone used Git tree `515429be392df62a4b33428b949f57c4756eefe3`
+and VPK SHA-256 `695729d8d74a8a8eea0372624caf1173bd6acbdcb265b4fbb8979cfd25a75a0e`.
+It compared 1,109 depth images: 984 exact, 11 within one step and 114 different;
+57 were not compared. No baseline colour or depth pass regressed. Mana Khemia was
+lost once during batch replay and recovered in isolation. All three formerly hung
+jobs also completed together, without retry, in a later eight-case verification
+batch on `026a2db`, with bounded progress logging and buffered reads. In that run
+Call of Duty rendered but failed the colour comparison; its depth was exact.
 
 `exact` is pixel-identical;
 `close` passes the collection's `Tools/image_compare.py` thresholds (tolerance 12, 3×3
@@ -76,7 +94,11 @@ The original palette registers point outside VRAM and RAM; there is no correspon
 Both LittleBigPlanet recordings omit vertices and indices for the failing indexed draw. The converted
 draw reaches an unmapped read at `0x0000029c`; this is not evidence that the game used that original
 address. No palette or vertex data were synthesized and the refusals are retained in the totals.
-The three hangs are `11573 Call Of Duty Road To Victory Lucky Thirteen Mission Graphics`,
+PPSSPP's recorder omits the vertex/index packets when its source address is invalid;
+its software renderer skips invalid draws and zero-fills invalid CLUT inputs. Those
+fallbacks can produce output from an incomplete recording but cannot recover the
+missing bytes.
+The three baseline hangs were `11573 Call Of Duty Road To Victory Lucky Thirteen Mission Graphics`,
 `12858 Mana Khemia 2 Background Disappear During Conversation on Vulkan_3`, and
 `ULUS10092_0001 SpongeBob The Yellow Avenger`. Each reached `JOB 0` but did not complete before
 the 90-second stall timeout, including its isolated retry in the baseline. All three
@@ -84,11 +106,14 @@ completed the display list in a host front end with a mock backend. A subsequent
 Vita3K run with write/stall checkpoints completed Mana Khemia in approximately 168 seconds
 of guest render time, without a 90-second lapse in progress. This demonstrates that the
 original timeout does not establish a deadlock for that case; it is not a passing batch result.
-Call of Duty still stopped inside a GXM submission, before the next write checkpoint.
+Call of Duty initially stopped inside a GXM submission, before the next write checkpoint.
+It completed in the later batch and in an isolated run with GXM fence tracing;
+the initial stall could not be reproduced reliably enough to identify a specific fence.
 SpongeBob continued making progress through a stream of 45,674 memory-write descriptors,
 but did not complete before the diagnostic run's overall deadline. An additional replay-only
-change buffers reads of the descriptors and payloads; its effect on that workload has not yet
-been measured.
+change buffers reads of the descriptors and payloads. In the later batch SpongeBob finished
+in approximately 69 seconds of guest render time, and Mana Khemia in approximately 98 seconds.
+Both were exact in colour and depth.
 
 Grouping the wrong outcomes by collection issue/game family (a useful ranking, not proof of a shared
 cause), the largest groups are: issue 16131 "Software renderer issues" (17 dumps), issue 20002
@@ -100,8 +125,11 @@ differences. Several 16131 captures have the same error in PPSSPP software and g
 have software matching the PSP, so they still need separate investigation. These families have not
 all been attributed to a demonstrated GE rule; this project is not fully compatible. Of 1,111
 available PSP depth references, 1,106 were compared and 170 differ by more than one 16-bit step.
-824 dumps pass both colour and depth criteria. Against the original baseline, the `12044 ULES01350_0002`
-capture regressed from close to wrong.
+824 dumps in the consolidated baseline pass both colour and depth criteria. The
+`12044 ULES01350_0002` capture had regressed from close to wrong. It is now exact on
+Vita3K with the texture row pitch fix: a buffer width word with bit 11 set and no
+lower pitch bits wraps to zero and selects the minimum 16-byte row, not the full
+logical texture width. The companion `_0001` capture also changed from wrong to exact.
 
 To repeat the full run on Windows after building:
 

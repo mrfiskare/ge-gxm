@@ -51,7 +51,7 @@ groups = [
     ('implemented', 'Blending with every equation, factor and fixed colour', (33,223,224,225)),
     ('implemented', 'Stencil test and all its operations', (36,220,221)),
     ('implemented', 'Fog, dither, alpha and colour tests, logic operations', (31,32,34,39,40,205,206,207,216,217,218,219,226,227,228,229,230)),
-    ('untested', 'Line antialiasing', (37,)),
+    ('implemented', 'Line alpha follows fractional pixel coverage; centred and off-centre horizontal lines tested on host', (37,)),
     ('implemented', 'Vertices given as registers, with the state their first command asks for', (240,241,242,243,244,246,247)),
     ('partial', 'The third coordinate, fog and second colour of such vertices, which no recording sets', (245,248,249)),
     ('implemented', 'Drops cached texture data; exercised by the host texture cache regression', (203,)),

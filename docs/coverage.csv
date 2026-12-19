@@ -36,7 +36,7 @@ opcode,ppsspp_name,implementation,scope
 22,ALPHATESTENABLE,implemented,"Fog, dither, alpha and colour tests, logic operations"
 23,ZTESTENABLE,implemented,"Clear mode, depth test and write, colour and alpha masks"
 24,STENCILTESTENABLE,implemented,Stencil test and all its operations
-25,ANTIALIASENABLE,untested,Line antialiasing
+25,ANTIALIASENABLE,implemented,Line alpha follows fractional pixel coverage; centred and off-centre horizontal lines tested on host
 26,PATCHCULLENABLE,no-op,"Patch culling: frames that set it match a PSP without it, and PPSSPP ignores it"
 27,COLORTESTENABLE,implemented,"Fog, dither, alpha and colour tests, logic operations"
 28,LOGICOPENABLE,implemented,"Fog, dither, alpha and colour tests, logic operations"

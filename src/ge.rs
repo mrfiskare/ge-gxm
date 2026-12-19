@@ -2371,6 +2371,21 @@ mod tests {
         assert_eq!((left,right), (64.0,129.0));
     }
 
+    #[test]
+    fn antialiased_lines_replace_vertex_alpha_with_pixel_coverage() {
+        for (y, expected_alpha) in [(12.5f32, 128), (12.25f32, 64)] {
+            let mut r = Rig::new();
+            let words = [0x1008_0000, 0x0100_1000, 0x1280_019c, 0x2500_0001,
+                0x1604_3ddf, 0x9d00_0200, 0xd200_0003, 0xd504_3ddf,
+                0x0401_0002, 0x0f00_0000, 0x0c00_0000];
+            r.words(4096, &[0x2512_3456, 8.0f32.to_bits(), y.to_bits(), 0,
+                0x2512_3456, 16.0f32.to_bits(), y.to_bits(), 0]);
+            play(&mut r, &words);
+            assert_eq!(r.draws.len(), 8*6);
+            assert!(r.draws.iter().all(|v| v.rgba == (expected_alpha<<24)|0x123456));
+        }
+    }
+
     /// The GE draws a sprite whose corners differ in fog as two halves, each
     /// with the other corner's.
     #[test]
