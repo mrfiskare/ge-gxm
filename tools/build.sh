@@ -24,7 +24,7 @@ mkdir -p build/vita
 python3 tools/shaders.py .deps/nativeres/vita/shaders build/vita/shader_bytes.h
 arm-vita-eabi-gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Ibuild/vita -c src/gxm.c -o build/vita/gxm.o
 arm-vita-eabi-gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -c src/surfaces.c -o build/vita/surfaces.o
-arm-vita-eabi-ar rcs build/vita/libgegxm.a build/vita/gxm.o build/vita/surfaces.o
+arm-vita-eabi-ar rcsD build/vita/libgegxm.a build/vita/gxm.o build/vita/surfaces.o
 arm-vita-eabi-gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude app/main.c app/gpu.c -Wl,-q -o build/vita/gecheck.elf \
     build/vita/libgegxm.a "build/rust/$target/release/libgefront.a" \
     -lSceGxm_stub -lSceDisplay_stub -lSceCtrl_stub -lSceLibKernel_stub -lSceSysmem_stub -lSceKernelThreadMgr_stub -lSceIofilemgr_stub -lm

@@ -230,6 +230,11 @@ class Run:
         if not found:
             sys.exit('replay_vita3k.py did not run:\n' + text[-2000:])
         evidence = Path(found[1].strip())
+        # A rebuild between batches must not mix two binaries in one journal.
+        # Use the digest recorded by the replay, before accepting any results.
+        identity = evidence/'vpk.sha256'
+        if not identity.is_file() or identity.read_text(encoding='ascii').strip() != self.about['package']:
+            sys.exit(f'VPK changed during the corpus run; batch not recorded: {evidence}')
         pixels = evidence/'guest.pixels'
         log = (evidence/'guest.log').read_text(errors='replace') if (evidence/'guest.log').is_file() else ''
         done, unfinished = parse(log, pixels.read_bytes() if pixels.is_file() else b'', [name for name, _, _ in jobs])
