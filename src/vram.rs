@@ -42,7 +42,7 @@ impl Layout {
         let bits = translation.ilog2()-5;
         Self { turned: if wide {translation-32} else {0}, by: bits-1, flipped: translation<<3 | 0x40 }
     }
-    const fn stored(&self, offset: u32) -> u32 {
+    pub(crate) const fn stored(&self, offset: u32) -> u32 {
         let turned = offset & self.turned;
         ((offset & !self.turned) | (turned<<1 | turned>>self.by) & self.turned) ^ self.flipped
     }
@@ -53,7 +53,7 @@ impl Layout {
         (at & !self.turned) | (turned>>1 | turned<<self.by) & self.turned
     }
     /// The runs of these bytes: where each is and how long.
-    fn runs(self, address: u32, bytes: u32) -> impl Iterator<Item=(u32,u32)> {
+    pub(crate) fn runs(self, address: u32, bytes: u32) -> impl Iterator<Item=(u32,u32)> {
         let start = address & (VRAM-1);
         let mut done = 0;
         core::iter::from_fn(move || {
@@ -625,6 +625,23 @@ impl Vram {
         let bytes = bytes.min(VRAM);
         let drawn = |range: core::ops::Range<usize>| self.deeper(range.clone()) || self.owner[range].iter().any(|o| o & NEWER != 0);
         drawn(Self::blocks(offset, bytes)) || offset+bytes > VRAM && drawn(Self::blocks(0, offset+bytes-VRAM))
+    }
+
+    /// Whether a contiguous byte span at a (possibly mirrored) VRAM address
+    /// maps any byte into the physical VRAM range `[target_lo, target_hi)`.
+    pub(crate) fn overlaps_physical_with(layout: Option<Layout>, address: u32, bytes: u32, target_lo: u32, target_hi: u32) -> bool {
+        if address & 0x3f80_0000 != 0x0400_0000 || bytes == 0 || target_lo >= target_hi { return false }
+        if let Some(layout) = layout {
+            return layout.runs(address, bytes).any(|(at, size)| {
+                let off = at & (VRAM-1);
+                off < target_hi && off + size > target_lo
+            });
+        }
+        let offset = address & (VRAM-1);
+        let bytes = bytes.min(VRAM);
+        let end = offset + bytes;
+        if offset < target_hi && end.min(VRAM) > target_lo { return true }
+        end > VRAM && end - VRAM > target_lo
     }
 
     fn each_part(&mut self, address: u32, bytes: u32,

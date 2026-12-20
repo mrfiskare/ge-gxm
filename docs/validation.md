@@ -74,6 +74,101 @@ physical Vita (`eboot.bin` SHA-256
 
 The complete 1,166-dump corpus and the 107 exact-colour probes were not rerun for this change.
 
+## Depth-mirror sprite feedback investigation (candidate on `9d059b0`)
+
+In [PPSSPP issue #20002](https://github.com/hrydgard/ppsspp/issues/20002), the first
+smoke downsample in `_0001` (draw 10698) samples RGB565 through `0x04710000` while
+drawing to `0x04154000`. The last output row reads past the 272-row depth buffer.
+With EDRAM translation `0x400`, those reads map into rows the sprite has already
+written in its own colour target. A texture decoded before the sprite starts sees
+old bytes there. This is a read-after-write problem; no change to depth swizzling
+or the depth comparison is needed to reproduce it. The separate bloom path also
+samples its own colour target: to model the PSP's lazy 8-row texture-cache fills,
+the candidate copies newly sampled bands without refreshing previously cached rows.
+GXM's region clip works on 32×32 tiles, so the copy geometry must cover the
+exact rows rather than clipping a full-target quad to an 8-row band.
+
+The table compares the recorded baseline against the candidate on official Vita3K
+4691 (`8041ef142`), using the original PSP references and thresholds. PPSSPPHeadless
+`de65557` was replayed independently with the software renderer for the comparison.
+
+| Capture | Vita3K differing pixels, before → candidate | Failing blocks, before → candidate | Candidate colour (Vita3K / Vita) | PPSSPP software differing pixels |
+|---|---:|---:|---|---:|
+| `_0001` | 12,126 → 7,748 | 17 → 0 | close / close | 4,746 |
+| `_0002` | 12,221 → 3,479 | 17 → 0 | close / close | 9,627 |
+| `_0003` | 11,774 → 4,790 | 46 → 1 | wrong / wrong | 8,045 |
+| `_0004` | 15,426 → 3,801 | 29 → 0 | close / close | 13,664 |
+| `_0005` | 11,666 → 6,808 | 9 → 0 | close / close | 7,055 |
+| `_0006` | 21,202 → 11,297 | 40 → 52 | wrong / wrong | 22,654 |
+
+- **Host:** 72/72 Rust tests and 6/6 Python tests; Vita target builds. Two new
+  synthetic fixtures exercise feedback through the fourth mirror and across cache bands.
+- **Vita3K 4691:** 296/296 built-in cases at 480×272 and 960×544; 105/107 PSP
+  probe CRCs (the same `pixel-14` and `pixel-15` mismatches). Smoke depth remains
+  exact in all six captures. In the 13-dump depth group and eight additional
+  neighbouring replays, previously passing classifications stayed passing.
+  `NPUG98755_0001` improved from 10,199 to 6,166 differing colour pixels and stayed
+  `close` with exact depth. Six other mirror cases had unchanged colour and depth
+  statistics, as did `11573`.
+- **Physical Vita:** 296/296 built-in cases at both scales; 105/107 PSP probe CRCs
+  with the same two mismatches. All six smoke dumps returned successfully and had
+  the same colour classifications as Vita3K. Their depth comparisons differed by
+  2–9 pixels per capture; `_0001` still differed at five pixels. The suite-only run
+  ended with `DONE rc=0 cleanup=0`. VitaCompanion 1.12 was loaded; firmware and
+  clocks were not measured. Candidate `eboot.bin` SHA-256:
+  `f75dbd471f38ad1ec161dbfcc68ecf04cb809a6f585468098787ce4c78968bd3`.
+
+The candidate has not cleared the smoke group. In `_0006`, 1,613 of the 1,622
+final pixels exceeding the colour tolerance already have their final RGB at draw
+8020, the bloom composite before the mirrored draw at 8027. PPSSPP software and
+ge-gxm agree to within 12 per channel at every pixel immediately before bloom
+(draw 7983), but diverge during bloom. Using the unchanged comparator, all 40
+previously failing 8×8 blocks clear, but 52 different blocks fail (in block rows
+12–28 and columns 0–12, zero-based). In those 52 blocks the average signed red
+error shifts from −1.37 to +12.03. Removing many small differences therefore
+reduces the differing-pixel count and mean error (0.258 → 0.175), while a more
+localized, coherent red error triggers more block failures. This is a residual
+regression, not a threshold change. Draws 7997–8004 include point-sampled
+in-place shifts of the RGB5551 blur target before the bilinear upsample chain.
+That localizes an investigation path, but does not yet identify which cache
+fills or blend inputs differ from the PSP. In `_0003`, the 13 pixels over tolerance
+are present after the smoke composite at draw 10284, but not at the earlier
+checkpoints. The collection supplies final PSP captures; the next useful hardware
+reference is a native PSP prefix replay of the intermediate bloom targets in `_0006` and the mask in
+`_0003`. No PSPLink target was available for that replay. With PSPLink available,
+use `pspautotests/utils/ppdmp-playback/run.py --end=N --display=ADDR,STRIDE,FMT`:
+
+| Capture | Draw N | Display override | Checkpoint |
+|---|---:|---|---|
+| `_0006` | 7983, 8020 | `04088000,512,3` | Main buffer before and after bloom |
+| `_0006` | 7996, 8004 | `0416c000,64,1` | 64-wide target before and after self-sampled blur |
+| `_0003` | 10274, 10283 | `04154000,256,0` | Mirrored downsample and finished smoke mask |
+| `_0003` | 10284 | `04000000,512,3` | Smoke composite |
+
+The full-corpus totals above remain the verified baseline; the targeted runs are
+not a full-corpus result. The subsequent bounded variant restricts the intra-sprite
+split to through-mode point sampling, caps the band loop at the declared texture
+height, and limits the mirrored overlap scan to the scissor. The band cache is a
+row-level approximation; filtering across a band seam, horizontal cache-line
+ordering, and arbitrary intra-triangle feedback are not established PSP rules.
+
+### Next compatibility targets
+
+The baseline report groups several superficially different symptoms:
+
+| Cluster | Evidence from the converted draws | Open question |
+|---|---|---|
+| Brave Story (5 wrong) | All five have exact displayed depth and use the same chain of reinterpreted/restrided 8888 buffers. Four name 512-pixel-stride targets at offsets `0x1ff800` and `0x1ffc00`; the front end truncates targets at the physical VRAM boundary. | Establish which wrapped writes are sampled later. PPSSPP #16176's hardware fix for unused or colour-aliased depth is not by itself evidence that this explains the ge-gxm output. |
+| Split/Second (6 wrong, including three under #16131) | Same chain of 4444 → 565 reinterpretations, stride changes and small 8888 reduction targets, all with exact displayed depth. | Check intermediate colour/depth aliasing before attributing the flare to a depth-test error. |
+| Ridge Racer / Ridge Racer 2 | Shared 565 small target near the VRAM boundary and 8888 views; also observed depth differences. | Separate target addressing from precision/coverage. |
+| Remember11 (2 wrong) | Twelve overlapping bilinear through-mode strips sample the 512×512 RGBA8888 view of their own target (draws 194–205), followed by an untextured-in-format sprite. No translated mirror is involved. | Study ordering within each strip and the bilinear footprint. The PPSSPP #20639 workaround proposal to break batching at each PRIM is insufficient evidence for changing ge-gxm, which already assigns separate PRIM identities. |
+| Pursuit Force (2 wrong) | Both have one 8888 target and exact depth. | Isolate the first colour-only divergence; no shared multi-target chain is established. |
+| MLB pitching meter (3 wrong) | 5551 offscreen buffers and alternate depth stride/address; two have different displayed depth. | Separate meter compositing from offscreen depth ownership. |
+| Cars Race-O-Rama (2 wrong) | Shared 4444 offscreen passes, then the same address interpreted as 565 at stride 512 and 8888 at stride 256. Nearly the whole frame differs; displayed depth is exact. | Isolate the first mismatch in the format/stride changes before generalizing to Split/Second. |
+
+These are investigation groups, not confirmed common root causes or proof of
+external limitations.
+
 ## Historical full-run results
 
 Every emulator run below used the official Vita3K build 4691 (`8041ef142`),

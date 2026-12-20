@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "surfaces.h"
 #include "shader_bytes.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -52,7 +53,7 @@ struct GeGxm {
     /* The last copy of a buffer made for draws that sample the buffer they
      * draw into: of which, and the parts of the buffer drawn over since, by
      * the primitive under way and by those before it. */
-    struct { int valid; GeSurface of; uint32_t primitive, cached_flush, row, column, width, height; float drawn[4], now[4]; } aside;
+    struct { int valid, full; GeSurface of; uint32_t primitive, cached_flush, row, column, width, height; uint64_t cached_bands; float drawn[4], now[4]; } aside;
     /* What the context already holds, so a draw sets only what it changes.
      * `held` is 0 before the first draw of a scene: a scene starts with
      * nothing known, and a reserved uniform buffer has to be filled, so the
@@ -266,15 +267,15 @@ static int end(GeGxm *g) {
 }
 
 /* Two triangles over this part of a surface, in PSP pixels. */
-static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
+static int quad_rows(GeGxm *g, unsigned vs, float x, float y0, float y1, float u, float v0, float v1) {
     GeVertex *q = (GeVertex *)(g->arena + g->used);
     static const uint8_t corner[6][2] = {{0,0}, {1,0}, {0,1}, {1,0}, {1,1}, {0,1}};
     if (6*sizeof *q > g->bytes - g->used) return -6;
     g->used += 6*sizeof *q;
     for (unsigned i = 0; i < 6; ++i) {
         float *f = (float *)&q[i];
-        f[0] = x*corner[i][0]; f[1] = y*corner[i][1]; f[2] = 0;
-        if (vs) { f[3] = 1; f[4] = u*corner[i][0]; f[5] = v*corner[i][1]; ((uint32_t *)f)[6] = ~0u; f[7] = f[8] = 1; }
+        f[0] = x*corner[i][0]; f[1] = corner[i][1] ? y1 : y0; f[2] = 0;
+        if (vs) { f[3] = 1; f[4] = u*corner[i][0]; f[5] = corner[i][1] ? v1 : v0; ((uint32_t *)f)[6] = ~0u; f[7] = f[8] = 1; }
         else { ((uint32_t *)f)[3] = ~0u; f[4] = f[5] = f[6] = f[7] = f[8] = 0; }
         ((uint32_t *)f)[9] = 0;
     }
@@ -284,6 +285,9 @@ static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
     if (!rc) rc = sceGxmSetVertexStream(g->ctx, 0, q);
     if (!rc) rc = sceGxmDraw(g->ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g->arena, 6);
     return rc;
+}
+static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
+    return quad_rows(g, vs, x, 0, y, u, 0, v);
 }
 
 /* Opens a scene on a buffer the front end has reserved. */
@@ -341,7 +345,8 @@ static int end_copy(GeGxm *g, unsigned width, unsigned height, int rc) {
 }
 
 /* Draws texels as they are, every channel, over this many PSP pixels. */
-static int copy_quad(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned height, float u, float v) {
+static int copy_quad_rows(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned height, float u, float v,
+                         unsigned row0, unsigned row1) {
     /* ge.rs Raster::load. */
     float pixel[PIXEL][4] = {
         [0] = {width, height, 6, 0}, [1] = {3, 1, 1, 0}, [12] = {0, 0.5f, -1, 0}, [13] = {-0.5f, 255.5f, 1, 255},
@@ -355,7 +360,10 @@ static int copy_quad(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned 
     if (!rc) rc = sceGxmReserveFragmentDefaultUniformBuffer(g->ctx, &f);
     for (unsigned i = 0; i < PIXEL && !rc; ++i)
         if (g->pixel_params[0][i]) rc = sceGxmSetUniformDataF(f, g->pixel_params[0][i], 0, 4, pixel[i]);
-    return rc ? rc : quad(g, 3, width, height, u, v);
+    return rc ? rc : quad_rows(g, 3, width, row0, row1, u, v*row0/height, v*row1/height);
+}
+static int copy_quad(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned height, float u, float v) {
+    return copy_quad_rows(g, t, width, height, u, v, 0, height);
 }
 
 /* The part of its buffer a draw covers: the first column and row, and those
@@ -390,6 +398,42 @@ static void sampled(const GeVertex *v, uint32_t count, const GeRaster *r, float 
         part[j+2] = from[j] + (high + 1 < size[j] ? high + 1 : size[j]);
     }
 }
+/* Which 8-row texture cache bands (relative to source_row) these vertices read. */
+static void sampled_bands(const GeVertex *v, uint32_t count, const GeRaster *r, uint64_t *mask) {
+    if (!r->texture_height) { *mask = ~0ULL; return; }
+    float low = 1e9f, high = -1e9f;
+    int whole = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!(v[i].q > 0)) { whole = 1; break; }
+        float at = (v[i].v / v[i].q) * r->pixel[0][1];
+        if (at < low) low = at;
+        if (at > high) high = at;
+    }
+    if (whole || low < 0.0f || high > (float)r->texture_height) {
+        uint32_t b1 = (r->texture_height - 1) >> 3;
+        if (b1 >= 63) { *mask = ~0ULL; return; }
+        *mask = (1ULL << (b1 + 1)) - 1ULL;
+        return;
+    }
+    /* Bilinear reads neighbor rows; point sampling on an exact 8-row seam
+     * (e.g. [0, 8)) must not pull in the next band before it is written. */
+    uint32_t first_row, last_row;
+    if (r->filter & 0x101) {
+        float lo = low - 0.5f, hi = high + 0.5f;
+        first_row = lo > 0.0f ? (uint32_t)floorf(lo) : 0;
+        last_row = hi > 0.0f ? (uint32_t)floorf(hi) : 0;
+    } else {
+        first_row = low > 0.0f ? (uint32_t)floorf(low) : 0;
+        last_row = high > low + 1e-4f ? (uint32_t)(ceilf(high - 1e-4f) - 1.0f) : first_row;
+    }
+    if (first_row >= r->texture_height) first_row = r->texture_height - 1;
+    if (last_row >= r->texture_height) last_row = r->texture_height - 1;
+    if (last_row < first_row) last_row = first_row;
+    uint32_t b0 = first_row >> 3, b1 = last_row >> 3;
+    if (b0 > 63) b0 = 63;
+    if (b1 > 63) b1 = 63;
+    *mask = (b1 - b0 >= 63) ? ~0ULL : (((1ULL << (b1 - b0 + 1)) - 1ULL) << b0);
+}
 static const float nowhere[4] = {1e9f, 1e9f, -1e9f, -1e9f};
 static void join(float to[4], const float part[4]) {
     for (unsigned j = 0; j < 2; ++j) {
@@ -401,18 +445,23 @@ static int same_buffer(const GeSurface *a, const GeSurface *b) {
     return a->address == b->address && a->stride == b->stride && a->format == b->format;
 }
 
-/* Copies a buffer to where a draw into it can sample it. The GE reads texels
- * as they were before the same primitive covers them; here tiles are finished
- * in an order of their own, and one finished early would be read as it is
- * after the draw. */
-static int copy_aside(GeGxm *g, const GeSurface *of) {
+/* Copies rows [row0, row1) of a buffer to where a draw into it can sample it.
+ * When preserve is set, rows outside [row0, row1) stay as previously copied
+ * so 8-row texture cache bands fill lazily on first read. */
+static int copy_aside_rows(GeGxm *g, const GeSurface *of, uint32_t row0, uint32_t row1, int preserve) {
     int rc = end(g);
     if (rc) return rc;
-    g->aside.valid = 0;
-    g->aside.cached_flush = 0;
+    if (!preserve) {
+        g->aside.valid = 0;
+        g->aside.full = 0;
+        g->aside.cached_flush = 0;
+        g->aside.cached_bands = 0;
+    }
     Color *to = surfaces_shade(&g->surfaces, of);
     const Color *from = surfaces_color(&g->surfaces, of);
     if (!to || !from) return -25;
+    if (row1 > from->is.height) row1 = from->is.height;
+    if (row0 >= row1) return 0;
     uint32_t width = to->is.stride*g->scale, height = from->is.height*g->scale;
     SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, width, to->is.height*g->scale);
     if (!shape) return -25;
@@ -429,14 +478,23 @@ static int copy_aside(GeGxm *g, const GeSurface *of) {
     if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
     if (!rc) rc = sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
     if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
-    if (!rc) rc = copy_quad(g, &t, from->is.stride, from->is.height, 1, 1);
+    /* Region clipping works in 32-pixel tiles and would overwrite cached rows
+     * next to this band. Restrict the copy geometry to the exact rows. */
+    if (!rc) rc = copy_quad_rows(g, &t, from->is.stride, from->is.height, 1, 1, row0, row1);
     int ended = end(g);
     if (rc || ended) return rc ? rc : ended;
     g->aside.valid = 1;
     g->aside.of = *of;
-    memcpy(g->aside.drawn, nowhere, sizeof nowhere);
-    memcpy(g->aside.now, nowhere, sizeof nowhere);
+    if (!preserve) {
+        memcpy(g->aside.drawn, nowhere, sizeof nowhere);
+        memcpy(g->aside.now, nowhere, sizeof nowhere);
+    }
     return 0;
+}
+static int copy_aside(GeGxm *g, const GeSurface *of) {
+    int rc = copy_aside_rows(g, of, 0, UINT32_MAX, 0);
+    if (!rc) g->aside.full = 1;
+    return rc;
 }
 
 /* The pixels of a buffer, for the CPU: every `step`th one drawn, from this row
@@ -489,7 +547,7 @@ int ge_gxm_depth(GeGxm *g, uint32_t address, uint32_t stride, const uint32_t **v
 int ge_gxm_begin(GeGxm *g, unsigned s) {
     if (!g || (s != 1 && s != 2)) return -1;
     int rc = end(g);
-    if (g->scale != s) { surfaces_forget_all(&g->surfaces); g->aside.valid = 0; g->aside.cached_flush = 0; }
+    if (g->scale != s) { surfaces_forget_all(&g->surfaces); g->aside.valid = 0; g->aside.full = 0; g->aside.cached_flush = 0; g->aside.cached_bands = 0; }
     g->scale = g->surfaces.scale = s;
     memset(&g->first, 0, sizeof g->first);
     return rc;
@@ -505,7 +563,9 @@ void ge_gxm_forget(GeGxm *g) {
     if (!g) return;
     end(g);
     g->aside.valid = 0;
+    g->aside.full = 0;
     g->aside.cached_flush = 0;
+    g->aside.cached_bands = 0;
     surfaces_forget_all(&g->surfaces);
 }
 
@@ -533,7 +593,7 @@ static void forget(void *p, const GeSurface *what) {
     /* A scene still drawing into it would be drawing into another's pixels. */
     if (g->open && g->target.address == what->address && g->target.stride == what->stride
         && g->target.format == what->format) end(g);
-    if (same_buffer(&g->aside.of, what)) { g->aside.valid = 0; g->aside.cached_flush = 0; }
+    if (same_buffer(&g->aside.of, what)) { g->aside.valid = 0; g->aside.full = 0; g->aside.cached_flush = 0; g->aside.cached_bands = 0; }
     surfaces_forget(&g->surfaces, what);
 }
 static int depth_rows(void *p, const GeSurface *of, uint32_t rows, const uint32_t **values, uint32_t *pitch) {
@@ -617,48 +677,65 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         g->aside.primitive = r->primitive;
     }
     if (r->source.address && same_buffer(&r->source, &r->target)) {
-        float part[4];
-        const float *drawn = g->aside.drawn;
-        /* A new cached snapshot must be current for the whole texture, not
-         * just the texels reached by this primitive. Writes outside the
-         * texture do not require a new copy. */
-        if (r->texture_flush) {
-            part[0] = r->source_column; part[1] = r->source_row;
-            part[2] = part[0] + r->texture_width; part[3] = part[1] + r->texture_height;
-        } else sampled(vertices, count, r, part);
         /* Within a primitive the copy stays as it is, as the GE's texture
          * cache does: only what earlier ones have drawn since calls for a new
          * one. A mesh may sample its buffer ten thousand times. A source that
-         * fits in the 8 KiB cache also stays until TEXFLUSH (0xcb). */
-        int cached = r->texture_flush && g->aside.cached_flush == r->texture_flush
-            && g->aside.row == r->source_row && g->aside.column == r->source_column
-            && g->aside.width == r->texture_width && g->aside.height == r->texture_height;
-        int clean = part[0] >= drawn[2] || part[2] <= drawn[0] || part[1] >= drawn[3] || part[3] <= drawn[1];
-        int usable = g->aside.valid && g->surfaces.shade.bytes && same_buffer(&g->aside.of, &r->target)
-            && g->aside.of.height >= r->source.height && (cached || clean);
-        if (!usable) {
-            /* All of it: this draw may cover fewer rows than it samples. */
-            int rc = copy_aside(g, &r->source);
-            if (!rc) rc = begin(g, &r->target);
-            if (rc) return rc;
-        }
+         * fits in the 8 KiB cache fills 8-row bands lazily on first read and
+         * keeps them until TEXFLUSH (0xcb). */
         if (r->texture_flush) {
+            uint64_t needed;
+            sampled_bands(vertices, count, r, &needed);
+            int same_cache = g->aside.valid && g->surfaces.shade.bytes && same_buffer(&g->aside.of, &r->target)
+                && g->aside.of.height >= r->source.height && g->aside.cached_flush == r->texture_flush
+                && g->aside.row == r->source_row && g->aside.column == r->source_column
+                && g->aside.width == r->texture_width && g->aside.height == r->texture_height;
+            if (!same_cache) g->aside.cached_bands = 0;
+            uint64_t missing = needed & ~g->aside.cached_bands;
+            if (missing) {
+                uint32_t b = 0;
+                int keep = same_cache;
+                while (b < 64) {
+                    if (!((missing >> b) & 1ULL)) { ++b; continue; }
+                    uint32_t b0 = b;
+                    while (b < 64 && ((missing >> b) & 1ULL)) ++b;
+                    int rc = copy_aside_rows(g, &r->source, r->source_row + b0*8, r->source_row + b*8, keep);
+                    if (rc) return rc;
+                    keep = 1;
+                }
+                int rc = begin(g, &r->target);
+                if (rc) return rc;
+            }
             g->aside.cached_flush = r->texture_flush;
             g->aside.row = r->source_row;
             g->aside.column = r->source_column;
             g->aside.width = r->texture_width;
             g->aside.height = r->texture_height;
+            g->aside.cached_bands |= needed;
         } else {
+            float part[4];
+            const float *drawn = g->aside.drawn;
+            sampled(vertices, count, r, part);
+            int clean = part[0] >= drawn[2] || part[2] <= drawn[0] || part[1] >= drawn[3] || part[3] <= drawn[1];
+            int usable = g->aside.valid && g->aside.full && g->surfaces.shade.bytes && same_buffer(&g->aside.of, &r->target)
+                && g->aside.of.height >= r->source.height && clean;
+            if (!usable) {
+                /* All of it: this draw may cover fewer rows than it samples. */
+                int rc = copy_aside(g, &r->source);
+                if (!rc) rc = begin(g, &r->target);
+                if (rc) return rc;
+            }
             g->aside.cached_flush = 0;
+            g->aside.cached_bands = 0;
         }
         aside = &g->surfaces.shade;
     } else if (textured) {
         g->aside.cached_flush = 0;
+        g->aside.cached_bands = 0;
     }
     if (g->aside.valid && same_buffer(&g->aside.of, &r->target) && r->color_write) {
         float part[4];
         /* Pixels brought in from memory were never in the copy. */
-        if (!r->primitive) { g->aside.valid = 0; g->aside.cached_flush = 0; }
+        if (!r->primitive) { g->aside.valid = 0; g->aside.full = 0; g->aside.cached_flush = 0; g->aside.cached_bands = 0; }
         covered(vertices, count, r, part);
         join(g->aside.now, part);
     }

@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush", "clamped doubled specular blend", "textured depth range"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush", "clamped doubled specular blend", "textured depth range", "mirrored depth texture self-aliasing", "self-sampled texture 8-row cache bands"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -1009,6 +1009,66 @@ static void fixture(unsigned mode) {
         }
         cmd(0x04, 3 << 16 | 6);
     }
+    if (mode==146) {
+        /* 1:1 sprite drawing from the fourth VRAM mirror (0x04710000, 512x512
+         * RGB565) into 0x04154000 (stride 256, 40x240 RGB565). Rows v=36..271
+         * read green (0x07e0) from 0x04119000..0x04153fff. Rows v=272..275
+         * (screen y=236..239) alias through Layout(0x400, true) onto rows
+         * 16..23 of 0x04154000 just written by y=0..235, so columns
+         * x=0..7 and x=16..31 turn green while x=8..15 and x=32..39 stay black. */
+        for (unsigned i=0; i<0x44000/2; ++i) {
+            vram_memory[0x110000 + i*2] = 0xe0;
+            vram_memory[0x110000 + i*2 + 1] = 0x07;
+        }
+        cmd(0x9c, 0x154000); cmd(0x9d, 256); cmd(0xd2, 0);
+        cmd(0x16, 239<<10 | 39); cmd(0xd5, 239<<10 | 39);
+        cmd(0xa0, 0x710000); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0909);
+        cmd(0xc3, 0); cmd(0xc6, 0); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        cmd(0x12, 0x800000 | 0x100 | 2); cmd(0x01, cursor*4);
+        int16_t v[10] = {0, 36, 0, 0, 0, 40, 276, 40, 240, 0};
+        memcpy(ram + cursor, v, sizeof(v)); cursor += 5;
+        cmd(0x04, 6 << 16 | 2);
+        cmd(0x9c, 0); cmd(0x9d, 512); cmd(0xd2, 3);
+        cmd(0x16, 271<<10 | 479); cmd(0xd5, 271<<10 | 479);
+        cmd(0xa0, 0x154000); cmd(0xa8, 0x040000 | 256); cmd(0xb8, 0x0807);
+        cmd(0xc3, 0); cmd(0xc6, 0); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        cmd(0x12, 0x800000 | 0x100 | 2); cmd(0x01, cursor*4);
+        int16_t b[10] = {0, 0, 0, 0, 0, 40, 240, 40, 240, 0};
+        memcpy(ram + cursor, b, sizeof(b)); cursor += 5;
+        cmd(0x04, 6 << 16 | 2);
+    }
+    if (mode==147) {
+        /* 64x64 ABGR5551 = 8 KiB self-sampled after TEXFLUSH: a single +1y
+         * additive sprite fills 8-row cache bands lazily, so band 1 (v=8..15)
+         * sees row 8 written by band 0 (0 -> 66). A second draw without
+         * TEXFLUSH reads that cached row 8 back into row 7 (132 -> 198). */
+        cmd(0x9c, 0x160000); cmd(0x9d, 64); cmd(0xd2, 1);
+        cmd(0x16, 63<<10 | 63); cmd(0xd5, 63<<10 | 63);
+        rect(0, 0, 64, 8, 10000, 0xff424242u);
+        rect(0, 8, 64, 16, 10000, 0xff000000u);
+        cmd(0xa0, 0x160000); cmd(0xa8, 0x040000 | 64); cmd(0xb8, 0x0606);
+        cmd(0xc3, 1); cmd(0xc6, 0); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        cmd(0xdf, 0x00aa); cmd(0xe0, 0xffffff); cmd(0xe1, 0xffffff); cmd(0x21, 1);
+        cmd(0x12, 0x800000 | 0x100 | 2); cmd(0x01, cursor*4);
+        int16_t s1[10] = {0, 0, 0, 1, 0, 64, 15, 64, 16, 0};
+        memcpy(ram + cursor, s1, sizeof(s1)); cursor += 5;
+        cmd(0x04, 6 << 16 | 2);
+        cmd(0x01, cursor*4);
+        int16_t s2[10] = {0, 8, 0, 7, 0, 64, 9, 64, 8, 0};
+        memcpy(ram + cursor, s2, sizeof(s2)); cursor += 5;
+        cmd(0x04, 6 << 16 | 2);
+        cmd(0x21, 0);
+        cmd(0x9c, 0); cmd(0x9d, 512); cmd(0xd2, 3);
+        cmd(0x16, 271<<10 | 479); cmd(0xd5, 271<<10 | 479);
+        cmd(0xcb, 0);
+        cmd(0x12, 0x800000 | 0x100 | 2); cmd(0x01, cursor*4);
+        int16_t b[10] = {0, 0, 0, 0, 0, 64, 16, 64, 16, 0};
+        memcpy(ram + cursor, b, sizeof(b)); cursor += 5;
+        cmd(0x04, 6 << 16 | 2);
+    }
     if (mode==88) {
         /* A list that draws into a second buffer and then samples it from
          * the first: the GE holds both in memory, a backend holds each as
@@ -1663,6 +1723,8 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==124) return GREEN;
     if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? 0x0000ff00 : BLUE;
     if (mode==145) return y>=60 && y<220 && x>=80 && x<304 ? (x<272 ? RED : GREEN) : BLUE;
+    if (mode==146) return x<40 && y<240 ? (y<236 || x<8 || (x>=16 && x<32) ? 0x0000ff00u : 0x00000000u) : BLUE;
+    if (mode==147) return x<64 && y<16 ? (y==0 || y==8 || y==9 ? 0x00424242u : y<=6 ? 0x00848484u : y==7 ? 0x00c6c6c6u : 0x00000000u) : BLUE;
     if (mode==142) return y>=64 && y<128 ? GREEN : BLUE;
     if (mode==143) return x<64 && y<64 ? (x<32 ? 0x00636363u : 0x00c6c6c6u) : BLUE;
     if (mode==134) return x<256 && y<128 ? GREEN : BLUE;

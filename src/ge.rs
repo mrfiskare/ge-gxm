@@ -136,6 +136,17 @@ impl Textures {
         raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],tick:0,serial:0,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0) } }
 
     fn flush(&mut self) { self.cache.fill(TextureCacheLine::EMPTY); self.tick=0; self.last=None; self.flush=self.flush.wrapping_add(1).max(1); }
+    /// Drops cached texture lines overlapping physical VRAM `[lo, hi)` so a
+    /// self-aliasing draw re-decodes freshly written target bytes.
+    fn invalidate_range(&mut self, lo: u32, hi: u32) {
+        self.last = None;
+        for line in &mut self.cache {
+            if line.address != u32::MAX && line.address & 0x3f80_0000 == 0x0400_0000 {
+                let off = line.address & (vram::VRAM - 1);
+                if off < hi && off + 128 > lo { *line = TextureCacheLine::EMPTY; }
+            }
+        }
+    }
     /// These bytes of memory as the texture cache gives them: what a line
     /// already holds of them, however old, and the rest from memory.
     fn cache_read(&mut self,address:u32,bytes:&[u8],out:&mut [u8]) {
@@ -1490,8 +1501,38 @@ impl Visitor<'_> {
         let level_mode=ge.used(0xc8)&3;
         let slope_base=if level_mode==2 { texture::slope_base(ge.used(0xd0),ge.used(0xc8)) } else { 0 };
         let level_offset=((ge.used(0xc8)>>16) & 0xff) as u8 as i8 as i32;
+        // Precompute VRAM self-aliasing info for linear single-level sprites
+        // before `submit` borrows `self.vram` and `self.textures`.
+        let point_filter = ge.used(0xc6) & 0x101 == 0;
+        let vram_overlap = if prim == 6 && through && textured && point_filter && frame_source.is_none()
+            && ge.used(0xc2) & 0x0007_0000 == 0
+        {
+            let tex_addr = physical((ge.used(0xa0) & 0xff_fff0) | (ge.used(0xa8) & 0xf_0000) << 8);
+            let tex_fmt = ge.used(0xc3) as u8;
+            let tex_swizzled = ge.used(0xc2) & 1 != 0;
+            let bpp_bits = match tex_fmt { 4 => 4u32, 5 => 8, 0..=2 | 6 => 16, 3 | 7 => 32, _ => 0 };
+            if !tex_swizzled && bpp_bits != 0 && matches!(tex_addr, 0x0400_0000..=0x047f_ffff) {
+                let tex_bufw = texture_stride(ge.used(0xa8), tex_fmt);
+                let row_bytes = tex_bufw * bpp_bits / 8;
+                let span_bytes = tw.max(tex_bufw) * bpp_bits / 8;
+                let th_lim = th.min(512);
+                let target_base = target.address & (vram::VRAM - 1);
+                let target_pitch = target.stride * if target.format == 3 { 4 } else { 2 };
+                let target_lo = target_base + (top as u32) * target_pitch;
+                let target_hi = (target_base + (bottom as u32 + 1) * target_pitch).min(vram::VRAM);
+                let total_bytes = row_bytes.saturating_mul(th_lim.saturating_sub(1)).saturating_add(span_bytes);
+                let layout = self.vram.layout(tex_addr);
+                if Vram::overlaps_physical_with(layout, tex_addr, total_bytes, target_lo, target_hi) {
+                    Some((tex_addr, row_bytes, span_bytes, th_lim, ge.used(0xc7) & 0x100 != 0, target_lo, target_hi, layout))
+                } else { None }
+            } else { None }
+        } else { None };
+        let invalidate_next = core::cell::Cell::new(None::<(u32, u32)>);
         let (vram, host, textures) = (&mut *self.vram, self.host, &mut *self.textures);
         let mut submit = |v: &[Vertex], sprite: Option<([[f32;4];6],f32)>| -> Result<(), i32> {
+            if let Some((lo, hi)) = invalidate_next.take() {
+                textures.invalidate_range(lo, hi);
+            }
             let mut reach = [f32::MAX,f32::MAX,f32::MIN,f32::MIN];
             for v in v {
                 reach = [reach[0].min(v.x),reach[1].min(v.y),reach[2].max(v.x),reach[3].max(v.y)];
@@ -1853,6 +1894,7 @@ impl Visitor<'_> {
             if n!=0 { submit(&batch[..n],None)?; }
             return Ok(0);
         }
+        let mut wrote_target = false;
         for i in 0..groups {
             let odd = prim==4 && i%2==1;
             let (a,ca) = get(mem, if prim==5 {0} else {i*step+odd as u32})?;
@@ -1900,9 +1942,126 @@ impl Visitor<'_> {
                 let bl = Vertex { x: x0, y: y1, u:u0, v:v1, ..b };
                 let br = Vertex { x: x1, y: y1, u:u1, v:v1, ..b };
                 if textured {
-                    let parts=sprite_uv_planes(&a,&b,through,tw,th);
-                    if n!=0 { submit(&batch[..n],None)?; n=0; }
-                    submit(&[tl,tr,bl,tr,br,bl],Some(parts.unwrap_or(([[0.0;4];6],0.0))))?;
+                    let parts = sprite_uv_planes(&a, &b, through, tw, th);
+                    let sprite_planes = Some(parts.unwrap_or(([[0.0; 4]; 6], 0.0)));
+                    if n != 0 { submit(&batch[..n], None)?; n = 0; }
+                    // Case A: Direct cache-sized (<= 8 KiB) self-sampled
+                    // sprite. On real PSP hardware, each 8-row texture cache
+                    // band fills lazily on first read, so a top-to-bottom draw
+                    // shifting downward sees rows already written into earlier
+                    // bands once it crosses an 8-row texel boundary.
+                    if let Some((buf, src_row, _, _, _)) = frame_source {
+                        let bpp = if buf.format == 3 { 4u32 } else { 2 };
+                        let cache_sized = tw.saturating_mul(th).saturating_mul(bpp) <= 8192;
+                        let same_buf = buf.address == target.address && buf.stride == target.stride && buf.format == target.format;
+                        if through && point_filter && cache_sized && same_buf && y1 > y0 && v1 > v0 {
+                            let (tv0, tv1) = (v0 * th as f32, v1 * th as f32);
+                            let mut cuts: [(f32, f32); 64] = [(0.0, 0.0); 64];
+                            let mut ncuts = 0usize;
+                            let k_start = ge_math::floor(tv0.max(0.0) / 8.0) as u32 + 1;
+                            // Beyond the declared texture there are no new bands.
+                            // Limit the scan even for extreme through-mode UVs.
+                            let k_end = (-ge_math::floor(-tv1.min(th as f32) / 8.0)) as u32;
+                            for k in k_start..k_end {
+                                let band_v = (k * 8) as f32;
+                                if band_v <= tv0 || band_v >= tv1 { continue }
+                                let mut y_at = y0 + (y1 - y0) * ((band_v - tv0) / (tv1 - tv0));
+                                let y_round = ge_math::floor(y_at + 0.5);
+                                if (y_at - y_round).abs() < 1e-3 { y_at = y_round; }
+                                let src_y = src_row as f32 + band_v;
+                                if y_at > src_y && y0 <= src_y && y_at > y0 + 1e-4 && y_at < y1 - 1e-4 {
+                                    if ncuts < cuts.len() {
+                                        cuts[ncuts] = (y_at, band_v / th as f32);
+                                        ncuts += 1;
+                                    }
+                                }
+                            }
+                            if ncuts > 0 {
+                                let (mut py, mut pv) = (y0, v0);
+                                for &(cy, cv) in &cuts[..ncuts] {
+                                    let p0 = Vertex { x: x0, y: py, u: u0, v: pv, ..b };
+                                    let p1 = Vertex { x: x1, y: py, u: u1, v: pv, ..b };
+                                    let p2 = Vertex { x: x0, y: cy, u: u0, v: cv, ..b };
+                                    let p3 = Vertex { x: x1, y: cy, u: u1, v: cv, ..b };
+                                    submit(&[p0, p1, p2, p1, p3, p2], sprite_planes)?;
+                                    (py, pv) = (cy, cv);
+                                }
+                                let p0 = Vertex { x: x0, y: py, u: u0, v: pv, ..b };
+                                let p1 = Vertex { x: x1, y: py, u: u1, v: pv, ..b };
+                                let p2 = Vertex { x: x0, y: y1, u: u0, v: v1, ..b };
+                                let p3 = Vertex { x: x1, y: y1, u: u1, v: v1, ..b };
+                                submit(&[p0, p1, p2, p1, p3, p2], sprite_planes)?;
+                                wrote_target = true;
+                                continue;
+                            }
+                        }
+                    }
+                    // Case B: Memory-decoded linear VRAM texture (including
+                    // mirrored depth views) overlapping the render target.
+                    // Split into contiguous non-overlapping / overlapping row
+                    // runs and re-decode when an overlapping run executes
+                    // after earlier writes in the same primitive.
+                    if let Some((tex_addr, row_bytes, span_bytes, th_lim, clamp_v, target_lo, target_hi, layout)) = vram_overlap {
+                        let y_start = (ge_math::floor(y0) as i32).max(top as i32);
+                        let y_end = ((-ge_math::floor(-y1)) as i32).min(bottom as i32 + 1);
+                        if y_end > y_start && y1 > y0 {
+                            let sample_row = |y: i32| -> u32 {
+                                let tv = (v0 + (v1 - v0) * ((y as f32 + 0.5 - y0) / (y1 - y0))) * th as f32;
+                                let r = if clamp_v {
+                                    (ge_math::floor(tv) as i32).clamp(0, th_lim as i32 - 1) as u32
+                                } else {
+                                    (ge_math::floor(tv) as i32).rem_euclid(th_lim as i32) as u32
+                                };
+                                r
+                            };
+                            let row_overlaps = |row: u32| -> bool {
+                                let row_addr = (tex_addr & !0x1f_ffff) | (tex_addr.wrapping_add(row.saturating_mul(row_bytes)) & 0x1f_ffff);
+                                Vram::overlaps_physical_with(layout, row_addr, span_bytes, target_lo, target_hi)
+                            };
+                            let mut cur_overlap = row_overlaps(sample_row(y_start));
+                            let mut has_split = false;
+                            let mut run_y0 = y0;
+                            for y in (y_start + 1)..y_end {
+                                let ov = row_overlaps(sample_row(y));
+                                if ov != cur_overlap {
+                                    has_split = true;
+                                    let ry1 = (y as f32).clamp(y0, y1);
+                                    if ry1 > run_y0 {
+                                        if cur_overlap && wrote_target {
+                                            invalidate_next.set(Some((target_lo, target_hi)));
+                                        }
+                                        let rv0 = v0 + (v1 - v0) * ((run_y0 - y0) / (y1 - y0));
+                                        let rv1 = v0 + (v1 - v0) * ((ry1 - y0) / (y1 - y0));
+                                        let p0 = Vertex { x: x0, y: run_y0, u: u0, v: rv0, ..b };
+                                        let p1 = Vertex { x: x1, y: run_y0, u: u1, v: rv0, ..b };
+                                        let p2 = Vertex { x: x0, y: ry1, u: u0, v: rv1, ..b };
+                                        let p3 = Vertex { x: x1, y: ry1, u: u1, v: rv1, ..b };
+                                        submit(&[p0, p1, p2, p1, p3, p2], sprite_planes)?;
+                                        wrote_target = true;
+                                        run_y0 = ry1;
+                                    }
+                                    cur_overlap = ov;
+                                }
+                            }
+                            if has_split || (cur_overlap && wrote_target) {
+                                if y1 > run_y0 {
+                                    if cur_overlap && wrote_target {
+                                        invalidate_next.set(Some((target_lo, target_hi)));
+                                    }
+                                    let rv0 = v0 + (v1 - v0) * ((run_y0 - y0) / (y1 - y0));
+                                    let p0 = Vertex { x: x0, y: run_y0, u: u0, v: rv0, ..b };
+                                    let p1 = Vertex { x: x1, y: run_y0, u: u1, v: rv0, ..b };
+                                    let p2 = Vertex { x: x0, y: y1, u: u0, v: v1, ..b };
+                                    let p3 = Vertex { x: x1, y: y1, u: u1, v: v1, ..b };
+                                    submit(&[p0, p1, p2, p1, p3, p2], sprite_planes)?;
+                                    wrote_target = true;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    submit(&[tl, tr, bl, tr, br, bl], sprite_planes)?;
+                    wrote_target = true;
                     continue;
                 }
                 batch[n..n+6].copy_from_slice(&[tl, tr, bl, tr, br, bl]);
@@ -3966,6 +4125,174 @@ mod tests {
         assert_eq!(thr.len(), 1);
         assert_eq!(thr[0].1[5][3], 0.0);
         assert_eq!(thr[0].1[6][3], 0.0);
+    }
+
+    #[test]
+    fn mirrored_vram_sprite_self_overlap_redecodes_after_writing() {
+        struct MirrorRig {
+            ram: Vec<u8>,
+            vram: Vec<u8>,
+            draws: Vec<(f32, f32, u32)>, // (y0, y1, texel at (22, 274) or 0)
+            target: Surface,
+            fb_pixels: Vec<u32>,
+        }
+        extern "C" fn read_m(p: *mut c_void, addr: u32, n: u32) -> *const u8 {
+            let m = unsafe { &*p.cast::<MirrorRig>() };
+            let (mem, base) = if addr & 0x3f80_0000 == 0x0400_0000 { (&m.vram, addr & (vram::VRAM - 1)) }
+                else if (BASE..BASE + m.ram.len() as u32).contains(&addr) { (&m.ram, addr - BASE) }
+                else { return core::ptr::null() };
+            mem.get(base as usize..base as usize + n as usize).map_or(core::ptr::null(), |s| s.as_ptr())
+        }
+        extern "C" fn write_m(p: *mut c_void, addr: u32, n: u32) -> *mut u8 {
+            let m = unsafe { &mut *p.cast::<MirrorRig>() };
+            if addr & 0x3f80_0000 != 0x0400_0000 { return core::ptr::null_mut() }
+            let base = (addr & (vram::VRAM - 1)) as usize;
+            m.vram.get_mut(base..base + n as usize).map_or(core::ptr::null_mut(), |s| s.as_mut_ptr())
+        }
+        extern "C" fn reserve_m(p: *mut c_void, s: *const Surface) -> i32 {
+            let m = unsafe { &mut *p.cast::<MirrorRig>() };
+            m.target = unsafe { *s };
+            m.fb_pixels = vec![0; (m.target.stride * m.target.height) as usize];
+            0
+        }
+        extern "C" fn store_m(p: *mut c_void, _s: *const Surface, row: u32, rows: u32, out: *mut *const u32, pitch: *mut u32) -> i32 {
+            let m = unsafe { &*p.cast::<MirrorRig>() };
+            let stride = m.target.stride;
+            let start = (row * stride) as usize;
+            let _ = rows;
+            unsafe { *out = m.fb_pixels.as_ptr().add(start); *pitch = stride; }
+            0
+        }
+        extern "C" fn forget_m(_p: *mut c_void, _s: *const Surface) {}
+        extern "C" fn draw_m(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+            let m = unsafe { &mut *p.cast::<MirrorRig>() };
+            let (vs, r) = (unsafe { slice::from_raw_parts(v, n as usize) }, unsafe { &*r });
+            let (mut y0, mut y1) = (f32::MAX, f32::MIN);
+            for vx in vs { y0 = y0.min(vx.y); y1 = y1.max(vx.y); }
+            let texel = if r.primitive != 0 && !r.texture.is_null() && r.texture_width == 512 && r.texture_height == 512 {
+                unsafe { r.texture.cast::<u32>().add(274 * 512 + 22).read() }
+            } else { 0 };
+            if r.primitive != 0 { m.draws.push((y0, y1, texel)); }
+            // Simulate writing 0x07e0 (RGB565 green -> 0xff00_ff00) into target rows covered by this draw.
+            for y in (y0 as u32)..(y1 as u32).min(m.target.height) {
+                for x in 0..40u32 { m.fb_pixels[(y * m.target.stride + x) as usize] = 0xff00_ff00; }
+            }
+            0
+        }
+        let run = |v1_px: i16, y1_px: i16| {
+            let mut m = MirrorRig {
+                ram: vec![0; 4096],
+                vram: vec![0; vram::VRAM as usize],
+                draws: Vec::new(),
+                target: Surface::NONE,
+                fb_pixels: Vec::new(),
+            };
+            // Put green (0x07e0) in rows 0..271 of 0x04110000; leave 0x04154000+ zero.
+            for i in 0..(0x44000 / 2) {
+                m.vram[0x110000 + i * 2] = 0xe0;
+                m.vram[0x110000 + i * 2 + 1] = 0x07;
+            }
+            let verts: [i16; 10] = [0, 0, 0, 0, 0, 120, v1_px, 40, y1_px, 0];
+            for (k, &w) in verts.iter().enumerate() {
+                m.ram[1024 + k * 2..1024 + k * 2 + 2].copy_from_slice(&w.to_le_bytes());
+            }
+            let cmds: &[u32] = &[
+                0x1008_0000, 0x0100_0400,
+                0x9c15_4000, 0x9d00_0100, 0xd200_0000, // fb=0x04154000, stride=256, RGB565
+                0x1600_0000 | ((y1_px as u32 - 1) << 10) | 39,
+                0xd500_0000 | ((y1_px as u32 - 1) << 10) | 39,
+                0xa071_0000, 0xa804_0200, 0xb800_0909, // tex=0x04710000, w=512, 512x512
+                0xc300_0000, 0xc600_0000, 0xc700_0101, 0xc900_0103, 0xcb00_0000, 0x1e00_0001,
+                0x1280_0102, 0x0406_0002,
+                0x0f00_0000, 0x0c00_0000,
+            ];
+            for (k, &w) in cmds.iter().enumerate() {
+                m.ram[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let mut ge = Ge::new();
+            let buffers = Buffers { reserve: reserve_m, store: store_m, forget: forget_m, depth: None };
+            assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+            let user = (&mut m as *mut MirrorRig).cast();
+            assert_eq!(unsafe { ge_run_buffers(&mut ge, 0, 100, Some(read_m), Some(write_m), &buffers, Some(draw_m), user) }, 0);
+            m.draws
+        };
+        // Overlapping mirrored sprite (v up to 276, y up to 92) splits into [0,91) and [91,92),
+        // and row 91 re-decodes after [0,91) writes so texel (22,274) sees green (0xff00_ff00).
+        let split = run(276, 92);
+        assert_eq!(split.len(), 2);
+        assert_eq!((split[0].0, split[0].1, split[0].2), (0.0, 91.0, 0xff00_0000));
+        assert_eq!((split[1].0, split[1].1, split[1].2), (91.0, 92.0, 0xff00_ff00));
+        // Non-overlapping mirrored sprite (v up to 270, y up to 90) stays one draw.
+        let single = run(270, 90);
+        assert_eq!(single.len(), 1);
+    }
+
+    #[test]
+    fn self_sampled_cached_sprite_splits_on_8_row_bands() {
+        struct Cap {
+            ram: Vec<u8>,
+            vram: Vec<u8>,
+            bands: Vec<(f32, f32, u32)>,
+        }
+        extern "C" fn read_c(p: *mut c_void, addr: u32, n: u32) -> *const u8 {
+            let c = unsafe { &*p.cast::<Cap>() };
+            let (mem, base) = if addr & 0x3f80_0000 == 0x0400_0000 { (&c.vram, addr & (vram::VRAM - 1)) }
+                else if (BASE..BASE + c.ram.len() as u32).contains(&addr) { (&c.ram, addr - BASE) }
+                else { return core::ptr::null() };
+            mem.get(base as usize..base as usize + n as usize).map_or(core::ptr::null(), |s| s.as_ptr())
+        }
+        extern "C" fn reserve_c(_p: *mut c_void, _s: *const Surface) -> i32 { 0 }
+        extern "C" fn store_c(_p: *mut c_void, _s: *const Surface, _r: u32, _n: u32, _out: *mut *const u32, _pitch: *mut u32) -> i32 { 0 }
+        extern "C" fn forget_c(_p: *mut c_void, _s: *const Surface) {}
+        extern "C" fn draw_c(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+            let c = unsafe { &mut *p.cast::<Cap>() };
+            let (vs, r) = (unsafe { slice::from_raw_parts(v, n as usize) }, unsafe { &*r });
+            if r.primitive == 0 || r.texture_flush == 0 { return 0 }
+            let (mut y0, mut y1) = (f32::MAX, f32::MIN);
+            for vx in vs { y0 = y0.min(vx.y); y1 = y1.max(vx.y); }
+            c.bands.push((y0, y1, r.texture_flush));
+            0
+        }
+        let run = |v0: i16, y0: i16, v1: i16, y1: i16| {
+            let mut c = Cap { ram: vec![0; 4096], vram: vec![0; vram::VRAM as usize], bands: Vec::new() };
+            // First fill the 64x64 surface untextured so vram tracks it as live.
+            let fill: [u32; 6] = [0xff42_4242, 0x0000_0000, 0, 0xff42_4242, 0x0040_0040, 0];
+            for (k, &w) in fill.iter().enumerate() {
+                c.ram[1056 + k * 4..1056 + k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let verts: [i16; 10] = [0, v0, 0, y0, 0, 64, v1, 64, y1, 0];
+            for (k, &w) in verts.iter().enumerate() {
+                c.ram[1024 + k * 2..1024 + k * 2 + 2].copy_from_slice(&w.to_le_bytes());
+            }
+            let cmds: &[u32] = &[
+                0x1008_0000,
+                0x9c16_0000, 0x9d00_0040, 0xd200_0001, // fb=0x04160000, stride=64, ABGR5551 (8 KiB)
+                0x1600_0000 | (63 << 10) | 63, 0xd500_0000 | (63 << 10) | 63,
+                0x0100_0420, 0x1280_011c, 0x0406_0002, // untextured fill -> surface held
+                0x0100_0400,
+                0xa016_0000, 0xa804_0040, 0xb800_0606, // tex=0x04160000, 64x64 ABGR5551
+                0xc300_0001, 0xc600_0000, 0xc700_0101, 0xc900_0103, 0xcb00_0000, 0x1e00_0001,
+                0x1280_0102, 0x0406_0002,
+                0x0f00_0000, 0x0c00_0000,
+            ];
+            for (k, &w) in cmds.iter().enumerate() {
+                c.ram[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let mut ge = Ge::new();
+            let buffers = Buffers { reserve: reserve_c, store: store_c, forget: forget_c, depth: None };
+            assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+            let user = (&mut c as *mut Cap).cast();
+            assert_eq!(unsafe { ge_run_buffers(&mut ge, 0, 100, Some(read_c), None, &buffers, Some(draw_c), user) }, 0);
+            c.bands
+        };
+        // Shifting downward (+1y) crosses 8-row cache bands at y=9, 17, 25, 33.
+        let down = run(0, 1, 33, 34);
+        let got: Vec<(f32, f32)> = down.iter().map(|&(a, b, _)| (a, b)).collect();
+        assert_eq!(got, vec![(1.0, 9.0), (9.0, 17.0), (17.0, 25.0), (25.0, 33.0), (33.0, 34.0)]);
+        assert!(down.iter().all(|&(_, _, f)| f != 0));
+        // Shifting upward (-1y) never writes ahead of reading, so it stays one draw.
+        let up = run(1, 0, 34, 33);
+        assert_eq!(up.len(), 1);
     }
 }
 

@@ -163,12 +163,18 @@ In summary:
   [validation](docs/validation.md#latest-full-validation).
 
 Emulator timings are functional evidence, not handheld performance.
+The [depth-mirror feedback investigation](docs/validation.md#depth-mirror-sprite-feedback-investigation-candidate-on-9d059b0)
+records separate candidate results for the six smoke captures, including the remaining bloom mismatch.
 
 ## Library integration
 
 1. **Link** `build/vita/libgegxm.a`, then
    `build/rust/armv7-sony-vita-newlibeabihf/release/libgefront.a`, then the VitaSDK GXM imports. The
    public C interfaces are [`ge.h`](include/ge.h) and [`ge_gxm.h`](include/ge_gxm.h).
+   The GXP bytecode is embedded in `libgegxm.a`; consumers do not need a runtime shader compiler
+   or loose shader files. Keep the public headers and both libraries from the same source revision.
+   Preserve `build/vita/gecheck.build.json` alongside the libraries and VPK to record the header,
+   library, shader table, and executable hashes.
 2. **Set up GXM:** an immediate context, a shader patcher, a render target and a mapped upload arena.
    Create the GE and GXM objects once.
 3. **Draw a list.** Begin a GXM scene, call `ge_gxm_begin` with scale 1 or 2, call `ge_start` with the
