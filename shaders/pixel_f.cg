@@ -276,8 +276,10 @@ __nativecolor __regformat unsigned char4 main(
         src.rgb=min(float3(255,255,255),floor(rgb*texMode.z*(1.0/256)));
         if (texMode.y>0 && texMode.x!=1) src.a=texMode.x==3 ? t.a : floor((src.a+1)*t.a*(1.0/256));
     }
-    // The second colour goes on top of the texture, doubled with it.
-    src.rgb+=floor(specular*255+0.01)*texMode.z;
+    // The second colour goes on top of the texture, doubled with it, and the
+    // combined fragment colour is clamped to 8 bits before fog, colour test,
+    // blending and dithering (PPSSPP GPU/Software/DrawPixel.cpp).
+    src.rgb=min(float3(255,255,255),src.rgb+floor(specular*255+0.01)*texMode.z);
     float f=min(floor(saturate(fog.x)*256+0.01),255);
     if (fogColor.a>0) src.rgb=floor((f*(src.rgb-fogColor.rgb)+fogColor.rgb*255+255)*(1.0/256));
     // The colour test takes the fragment's own colour, as the texture

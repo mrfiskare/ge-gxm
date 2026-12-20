@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush", "clamped doubled specular blend"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -245,7 +245,7 @@ static void fixture(unsigned mode) {
         vertex(mode==31?75:320,220,0,GREEN); vertex(mode==31?320:75,220,0,GREEN);
         cmd(4, ((mode==31?4:5)<<16)|4);
     }
-    if (mode == 9 || (mode>=33 && mode<=36) || mode==66 || (mode>=92 && mode<=96) || mode==111 || mode==112 || mode==115 || mode==116 || mode==119) {
+    if (mode == 9 || (mode>=33 && mode<=36) || mode==66 || (mode>=92 && mode<=96) || mode==111 || mode==112 || mode==115 || mode==116 || mode==119 || mode==144) {
         static const float world[] = {1,0,0, 0,1,0, 0,0,1, .125f,-.0625f,0};
         static const float view[] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
         static const float proj[] = {.5f,0,0,0, 0,.5f,0,0, 0,0,1,0, 0,0,0,1};
@@ -255,14 +255,17 @@ static void fixture(unsigned mode) {
         cmd(0x3e, 0); for (unsigned i=0; i<16; ++i) cmd_float(0x3f, proj[i]);
         cmd_float(0x42, 256); cmd_float(0x43, 256); cmd_float(0x44, 32767);
         cmd_float(0x45, 80.125f); cmd_float(0x46, 89.125f); cmd_float(0x47, 32768);
-        if (mode==115) {
+        if (mode==115 || mode==144) {
             /* Separate specular lighting: the highlight is a second colour,
              * which the GE adds once the texture has replaced the first
              * (ppsspp-ref Software/Rasterizer.cpp). The light, the normal
-             * and the viewer are on one line, so it has its full strength. */
+             * and the viewer are on one line, so it has its full strength.
+             * Case 144 doubles it and multiplies against the destination:
+             * the summed source must clamp to 255 before blending. */
             for (unsigned i=0; i<64; ++i) ram[TEXELS/4 + i] = 0xff0000ff;
             cmd(0xa0, TEXELS); cmd(0xa8, 0x080008); cmd(0xb8, 0x0303);
-            cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
+            cmd(0xc3, 3); cmd(0xc7, 0x101); cmd(0xc9, mode==144 ? 0x10103 : 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
+            if (mode==144) { cmd(0x21, 1); cmd(0xdf, 0x00a0); cmd(0xe0, 0); cmd(0xe1, 0); }
             cmd(0x12, 0x1fc); cmd(0x17, 1); cmd(0x18, 1); cmd(0x5e, 1); cmd(0x5f, 1);
             cmd_float(0x65, 1); cmd(0x91, 0xffffff); cmd(0x57, 0x00ff00); cmd_float(0x5b, 1);
             static const unsigned char corner[] = {0,0, 1,0, 0,1, 1,0, 1,1, 0,1};
@@ -1617,10 +1620,10 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         unsigned cx = 2*px+1, cy = 2*py+1;
         return cx >= 200*scale && cy >= 120*scale && 4*cx + 7*cy <= 3880*scale ? GREEN : BLUE;
     }
-    if (mode==115 || mode==116 || mode==119) {
+    if (mode==115 || mode==116 || mode==119 || mode==144) {
         /* The unit square as the matrices and viewport above place it. */
         unsigned inside = x>=96 && x<224 && y>=81 && y<209;
-        return !inside ? BLUE : mode==115 ? 0x00ffff : mode==116 ? tex_colors[3] : GREEN;
+        return !inside ? BLUE : mode==115 ? 0x00ffff : mode==144 ? 0x004418 : mode==116 ? tex_colors[3] : GREEN;
     }
     if (mode==117) return x>=64 && x<320 && y>=64 && y<192 ? ((x-64)/2 & 63) < 32 ? GREEN : RED : BLUE;
     if (mode==118) return x>=64 && x<320 && y>=64 && y<192 ? tex_colors[2] : BLUE;
