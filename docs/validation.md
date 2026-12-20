@@ -1,14 +1,62 @@
 # Validation
 
-## Latest targeted validation
+## Latest full validation
 
-The self-sampling change retains a snapshot of a drawn buffer for a matching texture that fits
-in 8 KiB until `TEXFLUSH` or replacement. The new fixture tests additive draws before and after
-`TEXFLUSH` at both resolutions. The Vita build passed 67 Rust host tests, six Python tooling
-tests, and the 288-case GXM suite on both official Vita3K 4691 (`8041ef142`, Vulkan) and a
-physical Vita. The console logged `DONE rc=0 cleanup=0`; Vita3K exited uncleanly after reporting
-the passing suite. The tested `eboot.bin` SHA-256 was
-`c3e6bcc03d33c121300f2efa29f42971b786578dfb385224d2c3290ac780bcd3`.
+Commit `a6085e2` was validated across host tests, official Vita3K 4691 (`8041ef142`, Vulkan,
+cold isolated profile, 1× resolution multiplier), and one physical Vita with VitaCompanion 1.12
+loaded (firmware, model and clocks not recorded).
+
+- VPK SHA-256: `ee6889382f7dab104223fea7ded73922662a0e4f5eb39864a9662ace44992c12`
+- `eboot.bin` SHA-256: `b17299ade9e376a339bbb2a85292e50efcd16c070623e7067028c7a7ab4564bb`
+- NativeRes pin: `8140645230b629130330e36bafb4a6d48edeffd0`
+- Vita3K 4691 executable SHA-256: `b344fb177d264ff35f4a45ec01c3be87960e623b003e8cb5e13daad527d7be22`
+- Framedump collection: `hrydgard/ppsspp-framedumps` commit `e94a1c214cbda54ec8c9cb8d8a35734239760030`
+
+| Platform | Check | Result |
+|---|---|---|
+| Host | Rust GE unit tests | 70/70 passed |
+| Host | Python tooling tests (`tools/`) | 6/6 passed |
+| Host | Opcode inventory (`tools/coverage.py`) | 220 implemented, 21 unknown, 10 partial, 4 no-op, 1 untested |
+| Vita3K 4691 (`8041ef142`) | Built-in GXM suite | 292/292 passed (146 fixtures at 480×272 and 960×544; unclean exit after pass) |
+| Vita3K 4691 (`8041ef142`) | PSP exact-colour probes | 105/107 exact CRC matches (`pixel-14`, `pixel-15` differ) |
+| Vita3K 4691 (`8041ef142`) | Full PPSSPP framedumps (1,166) | 294 exact, 764 close (1,058 pass), 75 wrong, 5 refused, 0 crashed, 28 no reference; 0 batch failures (`lost_in_a_batch=0`) |
+| Vita3K 4691 (`8041ef142`) | Framedump depth references | 1,002 exact, 9 within one step (1,011 pass), 98 different, 57 not compared |
+| Vita3K 4691 (`8041ef142`) | Both colour and depth passing | 950 dumps |
+| Physical Vita | Built-in GXM suite | 292/292 passed (`DONE rc=0 cleanup=0`, 386.4 s) |
+| Physical Vita | PSP exact-colour probes | 105/107 exact CRC matches (bit-for-bit identical CRCs to Vita3K 4691; only `pixel-14`, `pixel-15` differ) |
+| Physical Vita | Targeted 9-dump pack | 9/9 close (0 failing blocks, 0 wrong, 0 refused, 0 crashed); depth 5/9 exact, 4/9 different by 2–4 edge pixels |
+
+Against the consolidated VRAM depth-capture baseline (`276 exact, 711 close, 146 wrong`, depth
+`984 exact, 11 within one, 114 different`, `lost_in_a_batch=1`), Vita3K 4691 gained **+71 colour
+passes** (73 improved, 0 regressed) and **+16 depth passes** (18 improved, 0 regressed), and batch
+failures dropped to zero. The physical-Vita 9-dump pack covered `5915 NPJH50625_0002`,
+`7124 ULES00600_0001`, `11573 Call Of Duty Road To Victory`, `9576 NPJH50333_0001` (immediately
+after `11573`), `12558 ULJM05489_0001`, `3128 ULUS10521_0001`, `6483 ULUS10656_0001`,
+`16131 NPJH50721_0001` and `16131 NPJH50721_0002`: depth was exact on `7124_0001`, `11573`,
+`9576_0001`, `12558_0001` and `6483_0001`; the four differences were 2 pixels on `5915` (max 42),
+4 pixels on `3128_0001` (max 527), 3 pixels on `16131_0001` (max 2,033) and 3 pixels on
+`16131_0002` (max 265).
+
+Of the remaining items:
+
+- **External limitations:** the 5 refusals (`16157 NPJH50589_0002..0004`, `UCES01264_0002`,
+  `UCUS98744_0001`) are incomplete recordings missing CLUT or vertex/index bytes, and the 2 probe
+  mismatches (`pixel-14`, `pixel-15`) come from `pspautotests` cross-job state leakage (see below).
+- **Vita3K-4691-only:** `13910 ULJM05030_0001`, `11443 ULJM05037_0001` and `ULJM05337_0001` lose the
+  right half of the screen when sampling the drawn buffer from column 512.
+- **Unresolved renderer families:** 6 `20002 UCES01225` smoke captures (which match PPSSPP's software
+  renderer while differing from the PSP reference on depth-mirror reads), Brave Story (`16176`,
+  `14426`, `14762`), Split/Second (`4472`, `ULES01402_0002`, `15785`), Ridge Racer (`20839`,
+  `ULUS10001`, `12240`), Pursuit Force (`11216`), Remember11 (`20639`), MLB (`9308`), Cars
+  Race-O-Rama (`ULUS10428_0003..0004`), and remaining smaller groups.
+
+### Prior targeted validation (`c4c7684`)
+
+The self-sampling change retained a snapshot of a drawn buffer for a matching texture that fits
+in 8 KiB until `TEXFLUSH` or replacement. The Vita build passed 67 Rust host tests, six Python
+tooling tests, and the 288-case GXM suite on both official Vita3K 4691 (`8041ef142`, Vulkan) and a
+physical Vita (`eboot.bin` SHA-256
+`c3e6bcc03d33c121300f2efa29f42971b786578dfb385224d2c3290ac780bcd3`).
 
 - **Vita3K, six `20002 UCES01225` smoke captures:** against the VRAM depth-loading build,
   mean colour error fell from 2.30–6.82 to 0.12–0.29, and the number of differing pixels fell
@@ -118,6 +166,7 @@ The before/after colour totals are:
 | Consolidated baseline | 273 | 709 | 148 | 5 | 3 | 28 |
 | Synchronized VRAM depth-capture milestone | 276 | 711 | 146 | 5 | 0 | 28 |
 | Aligned texture pitch and fixed fractional LOD (`74c9e6d`) | 283 | 717 | 133 | 5 | 0 | 28 |
+| Specular clamp, transfer mode mask, AA lines, disjoint slots, per-fragment depth range (`a6085e2`) | 294 | 764 | 75 | 5 | 0 | 28 |
 
 The latest complete corpus run used Git tree `464970b5d6bf62d1b4b4fd2a138c070af557297b`
 and VPK SHA-256 `a92d906c487aee653ac4dbe2b4dc699aa918b9b0703bb1b9258d7a837fbf1b`.
