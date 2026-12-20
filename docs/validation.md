@@ -23,6 +23,46 @@ neighborhood pixels 3,125 → 3,105, still wrong). All report rows were compared
 against the previous full run; the inherited feedback candidate had targeted
 results only, and the six smoke comparisons match it on both platforms.
 
+### Final renderer: masked framebuffer feedback
+
+`19f4de372c8c74fb1a53e904bd8c17dfe223eea1` (tree `ea69b34e26d0535a943227c0697d7061b39f7d6a`)
+tracks partial colour and stencil writes when deciding whether a later draw can
+reuse a framebuffer snapshot. The final RGB regression fixture, with the fix
+disabled, read stale pixels at both scales (1,024 and 4,096 mismatches). With
+the fix enabled, Vita3K 4691 and physical Vita both passed 298/298 at 480×272
+and 960×544. The emulator ran all 107 probes, matching 105 CRCs; only the
+known `pixel-14` and `pixel-15` mismatches remained. The separate physical
+107-probe run used the preceding sprite-feedback revision; the masked-write
+revision's physical suite and three framedumps ran cleanly. The framedumps
+were smoke `_0004` and Jak and Daxter (close), and MLB `_0002` (wrong); depth
+differed by 8, 3, and 36 pixels, respectively.
+
+The second full 1,166-dump run used the final renderer libraries with the
+earlier placement of the synthetic fixture. All verdicts and depth metrics
+were unchanged from the feedback revision, with no batch losses or retries.
+Only two colour pictures changed: ThrillVille (5,253 → 5,250 differing pixels,
+3,105 → 3,168 failing neighborhood pixels, 63 → 62 blocks) and Need for Speed
+Most Wanted `22104 ULES00196_0001` (16,859 → 16,856 differing pixels), both
+still wrong. The masked-write correction therefore has a demonstrated
+synthetic improvement but no additional corpus pass.
+
+| Artifact | SHA-256 |
+|---|---|
+| Final-fixture VPK | `06732cc7b8cb5882ae0af24a6e52318b7dafbaf2a3311682baff3709fdcfb56b` |
+| Final `eboot.bin`, reproduced by clean build | `60b8705720bb1ddea23f3cc8ad1f0dff538b484380db43ca431a985d08893078` |
+| Full-corpus and three-dump sample VPK | `4c7a9823704bf700f33384cfb84c69c45857bfe948a522df1d4aed4775d6e0a2` |
+| Full-corpus `eboot.bin` | `ce0e2fd3fd86fe081015969252a1648afd44029d728e55a61fb7882c5356a6a8` |
+| Shared `libgegxm.a` | `e14d34c096bd283136ce9b87b83c7a347b839f87bc903b44d668bec0a194c45a` |
+
+The front-end and shader table hashes, NativeRes dependency, and toolchain
+were unchanged from the [feedback build](#bounded-candidate-validation).
+The final ge-bench physical run, under the same conditions, measured 97.59 ms
+at 480×272 and 308.08 ms at 960×544 (same 146 common cases).
+The two full-corpus Vita3K runs recorded summed guest render times of
+3,031 → 3,086 s for the feedback → masked-feedback revision; this is descriptive
+only, as sessions and host load were not controlled. The six smoke cases took
+61.52 → 61.15 s in those full runs. Neither measure is real-game FPS.
+
 ## Previous full validation
 
 Commit `a6085e2` was validated across host tests, official Vita3K 4691 (`8041ef142`, Vulkan,
