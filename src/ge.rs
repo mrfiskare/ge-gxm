@@ -1081,7 +1081,7 @@ impl Visitor<'_> {
     }
     fn transfer(&mut self, mode: u32, ge: &GeState) -> Result<(), i32> {
         self.textures.last = None;
-        let bpp = 2 << mode;
+        let bpp = 2 << (mode & 1);
         let size = ge.used(0xee);
         let cols = (size & 1023) + 1;
         let rows = (size >> 10) + 1;
@@ -3493,6 +3493,23 @@ mod tests {
             assert_eq!(r.run(&mut ge, 0, 100), 0, "{name}");
             let got: Vec<u8> = (0..0x4000).map(|i| r.ram[seen(to + i)]).collect();
             assert_eq!(got, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn transfer_masks_unused_mode_bits() {
+        let mut r = Rig::new();
+        let mut ge = Ge::new();
+        for (mode, expected_bytes) in [(2u32, 4usize), (3u32, 8usize)] {
+            r.ram[1024..1056].copy_from_slice(&(0u8..32).collect::<Vec<_>>());
+            r.ram[1536..1568].fill(0x5a);
+            r.words(0, &[0xb200_0400, 0xb308_0008, 0xb400_0600, 0xb508_0008,
+                0xeb00_0000, 0xec00_0000, 0xee00_0001, 0xea00_0000 | mode,
+                0x0f00_0000, 0x0c00_0000]);
+            assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+            assert_eq!(r.run(&mut ge, 0, 100), 0);
+            assert_eq!(&r.ram[1536..1536+expected_bytes], &r.ram[1024..1024+expected_bytes]);
+            assert!(r.ram[1536+expected_bytes..1568].iter().all(|&b| b == 0x5a));
         }
     }
 
