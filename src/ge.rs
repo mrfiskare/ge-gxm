@@ -1854,8 +1854,8 @@ impl Visitor<'_> {
                             let walk=(major as i64*16+8-start)*(end-start).signum();
                             let mix=|a:i64,b:i64| a+((slope(b-a)*walk)>>14);
                             let mut rgba=if smooth { u32::from_le_bytes(core::array::from_fn(|j| mix(a.rgba.to_le_bytes()[j] as i64,b.rgba.to_le_bytes()[j] as i64).clamp(0,255) as u8)) } else { b.rgba };
+                            let distance=16*(cross as i64*16+8-minor)+((slope(-16*delta)*walk)>>14);
                             if aa {
-                                let distance=16*(cross as i64*16+8-minor)+((slope(-16*delta)*walk)>>14);
                                 rgba=(rgba&0xffffff)|(((128-distance.abs()).max(0) as u32)<<24);
                             }
                             let z=mix((a.z*DEPTHS) as i64,(b.z*DEPTHS) as i64).clamp(0,65535) as f32/DEPTHS;
@@ -1865,8 +1865,16 @@ impl Visitor<'_> {
                             // quantizes it.
                             let fraction=((slope(1<<14)*walk)>>14) as f32/16384.0;
                             let lerp=|p:f32,q:f32| p+(q-p)*fraction;
-                            let (u,v)=if walks {(lerp(a.u,b.u),lerp(a.v,b.v))} else {(b.u,b.v)};
-                            quad(px,py,px+1,py+1,Vertex{rgba,z,u,v,..b});
+                            let (u,v,q)=if aa && textured {
+                                let step=if distance<0 { 1.0 } else { -1.0 };
+                                let (sx,sy)=if xm { (px as f32+0.5,py as f32+0.5+step) } else { (px as f32+0.5+step,py as f32+0.5) };
+                                let (col,row)=frame_source.map_or((0.0,0.0),|(_,r,c,_,_)| (c as f32,r as f32));
+                                ((sx-col)/tw as f32,(sy-row)/th as f32,1.0)
+                            } else {
+                                let (u,v)=if walks {(lerp(a.u,b.u),lerp(a.v,b.v))} else {(b.u,b.v)};
+                                (u,v,b.q)
+                            };
+                            quad(px,py,px+1,py+1,Vertex{rgba,z,u,v,q,..b});
                         });
                     }
                 }
@@ -2521,6 +2529,26 @@ mod tests {
             play(&mut r, &words);
             assert_eq!(r.draws.len(), 8*6);
             assert!(r.draws.iter().all(|v| v.rgba == (expected_alpha<<24)|0x123456));
+        }
+    }
+
+    #[test]
+    fn antialiased_textured_lines_sample_cross_neighbor() {
+        // Horizontal (x-major) AA textured line with 16x16 texture:
+        // y=12.75 lies below pixel centre 12.5 (distance < 0 -> y+1 = 13.5),
+        // y=12.25 lies above pixel centre 12.5 (distance > 0 -> y-1 = 11.5).
+        for (aa, y, expected_v) in [(1u32, 12.75f32, 13.5/16.0), (1, 12.25, 11.5/16.0), (0, 12.25, 0.0)] {
+            let mut r = Rig::new();
+            let words = [0x1008_0000, 0x0100_1000, 0x1280_019f, 0x1e00_0001, 0x2500_0000 | aa,
+                0xa000_0800, 0xa808_0010, 0xb800_0404, 0xc300_0003, 0xc700_0101, 0xc900_0103,
+                0x1604_3ddf, 0x9d00_0200, 0xd200_0003, 0xd504_3ddf,
+                0x0401_0002, 0x0f00_0000, 0x0c00_0000];
+            r.words(4096, &[0, 0, 0xffff_ffff, 8.0f32.to_bits(), y.to_bits(), 0,
+                0, 0, 0xffff_ffff, 16.0f32.to_bits(), y.to_bits(), 0]);
+            play(&mut r, &words);
+            assert_eq!(r.draws.len(), if aa == 1 { 8*6 } else { 6 });
+            assert!(r.draws.iter().all(|v| (v.v - expected_v).abs() < 1e-6 && v.q == 1.0),
+                "aa={aa} y={y} got v={} expected={expected_v}", r.draws[0].v);
         }
     }
 
