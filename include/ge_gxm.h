@@ -52,4 +52,23 @@ int ge_gxm_depth(GeGxm *, uint32_t address, uint32_t stride, const uint32_t **va
     unsigned *width, unsigned *height);
 /* Drops every buffer. Call it with ge_reset, which forgets them too. */
 void ge_gxm_forget(GeGxm *);
+
+/* Optional nonblocking presentation and fencing API (does not affect the
+ * synchronous ge_gxm_end / ge_gxm_pixels path used by standalone callers). */
+/* Directs GPU completion notifications to a caller-owned word in GXM's
+ * notification region (must be initialized to 0 before first use). */
+void ge_gxm_set_notification(GeGxm *, volatile uint32_t *slot);
+/* Ends the open scene with a fragment notification without waiting on the CPU.
+ * Sets *fence_out to the submitted fence sequence when non-NULL. */
+int ge_gxm_end_async(GeGxm *, uint32_t *fence_out);
+/* Returns the newest fence value written by the GPU so far. */
+uint32_t ge_gxm_fence_done(const GeGxm *);
+/* Waits until the GPU has completed `fence` (wrap-safe) and reclaims finished
+ * arena segments. */
+int ge_gxm_wait_fence(GeGxm *, uint32_t fence);
+/* Returns the GPU-mapped linear A8B8G8R8 surface backing `display_address`
+ * (or the first drawn buffer if 0 or unmatched) for direct presentation without
+ * readback or staging copy. Valid while the slot is kept alive by the caller. */
+int ge_gxm_present_surface(GeGxm *, uint32_t display_address,
+    const void **data, uint32_t *width, uint32_t *height, uint32_t *stride);
 #endif

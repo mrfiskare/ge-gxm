@@ -66,6 +66,18 @@ Color *surfaces_color(Surfaces *s, const GeSurface *want) {
     return NULL;
 }
 
+Color *surfaces_color_by_address(Surfaces *s, uint32_t address) {
+    uint32_t norm = address & 0x001FFFFFu;
+    Color *best = NULL;
+    for (unsigned i = 0; i < COLORS; ++i) {
+        if (!s->colors[i].bytes) continue;
+        if ((s->colors[i].is.address & 0x001FFFFFu) == norm) {
+            if (!best || s->colors[i].is.height > best->is.height) best = &s->colors[i];
+        }
+    }
+    return best;
+}
+
 /* A depth surface at least as large as the buffer drawn into. */
 static int fits(const Depth *d, const Surfaces *s, const GeSurface *want) {
     return d->width >= want->stride*s->scale && d->height >= want->height*s->scale;
@@ -182,6 +194,14 @@ void surfaces_forget_all(Surfaces *s) {
     for (unsigned i = 0; i < DEPTHS; ++i) s->depths[i].bytes = 0;
 }
 
+int surfaces_shape_exists(const Surfaces *s, uint32_t width, uint32_t height) {
+    for (unsigned i = 0; i < SHAPES; ++i) {
+        if (!s->shapes[i].target) return 1;
+        if (s->shapes[i].width == width && s->shapes[i].height == height) return 1;
+    }
+    return 0;
+}
+
 SceGxmRenderTarget *surfaces_shape(Surfaces *s, uint32_t width, uint32_t height) {
     Shape *oldest = &s->shapes[0];
     for (unsigned i = 0; i < SHAPES; ++i) {
@@ -194,7 +214,7 @@ SceGxmRenderTarget *surfaces_shape(Surfaces *s, uint32_t width, uint32_t height)
     }
     if (oldest->target) sceGxmDestroyRenderTarget(oldest->target);
     memset(oldest, 0, sizeof *oldest);
-    SceGxmRenderTargetParams params = {.width = width, .height = height, .scenesPerFrame = 1, .driverMemBlock = -1,
+    SceGxmRenderTargetParams params = {.width = width, .height = height, .scenesPerFrame = 3, .driverMemBlock = -1,
         .multisampleMode = SCE_GXM_MULTISAMPLE_NONE};
     if (sceGxmCreateRenderTarget(&params, &oldest->target)) { oldest->target = NULL; return NULL; }
     oldest->width = width; oldest->height = height; oldest->wanted = ++s->clock;

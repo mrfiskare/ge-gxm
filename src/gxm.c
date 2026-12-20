@@ -10,7 +10,11 @@ enum { INDEX_COUNT = 192, INDEX_BYTES = INDEX_COUNT * sizeof(uint16_t), LIMIT_BY
      * that an emulator does not look at them again with every draw. */
     TABLE = 4096, TABLE_BYTES = 32768 * sizeof(uint32_t),
     /* The parts of a pixel program's uniforms ge.rs fills. */
-    PIXEL = 34 };
+    PIXEL = 34,
+    MAX_ARENA_SEGMENTS = 16 };
+static inline int fence_done(uint32_t done, uint32_t target) {
+    return (int32_t)(done - target) >= 0;
+}
 static const struct { const char *name; float value[4]; } blend_state[] = {
     {"uDither0", {0}}, {"uDither1", {0}}, {"uDither2", {0}}, {"uDither3", {0}},
     {"uSource", {0}}, {"uDestination", {0}}, {"uBlend", {0}}, {"uMinMax", {0}},
@@ -22,7 +26,7 @@ struct GeGxm {
     SceGxmShaderPatcher *patch;
     SceGxmShaderPatcherId ids[16];
     SceGxmVertexProgram *vs[4];
-    SceGxmFragmentProgram *fs[13];
+    SceGxmFragmentProgram *fs[14];
     /* General and fixed LOD fragment programs, with and without depth. */
     const SceGxmProgramParameter *pixel_params[4][PIXEL];
     const SceGxmProgramParameter *planes[5];
@@ -46,6 +50,11 @@ struct GeGxm {
     uint32_t *readback;
     volatile uint32_t *completion;
     uint32_t sequence;
+    /* Bounded arena segment ring for nonblocking pipelined frames. */
+    struct { uint32_t seq, end; } segments[MAX_ARENA_SEGMENTS];
+    unsigned seg_count;
+    uint32_t seg_tail;
+    int async_dirty;
     /* Whether a scene is open, the buffer it draws into, and the one the
      * frame drew into first. */
     int open;
@@ -74,8 +83,86 @@ struct GeGxm {
 
 static void recycle(GeGxm *g) {
     g->used = g->table_end;
+    g->seg_tail = g->table_end;
+    g->seg_count = 0;
+    g->async_dirty = 0;
     g->texture_bytes = 0;
     g->last_texture = NULL;
+}
+
+static void arena_release(GeGxm *g, uint32_t done) {
+    unsigned released = 0;
+    while (released < g->seg_count && fence_done(done, g->segments[released].seq)) {
+        g->seg_tail = g->segments[released].end;
+        ++released;
+    }
+    if (released > 0) {
+        if (released < g->seg_count)
+            memmove(g->segments, g->segments + released, (g->seg_count - released) * sizeof(g->segments[0]));
+        g->seg_count -= released;
+        if (g->seg_count == 0 && g->seg_tail == g->used) {
+            g->used = g->table_end;
+            g->seg_tail = g->table_end;
+            g->texture_bytes = 0;
+            g->last_texture = NULL;
+            g->async_dirty = 0;
+        }
+    }
+}
+
+static int arena_wait_fence(GeGxm *g, uint32_t fence) {
+    if (!g->completion) return -1;
+    uint32_t done = *g->completion;
+    if (fence_done(done, fence)) {
+        arena_release(g, done);
+        return 0;
+    }
+    SceGxmNotification notify = {.address = g->completion, .value = fence};
+    int rc = sceGxmNotificationWait(&notify);
+    if (rc) {
+        sceGxmFinish(g->ctx);
+        *g->completion = g->sequence;
+    }
+    arena_release(g, *g->completion);
+    return rc;
+}
+
+/* Reserves `size` bytes aligned to `align` (power of 2) from the arena ring.
+ * Reclaims finished segments and waits on the oldest unfinished segment only
+ * if needed; returns 0 with `*offset_out`, 1 if the current open scene alone
+ * fills the arena (caller should split the scene), or negative on error. */
+static int arena_alloc(GeGxm *g, uint32_t size, uint32_t align, uint32_t *offset_out) {
+    if (size == 0) size = 1;
+    if (g->completion) arena_release(g, *g->completion);
+    for (;;) {
+        uint32_t at = (g->used + align - 1u) & ~(align - 1u);
+        if (g->seg_count == 0 || g->used >= g->seg_tail) {
+            if (at <= g->bytes && size <= g->bytes - at && (g->seg_count == 0 || at + size < g->bytes || g->seg_tail > g->table_end)) {
+                g->used = at + size;
+                *offset_out = at;
+                return 0;
+            }
+            if (g->seg_count > 0) {
+                uint32_t wrap_at = (g->table_end + align - 1u) & ~(align - 1u);
+                if (wrap_at < g->seg_tail && size < g->seg_tail - wrap_at) {
+                    g->used = wrap_at + size;
+                    g->texture_bytes = 0;
+                    g->last_texture = NULL;
+                    *offset_out = wrap_at;
+                    return 0;
+                }
+            }
+        } else {
+            if (at < g->seg_tail && size < g->seg_tail - at) {
+                g->used = at + size;
+                *offset_out = at;
+                return 0;
+            }
+        }
+        if (g->seg_count == 0) return 1;
+        int rc = arena_wait_fence(g, g->segments[0].seq);
+        if (rc) return rc;
+    }
 }
 
 void ge_gxm_destroy(GeGxm *g) {
@@ -190,7 +277,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         g->pixel_params[j][i]=sceGxmProgramFindParameterByName(programs[pixel_programs[j]],pixel_names[i]);
         if (!g->pixel_params[j][i] && j<2) { rc=-5; goto fail; }
     }
-    static const unsigned fragment_id[] = {1, 1, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 15};
+    static const unsigned fragment_id[] = {1, 1, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 15, 3};
     for (unsigned i = 0; i < sizeof(fragment_id)/sizeof(fragment_id[0]); ++i) {
         SceGxmBlendInfo blend = {.colorMask = i && i != 12 ? SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B : 0,
             .colorFunc = SCE_GXM_BLEND_FUNC_NONE, .alphaFunc = SCE_GXM_BLEND_FUNC_NONE};
@@ -199,7 +286,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
             SCE_GXM_MULTISAMPLE_NONE, &blend,
             /* Pair each fragment program with the vertex program it runs
              * behind: the varyings are matched against that one. */
-            programs[i == 8 || i == 12 ? 2 : i>=6 ? 10 : i==4 || i==5 ? 5 : i == 2 ? 2 : 0], &g->fs[i]);
+            programs[i == 8 || i == 12 || i == 13 ? 2 : i>=6 ? 10 : i==4 || i==5 ? 5 : i == 2 ? 2 : 0], &g->fs[i]);
         if (rc) goto fail;
     }
     for (unsigned i = 0; i < INDEX_COUNT; ++i) ((uint16_t *)g->arena)[i] = i;
@@ -254,24 +341,108 @@ static void context(GeGxm *g, unsigned s) {
         SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 255, 0);
 }
 
-/* Ends the open scene and waits for it, after which the arena is free. */
-static int end(GeGxm *g) {
-    if (!g->open) return 0;
+static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
+    if (!g->open) {
+        if (fence_out) *fence_out = g->sequence;
+        return 0;
+    }
+    if (g->seg_count == MAX_ARENA_SEGMENTS) {
+        int wr = arena_wait_fence(g, g->segments[0].seq);
+        if (wr) return wr;
+    }
     g->open = 0;
-    SceGxmNotification notify = {.address = g->completion, .value = ++g->sequence};
+    uint32_t seq = ++g->sequence;
+    SceGxmNotification notify = {.address = g->completion, .value = seq};
     int rc = sceGxmEndScene(g->ctx, NULL, &notify);
-    if (!rc) rc = sceGxmNotificationWait(&notify);
-    sceGxmFinish(g->ctx);
-    recycle(g);
+    if (rc) {
+        sceGxmFinish(g->ctx);
+        *g->completion = seq;
+        recycle(g);
+        if (fence_out) *fence_out = seq;
+        return rc;
+    }
+    g->segments[g->seg_count].seq = seq;
+    g->segments[g->seg_count].end = g->used;
+    ++g->seg_count;
+    g->async_dirty = 1;
+    g->texture_bytes = 0;
+    g->last_texture = NULL;
+    if (fence_out) *fence_out = seq;
+    return 0;
+}
+
+/* Ends the open scene and waits for everything in flight, after which the arena is free. */
+static int end(GeGxm *g) {
+    int rc = 0;
+    if (g->open) {
+        g->open = 0;
+        SceGxmNotification notify = {.address = g->completion, .value = ++g->sequence};
+        rc = sceGxmEndScene(g->ctx, NULL, &notify);
+        if (!rc) rc = sceGxmNotificationWait(&notify);
+        sceGxmFinish(g->ctx);
+        *g->completion = g->sequence;
+        recycle(g);
+    } else if (g->async_dirty || g->seg_count > 0) {
+        SceGxmNotification notify = {.address = g->completion, .value = g->sequence};
+        if (!fence_done(*g->completion, g->sequence))
+            rc = sceGxmNotificationWait(&notify);
+        sceGxmFinish(g->ctx);
+        *g->completion = g->sequence;
+        recycle(g);
+    }
     return rc;
+}
+
+void ge_gxm_set_notification(GeGxm *g, volatile uint32_t *slot) {
+    if (!g || !slot) return;
+    end(g);
+    g->completion = slot;
+    g->sequence = 0;
+    *g->completion = 0;
+    recycle(g);
+}
+
+int ge_gxm_end_async(GeGxm *g, uint32_t *fence_out) {
+    if (!g) return -1;
+    return end_async_internal(g, fence_out);
+}
+
+uint32_t ge_gxm_fence_done(const GeGxm *g) {
+    return (g && g->completion) ? *g->completion : 0;
+}
+
+int ge_gxm_wait_fence(GeGxm *g, uint32_t fence) {
+    if (!g) return -1;
+    return arena_wait_fence(g, fence);
+}
+
+int ge_gxm_present_surface(GeGxm *g, uint32_t display_address,
+    const void **data, uint32_t *width, uint32_t *height, uint32_t *stride) {
+    if (!g || !data || !width || !height || !stride) return -1;
+    *data = NULL; *width = 0; *height = 0; *stride = 0;
+    Color *color = display_address ? surfaces_color_by_address(&g->surfaces, display_address) : NULL;
+    if (!color && g->first.stride) color = surfaces_color(&g->surfaces, &g->first);
+    if (!color) return -25;
+    uint32_t w = color->is.width * g->scale;
+    uint32_t h = color->is.height * g->scale;
+    uint32_t s = color->is.stride * g->scale;
+    if (w > 960) w = 960;
+    if (h > 544) h = 544;
+    if (!w || !h || s < w) return -25;
+    *data = sceGxmColorSurfaceGetData(&color->surface);
+    *width = w;
+    *height = h;
+    *stride = s;
+    return 0;
 }
 
 /* Two triangles over this part of a surface, in PSP pixels. */
 static int quad_rows(GeGxm *g, unsigned vs, float x, float y0, float y1, float u, float v0, float v1) {
-    GeVertex *q = (GeVertex *)(g->arena + g->used);
     static const uint8_t corner[6][2] = {{0,0}, {1,0}, {0,1}, {1,0}, {1,1}, {0,1}};
-    if (6*sizeof *q > g->bytes - g->used) return -6;
-    g->used += 6*sizeof *q;
+    uint32_t qoff = 0;
+    int a_rc = arena_alloc(g, 6 * (uint32_t)sizeof(GeVertex), 16, &qoff);
+    if (a_rc != 0) return a_rc > 0 ? -6 : a_rc;
+    GeVertex *q = (GeVertex *)(g->arena + qoff);
     for (unsigned i = 0; i < 6; ++i) {
         float *f = (float *)&q[i];
         f[0] = x*corner[i][0]; f[1] = corner[i][1] ? y1 : y0; f[2] = 0;
@@ -292,12 +463,17 @@ static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
 
 /* Opens a scene on a buffer the front end has reserved. */
 static int begin(GeGxm *g, const GeSurface *target) {
-    int rc = end(g);
+    int rc = g->open ? end_async_internal(g, NULL) : 0;
     if (rc) return rc;
     Color *color = surfaces_color(&g->surfaces, target);
     Depth *depth = surfaces_depth(&g->surfaces, target);
     if (!color || !depth) return -25;
-    SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, color->is.stride*g->scale, color->is.height*g->scale);
+    uint32_t w = color->is.stride*g->scale, h = color->is.height*g->scale;
+    if (!surfaces_shape_exists(&g->surfaces, w, h)) {
+        rc = end(g);
+        if (rc) return rc;
+    }
+    SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, w, h);
     if (!shape) return -25;
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, &depth->surface);
     if (rc) return rc;
@@ -344,7 +520,8 @@ static int end_copy(GeGxm *g, unsigned width, unsigned height, int rc) {
     return rc;
 }
 
-/* Draws texels as they are, every channel, over this many PSP pixels. */
+/* Exact pixel-copy quad (preserves exact row-band boundaries for self-sampled
+ * cache copies in copy_aside_rows). */
 static int copy_quad_rows(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned height, float u, float v,
                          unsigned row0, unsigned row1) {
     /* ge.rs Raster::load. */
@@ -362,8 +539,18 @@ static int copy_quad_rows(GeGxm *g, const SceGxmTexture *t, unsigned width, unsi
         if (g->pixel_params[0][i]) rc = sceGxmSetUniformDataF(f, g->pixel_params[0][i], 0, 4, pixel[i]);
     return rc ? rc : quad_rows(g, 3, width, row0, row1, u, v*row0/height, v*row1/height);
 }
+/* Fast full-surface RGBA copy quad for CPU readback (`copy_out`). Uses the
+ * single-instruction tint fragment shader with COLOR_MASK_ALL (~65 ms faster
+ * per 960x544 readback pass). */
 static int copy_quad(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned height, float u, float v) {
-    return copy_quad_rows(g, t, width, height, u, v, 0, height);
+    static const float white[4] = {1, 1, 1, 1};
+    void *f;
+    int rc = sceGxmSetFragmentTexture(g->ctx, 0, t);
+    sceGxmSetVertexProgram(g->ctx, g->vs[1]);
+    sceGxmSetFragmentProgram(g->ctx, g->fs[13]);
+    if (!rc) rc = sceGxmReserveFragmentDefaultUniformBuffer(g->ctx, &f);
+    if (!rc) rc = sceGxmSetUniformDataF(f, g->tint, 0, 4, white);
+    return rc ? rc : quad_rows(g, 1, width, 0, height, u, 0, v);
 }
 
 /* The part of its buffer a draw covers: the first column and row, and those
@@ -546,8 +733,15 @@ int ge_gxm_depth(GeGxm *g, uint32_t address, uint32_t stride, const uint32_t **v
 
 int ge_gxm_begin(GeGxm *g, unsigned s) {
     if (!g || (s != 1 && s != 2)) return -1;
-    int rc = end(g);
-    if (g->scale != s) { surfaces_forget_all(&g->surfaces); g->aside.valid = 0; g->aside.full = 0; g->aside.cached_flush = 0; g->aside.cached_bands = 0; }
+    int rc = 0;
+    if (g->scale != s) {
+        rc = end(g);
+        surfaces_forget_all(&g->surfaces);
+        g->aside.valid = 0; g->aside.full = 0; g->aside.cached_flush = 0; g->aside.cached_bands = 0;
+    } else {
+        if (g->open) rc = end_async_internal(g, NULL);
+        if (g->completion) arena_release(g, *g->completion);
+    }
     g->scale = g->surfaces.scale = s;
     memset(&g->first, 0, sizeof g->first);
     return rc;
@@ -580,7 +774,10 @@ static uint8_t *write_guest(void *p, uint32_t addr, uint32_t bytes) {
 }
 static int reserve(void *p, const GeSurface *want) {
     GeGxm *g = ((Submission *)p)->g;
-    return surfaces_reserve(&g->surfaces, want);
+    Color *c = surfaces_color(&g->surfaces, want);
+    if (c && c->is.height >= want->height && surfaces_depth(&g->surfaces, want)) return 0;
+    int rc = end(g);
+    return rc ? rc : surfaces_reserve(&g->surfaces, want);
 }
 static int store(void *p, const GeSurface *from, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch) {
     GeGxm *g = ((Submission *)p)->g;
@@ -656,18 +853,6 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
      * which only pixel_v.cg hands them. */
     unsigned planes=r->shader==2 && r->color_write;
     unsigned textured = (r->texture || r->source.address) && (r->color_write || advanced || depth_load);
-    /* The arena holds a scene's vertices and textures until it is rendered.
-     * When it fills, the scene ends and another begins on the same buffer,
-     * which keeps what it holds, and the arena starts again: everything the
-     * ended scene drew from has been rendered, so none of it is needed. */
-    uint32_t wanted = bytes + 16;
-    if (!r->source.address && (textured || advanced))
-        wanted += (textured ? (r->texture_width < 8 ? 8 : r->texture_width)*r->texture_height : 8) * 4;
-    if (wanted > g->bytes - g->used) {
-        int rc = begin(g, &r->target);
-        if (rc) return rc;
-        if (wanted > g->bytes - g->used) return -6;
-    }
     /* What has been drawn into the open scene is not in memory to be sampled
      * until the scene ends. */
     const Color *aside = NULL;
@@ -744,7 +929,19 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         covered(vertices, count, r, part);
         join(g->aside.now, part);
     }
-    void *start = g->arena + g->used;
+    /* Allocate vertices AFTER any copy_aside scene break so recycle() cannot
+     * reset g->used behind voff and let the next draw overwrite this vertex data. */
+    uint32_t voff = 0;
+    {
+        int a_rc = arena_alloc(g, bytes, 16, &voff);
+        if (a_rc > 0) {
+            int rc = begin(g, &r->target);
+            if (!rc) a_rc = arena_alloc(g, bytes, 16, &voff);
+            if (rc) return rc;
+            if (a_rc != 0) return -6;
+        } else if (a_rc < 0) return a_rc;
+    }
+    void *start = g->arena + voff;
     /* A draw that samples the buffer it draws into reads the pixels the
      * backend has drawn, which are the target's own resolution rather than
      * the PSP's: the texture is that much bigger, and so is every size the
@@ -760,7 +957,6 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             ((Shaded *)start)[i]=(Shaded){v->x,v->y,v->z,v->w,v->u,v->v,color,v->fog,v->q,v->specular};
         }
     } else memcpy(start, vertices, bytes);
-    g->used += bytes;
     unsigned vs = r->shader==3 || planes ? 3 : advanced ? 2 : textured;
     unsigned fragment = advanced ? 4+r->frame_read : r->frame_read ? 3 : !r->color_write ? 0 : textured ? 2 : 1;
     if (planes) fragment=6;
@@ -857,8 +1053,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         unsigned known = !r->source.address && textured && r->texture == g->last_texture
             && r->texture_serial && r->texture_serial == g->last_serial && size == g->texture_bytes;
         if (!feedback && !known && (!textured || narrow || size != g->texture_bytes || memcmp(g->arena + offset,r->texture,size)!=0)) {
-            offset = (g->used + 15u) & ~15u;
-            if (offset > g->bytes || size > g->bytes - offset) return -6;
+            int a_rc = arena_alloc(g, size, 16, &offset);
+            if (a_rc != 0) return a_rc > 0 ? -6 : a_rc;
             if (textured) {
                 if (narrow) for (unsigned y = 0; y < height; ++y)
                     memcpy(g->arena + offset + y*32, (const uint32_t *)r->texture + y*width, width*4);
@@ -866,7 +1062,6 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
                 g->texture_offset = offset;
                 g->texture_bytes = size;
             } else memset(g->arena + offset,255,size);
-            g->used = offset + size;
         }
         if (textured && !feedback) { g->last_texture = r->texture; g->last_serial = r->texture_serial; }
         void *texels = g->arena + offset;

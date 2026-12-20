@@ -45,6 +45,7 @@ void surfaces_forget(Surfaces *, const GeSurface *);
 void surfaces_forget_all(Surfaces *);
 void surfaces_destroy(Surfaces *);
 Color *surfaces_color(Surfaces *, const GeSurface *);
+Color *surfaces_color_by_address(Surfaces *, uint32_t address);
 Depth *surfaces_depth(Surfaces *, const GeSurface *);
 /* The depth buffer at this place in video memory, whichever of its mirrors
  * names it and however large it is. */
@@ -52,4 +53,5 @@ const Depth *surfaces_depth_at(const Surfaces *, uint32_t address, uint32_t stri
 /* Somewhere to copy this buffer to, or NULL if there is no room. */
 Color *surfaces_shade(Surfaces *, const GeSurface *);
 SceGxmRenderTarget *surfaces_shape(Surfaces *, uint32_t width, uint32_t height);
+int surfaces_shape_exists(const Surfaces *, uint32_t width, uint32_t height);
 #endif
