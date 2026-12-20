@@ -172,9 +172,10 @@ __nativecolor __regformat unsigned char4 main(
     uniform float4 failOp, uniform float4 uvS0, uniform float4 uvS1,
     uniform float4 uvT0, uniform float4 uvT1, uniform float4 uvLod,
     uniform float4 frame, uniform float4 uvQ0, uniform float4 uvQ1, uniform float4 mips,
-    uniform float4 edgeX, uniform float4 edgeY, uniform float4 edgeC, uniform float4 scissor
+    uniform float4 edgeX, uniform float4 edgeY, uniform float4 edgeC, uniform float4 scissor,
+    uniform float4 depth0, uniform float4 depth1
 #ifdef WRITE_DEPTH
-    , uniform float4 depth0, uniform float4 depth1, out float depth:DEPTH
+    , out float depth:DEPTH
 #endif
     ) : COLOR {
     // The pixel the fragment covers, from pixel_v.cg's varying: WPOS does reach the shader, but a texture
@@ -187,8 +188,9 @@ __nativecolor __regformat unsigned char4 main(
 #ifdef WRITE_DEPTH
     float gone=0;
     float2 from=px-float2(depth0.w,depth1.w);
-    float deep=depth0.x+depth0.y*from.x+depth0.z*from.y+floor((depth1.x+depth1.y*from.x+depth1.z*from.y)*(1.0/16384));
-    deep=(clamp(deep,0,65535)+1)*(1.0/131072);
+    float deep=clamp(depth0.x+depth0.y*from.x+depth0.z*from.y+floor((depth1.x+depth1.y*from.x+depth1.z*from.y)*(1.0/16384)),0,65535);
+    if (fixA.w+fixB.w>0.5 && (deep<fixA.w-0.5 || deep>65535.5-fixB.w)) DROP;
+    deep=(deep+1)*(1.0/131072);
 #endif
     // The GE's scissor, inclusive: GXM's region clip leaves whole tiles. The
     // fragment's centre is compared with the edges, which are always at least
@@ -298,6 +300,13 @@ __nativecolor __regformat unsigned char4 main(
     if ((a-test.x)*(test.y-a)*test.z<0 || stencilPasses*alphaOp.w<-0.01) DROP;
     if (colorRef.a==1 || (colorRef.a==3 && !all(masked==(unsigned char3)colorRef.rgb)) ||
         (colorRef.a==4 && all(masked==(unsigned char3)colorRef.rgb))) DROP;
+#ifndef WRITE_DEPTH
+    if (fixA.w+fixB.w>0.5) {
+        float2 from=px-float2(depth0.w,depth1.w);
+        float deep=clamp(depth0.x+depth0.y*from.x+depth0.z*from.y+floor((depth1.x+depth1.y*from.x+depth1.z*from.y)*(1.0/16384)),0,65535);
+        if (deep<fixA.w-0.5 || deep>65535.5-fixB.w) DROP;
+    }
+#endif
 #ifdef WRITE_DEPTH
     // colorMask.w is a depth on the far side of every one the GE has.
     depth=gone>0.5 ? colorMask.w : deep;

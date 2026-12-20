@@ -515,37 +515,6 @@ fn frame_texture(ge: &GeState, vram: &Vram) -> Option<(usize,Surface,u32,u32,u32
     Some((index, buffer, row, column, w.min(buffer.stride-column), h.min(buffer.height-row)))
 }
 
-/// A vertex on the segment from `a` to `b`, `t` of the way along. The GE
-/// interpolates in screen space, so every one of these is linear in it.
-fn between(a: &Vertex, b: &Vertex, t: f32) -> Vertex {
-    let mix = |x: f32, y: f32| x + (y - x)*t;
-    let color = |a: u32, b: u32| [0, 8, 16, 24].into_iter().fold(0, |out, shift| {
-        let channel = mix(((a >> shift) & 255) as f32, ((b >> shift) & 255) as f32);
-        out | ((channel.clamp(0.0, 255.0) + 0.5) as u32) << shift
-    });
-    Vertex { x: mix(a.x,b.x), y: mix(a.y,b.y), z: mix(a.z,b.z), rgba: color(a.rgba,b.rgba), specular: color(a.specular,b.specular),
-        u: mix(a.u,b.u), v: mix(a.v,b.v), w: mix(a.w,b.w), fog: mix(a.fog,b.fog),
-        q: mix(a.q,b.q) }
-}
-
-/// The triangle's corners after cutting it at one depth plane: the part on
-/// the side the GE keeps, as a fan starting at the first corner.
-fn cut_depth(poly: &[Vertex], depth: f32, keep_above: bool, out: &mut [Vertex; 8]) -> usize {
-    let inside = |v: &Vertex| if keep_above { v.z >= depth } else { v.z <= depth };
-    let mut n = 0;
-    for i in 0..poly.len() {
-        if n + 2 > out.len() { break }
-        let (a, b) = (&poly[i], &poly[(i+1) % poly.len()]);
-        let (ina, inb) = (inside(a), inside(b));
-        if ina { out[n] = *a; n += 1; }
-        if ina != inb && b.z != a.z {
-            out[n] = between(a, b, (depth - a.z)/(b.z - a.z));
-            n += 1;
-        }
-    }
-    n
-}
-
 /// Whether the texture matrix divides the coordinates it generates by their
 /// third component, which the GE does per pixel (PPSSPP's
 /// `MatrixNeedsProjection`, nativeres `Texgen::projective`).
@@ -1392,7 +1361,10 @@ impl Visitor<'_> {
         // its own: only that program's depth is the GE's on a slope. Without
         // the test it does not write depth either.
         let deep = ge.used(0x23)!=0;
-        let generic = generic || second || cut || (3..=5).contains(&prim) && !clear && deep;
+        let minz = ge.used(0xd6).min(65535);
+        let maxz = ge.used(0xd7).min(65535);
+        let depth_range = !through && (minz > 0 || maxz < 65535);
+        let generic = generic || second || cut || (3..=5).contains(&prim) && ((!clear && deep) || depth_range);
         let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
         let matrix=transform.as_ref().map(|_| {
             let m=&ge.matrices;
@@ -1481,6 +1453,8 @@ impl Visitor<'_> {
             raster.pixel[4] = [(blend_mode&15) as f32,(blend_mode>>4&15) as f32,(blend_mode>>8) as f32,blend as u32 as f32];
             raster.pixel[5] = packed(ge.used(0xe0));
             raster.pixel[6] = packed(ge.used(0xe1));
+            raster.pixel[5][3] = if depth_range && (3..=5).contains(&prim) { minz as f32 } else { 0.0 };
+            raster.pixel[6][3] = if depth_range && (3..=5).contains(&prim) { (65535 - maxz) as f32 } else { 0.0 };
             raster.pixel[7] = packed(mask);
             raster.pixel[7][3]=if write_alpha {0.0} else {255.0};
             if shader_stencil.is_some() || partial_clear { raster.pixel[7][3]=alpha_mask as f32; }
@@ -1672,7 +1646,7 @@ impl Visitor<'_> {
             let mut rest = v;
             while !rest.is_empty() {
                 let mut n = rest.len();
-                if generic && (raster.depth_test|raster.depth_write) != 0 {
+                if generic && ((raster.depth_test|raster.depth_write) != 0 || depth_range) {
                     let level = |t: &[Vertex]| t.iter().all(|v| v.z == rest[0].z);
                     n = 3*rest.chunks_exact(3).take_while(|t| level(t)).count().max(1);
                     [raster.pixel[25],raster.pixel[26]] = depth_plane(&rest[..3]);
@@ -1789,10 +1763,6 @@ impl Visitor<'_> {
             let depth=(z*DEPTHS) as u32;
             through || (ge.used(0xd6)..=ge.used(0xd7)).contains(&depth)
         };
-        // The depth range in the same units as a vertex's depth. A fragment's
-        // is a whole number, rounded down: up to the next one it is in range.
-        let (low,high)=(ge.used(0xd6).min(65535) as f32/DEPTHS,
-            (ge.used(0xd7).min(65535) as f32+255.0/256.0)/DEPTHS);
         let viewport = near_cut::Viewport {
             centre:[0x45,0x46].map(|op| nativeres_core::ge_state::float24(ge.used(op))),
             scale:[0x42,0x43].map(|op| nativeres_core::ge_state::float24(ge.used(op))),
@@ -1960,26 +1930,17 @@ impl Visitor<'_> {
                 }
                 for tri in pieces[..used].chunks_exact(3) {
                 if tri.iter().any(|v| v.z<0.0) { continue; }
-                // The GE keeps the fragments whose depth lies in its range
-                // and drops the rest (ppsspp-ref Software/Rasterizer.cpp,
-                // minz and maxz). Depth is linear in screen space, as every
-                // value the GE interpolates is, so cutting the triangle at
-                // the two planes leaves exactly those fragments. Through mode has
-                // no range (FuncId.cpp, applyDepthRange).
-                let mut polygon=[Vertex::default();8];
-                polygon[..3].copy_from_slice(tri);
-                let mut count=3usize;
-                if transform.is_some() {
-                    for (depth,above) in [(low,true),(high,false)] {
-                        let mut next=[Vertex::default();8];
-                        count=cut_depth(&polygon[..count],depth,above,&mut next);
-                        polygon=next;
-                        if count<3 { break }
-                    }
+                // MINZ/MAXZ are tested per fragment against the GE's fixed-point
+                // depth plane in pixel_f.cg; only cull triangles wholly outside
+                // the range here so perspective UVs and subpixel edges stay intact.
+                if depth_range {
+                    if minz > maxz { continue; }
+                    let zs = [0, 1, 2].map(|k| (tri[k].z * DEPTHS) as u32);
+                    let (z_lo, z_hi) = (*zs.iter().min().unwrap(), *zs.iter().max().unwrap());
+                    if z_hi.saturating_add(1) < minz || z_lo > maxz.saturating_add(1) { continue; }
+                    if z_lo == z_hi && (z_lo < minz || z_lo > maxz) { continue; }
                 }
-                if count<3 { continue }
-                for fan in 0..count-2 {
-                let (a,b,last)=(polygon[0],polygon[fan+1],polygon[fan+2]);
+                let (a,b,last)=(tri[0],tri[1],tri[2]);
                 if !clear && ge.used(0x1d)!=0 {
                     let area = (b.x-a.x)*(last.y-a.y)-(b.y-a.y)*(last.x-a.x);
                     if area==0.0 || (area>0.0)!=(ge.used(0x9b)!=0) { continue; }
@@ -2008,7 +1969,6 @@ impl Visitor<'_> {
                 }
                 n+=3;
                 if n==batch.len() { submit(&batch,None)?; n=0; }
-                }
                 }
             }
         }
@@ -3916,6 +3876,96 @@ mod tests {
         assert_eq!((w, h, levels), (512, 256, 1));
         let last = unsafe { ptr.cast::<u32>().add(255 * 512 + 511).read() };
         assert_eq!(last, 0xff12_3456);
+    }
+
+    #[test]
+    fn depth_range_keeps_original_triangle_geometry_and_sets_bounds() {
+        struct Capture { rig: Rig, rasters: Vec<(u32, [[f32;4];33], Vec<Vertex>)> }
+        extern "C" fn read_cap(p: *mut c_void, addr: u32, n: u32) -> *const u8 {
+            read(unsafe { &mut (*p.cast::<Capture>()).rig as *mut Rig }.cast(), addr, n)
+        }
+        extern "C" fn draw_cap(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+            let cap = unsafe { &mut *p.cast::<Capture>() };
+            let r = unsafe { &*r };
+            cap.rasters.push((r.shader, r.pixel, unsafe { slice::from_raw_parts(v, n as usize).to_vec() }));
+            0
+        }
+        let run_case = |through: bool, minz: u32, maxz: u32, z0: f32, z1: f32, z2: f32| {
+            let mut cap = Capture { rig: Rig::new(), rasters: Vec::new() };
+            let mut ge = Ge::new();
+            let tex = BASE + 2048;
+            cap.rig.words(2048, &[0xffff_ffff; 16]);
+            let mut cmds = vec![
+                0x1008_0000, 0x0100_0400, 0x1600_0000 | (271<<10) | 479,
+                0x9d00_0200, 0xd200_0003, 0xe900_00ff, 0xd500_0000 | (271<<10) | 479,
+                0x1e00_0001, 0xa000_0000 | (tex & 0x00ff_fff0), 0xa800_0000 | ((tex >> 8) & 0x000f_0000) | 4,
+                0xb800_0202, 0xc300_0003, 0xc700_0101, 0xc900_0103, 0xcb00_0000,
+                0xd600_0000 | minz, 0xd700_0000 | maxz,
+            ];
+            let f24 = |v: f32| v.to_bits() >> 8;
+            if through {
+                cmds.push(0x1280_0183);
+                cmds.push(0x0403_0003);
+                cmds.push(0x0f00_0000);
+                cmds.push(0x0c00_0000);
+                let mut vwords = Vec::new();
+                for (u, vv, x, y, z) in [(0.0f32, 0.0f32, 0.0f32, 0.0f32, z0), (4.0, 0.0, 64.0, 0.0, z1), (0.0, 4.0, 0.0, 64.0, z2)] {
+                    vwords.extend([u.to_bits(), vv.to_bits(), x.to_bits(), y.to_bits(), z.to_bits()]);
+                }
+                cap.rig.words(1024, &vwords);
+            } else {
+                cmds.push(0x1c00_0000); // depth clip off
+                cmds.push(0x3a00_0000);
+                for &m in &[1.0f32,0.,0., 0.,1.,0., 0.,0.,1., 0.,0.,0.] { cmds.push(0x3b00_0000 | f24(m)); }
+                cmds.push(0x3c00_0000);
+                for &m in &[1.0f32,0.,0., 0.,1.,0., 0.,0.,1., 0.,0.,0.] { cmds.push(0x3d00_0000 | f24(m)); }
+                cmds.push(0x3e00_0000);
+                for &m in &[1.0f32,0.,0.,0., 0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.] { cmds.push(0x3f00_0000 | f24(m)); }
+                cmds.push(0x4200_0000 | f24(128.0));
+                cmds.push(0x4300_0000 | f24(128.0));
+                cmds.push(0x4400_0000 | f24(65280.0));
+                cmds.push(0x4500_0000 | f24(128.0));
+                cmds.push(0x4600_0000 | f24(128.0));
+                cmds.push(0x4700_0000 | f24(0.0));
+                cmds.push(0x4c00_0000); cmds.push(0x4d00_0000);
+                cmds.push(0x1200_0183);
+                cmds.push(0x0403_0003);
+                cmds.push(0x0f00_0000);
+                cmds.push(0x0c00_0000);
+                let mut vwords = Vec::new();
+                for (u, vv, x, y, z) in [(0.0f32, 0.0f32, 0.0f32, 0.0f32, z0), (1.0, 0.0, 1.0, 0.0, z1), (0.0, 1.0, 0.0, 1.0, z2)] {
+                    vwords.extend([u.to_bits(), vv.to_bits(), x.to_bits(), y.to_bits(), z.to_bits()]);
+                }
+                cap.rig.words(1024, &vwords);
+            }
+            cap.rig.words(0, &cmds);
+            assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+            let user = (&mut cap as *mut Capture).cast();
+            assert_eq!(unsafe { ge_run(&mut ge, 0, 100, Some(read_cap), Some(draw_cap), user) }, 0);
+            cap.rasters
+        };
+
+        // Crossing MAXZ keeps original 3 uncut vertices and sets shader depth range bounds.
+        let hit = run_case(false, 4096, 49151, 0.25, 0.875, 0.25);
+        assert_eq!(hit.len(), 1);
+        let (shader, pixel, verts) = &hit[0];
+        assert_eq!(verts.len(), 3);
+        assert_eq!(*shader, 3);
+        assert_eq!(pixel[5][3], 4096.0);
+        assert_eq!(pixel[6][3], (65535 - 49151) as f32);
+        assert!(pixel[25][1] != 0.0 || pixel[26][1] != 0.0);
+        assert_eq!((verts[0].x, verts[1].x, verts[2].x), (128.0, 256.0, 128.0));
+        assert_eq!(verts[1].z, (0.875f32 * 65280.0) as u32 as f32 / DEPTHS);
+
+        // Wholly outside [minz, maxz] and inverted range emit nothing.
+        assert!(run_case(false, 0, 8192, 0.5, 0.6, 0.5).is_empty());
+        assert!(run_case(false, 40000, 10000, 0.25, 0.75, 0.25).is_empty());
+
+        // Through mode ignores depth range.
+        let thr = run_case(true, 1000, 2000, 5000.0, 6000.0, 5000.0);
+        assert_eq!(thr.len(), 1);
+        assert_eq!(thr[0].1[5][3], 0.0);
+        assert_eq!(thr[0].1[6][3], 0.0);
     }
 }
 

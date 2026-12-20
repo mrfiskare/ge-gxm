@@ -187,7 +187,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     static const unsigned pixel_programs[] = {9, 12, 13, 14};
     for (unsigned j=0;j<4;j++) for (unsigned i=0;i<PIXEL;i++) {
         g->pixel_params[j][i]=sceGxmProgramFindParameterByName(programs[pixel_programs[j]],pixel_names[i]);
-        if (!g->pixel_params[j][i] && j<2 && (j || (i!=25 && i!=26))) { rc=-5; goto fail; }
+        if (!g->pixel_params[j][i] && j<2) { rc=-5; goto fail; }
     }
     static const unsigned fragment_id[] = {1, 1, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 15};
     for (unsigned i = 0; i < sizeof(fragment_id)/sizeof(fragment_id[0]); ++i) {
@@ -552,7 +552,7 @@ static int slopes(const GeVertex *v, uint32_t count, const GeRaster *r) {
     /* No depth fails these two tests, so that program cannot drop a fragment
      * (pixel_f.cg DROP): not for a draw that may have to. */
     if (pixel[13][0] > 0 || pixel[13][1] < 255 || pixel[13][2] < 0 || pixel[16][3] || pixel[14][0] > 0
-        || pixel[14][1] < 255 || pixel[14][2] < 0) return 0;
+        || pixel[14][1] < 255 || pixel[14][2] < 0 || pixel[5][3] + pixel[6][3] > 0.5f) return 0;
     for (uint32_t i = 0; i < count; ++i)
         if (v[i].x < r->scissor[0] || v[i].y < r->scissor[1] || v[i].x > r->scissor[2]+1.0f || v[i].y > r->scissor[3]+1.0f) return 0;
     return 1;

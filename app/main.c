@@ -36,7 +36,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush", "clamped doubled specular blend"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush", "clamped doubled specular blend", "textured depth range"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -980,6 +980,35 @@ static void fixture(unsigned mode) {
         vertex(336,60,65280,GREEN); vertex(336,220,65280,GREEN); vertex(80,220,0,GREEN);
         cmd(0x04, 3 << 16 | 6);
     }
+    if (mode==145) {
+        /* Perspective-projected textured quad crossed by MAXZ (57120): the
+         * kept seam at u=0.5 lands at x=272 only when geometry is left uncut
+         * and MINZ/MAXZ are tested per fragment. */
+        for (unsigned y=0; y<4; ++y) for (unsigned x=0; x<4; ++x)
+            ram[TEXELS/4 + y*4 + x] = 0xff000000 | (x<2 ? RED : GREEN);
+        cmd(0xa0, TEXELS); cmd(0xa8, 0x080004); cmd(0xb8, 0x0202);
+        cmd(0xc3, 3); cmd(0xc6, 0); cmd(0xc7, 0x101); cmd(0xc9, 0x103); cmd(0xcb, 0); cmd(0x1e, 1);
+        cmd(0xd6, 0); cmd(0xd7, 57120); cmd(0x1c, 0);
+        static const float id3[] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
+        static const float proj[] = {3,0,0,2, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        cmd(0x3a, 0); for (unsigned i=0; i<12; ++i) cmd_float(0x3b, id3[i]);
+        cmd(0x3c, 0); for (unsigned i=0; i<12; ++i) cmd_float(0x3d, id3[i]);
+        cmd(0x3e, 0); for (unsigned i=0; i<16; ++i) cmd_float(0x3f, proj[i]);
+        cmd_float(0x42, 256); cmd_float(0x43, 160); cmd_float(0x44, 65280);
+        cmd_float(0x45, 80); cmd_float(0x46, 60); cmd_float(0x47, 0);
+        cmd(0x4c, 0); cmd(0x4d, 0);
+        cmd(0x12, 0x180 | 0x1c | 3); cmd(0x01, cursor*4);
+        static const float v[6][5] = {
+            {0,0, 0,0,0}, {1,0, 1,0,3}, {0,1, 0,1,0},
+            {1,0, 1,0,3}, {1,1, 1,3,3}, {0,1, 0,1,0},
+        };
+        for (unsigned i=0; i<6; ++i) {
+            memcpy(ram + cursor, v[i], 2*sizeof(float)); cursor += 2;
+            ram[cursor++] = 0xffffffffu;
+            memcpy(ram + cursor, v[i] + 2, 3*sizeof(float)); cursor += 3;
+        }
+        cmd(0x04, 3 << 16 | 6);
+    }
     if (mode==88) {
         /* A list that draws into a second buffer and then samples it from
          * the first: the GE holds both in memory, a backend holds each as
@@ -1633,6 +1662,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==123) return x>=64 && x<320 && y>=64 && y<192 ? y<128 ? GREEN : RED : BLUE;
     if (mode==124) return GREEN;
     if (mode==125) return x>=32 && x<408 && (x-32)%104<64 && y>=64 && y<128 ? 0x0000ff00 : BLUE;
+    if (mode==145) return y>=60 && y<220 && x>=80 && x<304 ? (x<272 ? RED : GREEN) : BLUE;
     if (mode==142) return y>=64 && y<128 ? GREEN : BLUE;
     if (mode==143) return x<64 && y<64 ? (x<32 ? 0x00636363u : 0x00c6c6c6u) : BLUE;
     if (mode==134) return x<256 && y<128 ? GREEN : BLUE;
