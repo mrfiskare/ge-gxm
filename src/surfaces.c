@@ -4,10 +4,12 @@
 
 enum { ALIGN = 4096 };
 
-/* The lowest place with this much room between what is already held. A color
- * surface also does not begin inside an earlier one that is gone: Vita3K 4691
- * keeps that one, and takes the new one for a part of it. */
-static int find(const Surfaces *s, uint32_t bytes, int clear, uint32_t *at) {
+/* The lowest place with this much room between what is already held. When
+ * `clear` is set, a surface also avoids overlapping any previously used slot
+ * unless it matches that slot's exact offset, byte size, dimensions and kind:
+ * Vita3K 4691 keeps earlier surfaces cached by address and aliases new ones
+ * that overlap them. */
+static int find(const Surfaces *s, uint32_t bytes, uint32_t width, uint32_t height, uint32_t kind, int clear, uint32_t *at) {
     uint32_t from = 0;
     for (int moved = 1; moved;) {
         moved = 0;
@@ -18,24 +20,39 @@ static int find(const Surfaces *s, uint32_t bytes, int clear, uint32_t *at) {
             if (size && from < start + size && start < from + bytes) { from = start + size; moved = 1; }
         }
         for (unsigned i = 0; clear && i < PLACES; ++i) {
-            uint32_t start = s->places[i].at, end = start + s->places[i].bytes;
-            if (start < from && from < end) { from = end; moved = 1; }
+            uint32_t start = s->places[i].at, size = s->places[i].bytes, end = start + size;
+            if (!size) continue;
+            if (from == start && size == bytes && s->places[i].width == width
+                && s->places[i].height == height && s->places[i].kind == kind) continue;
+            if (from < end && start < from + bytes) { from = end; moved = 1; }
         }
     }
     if (bytes > s->bytes || from > s->bytes - bytes) return 0;
     *at = from;
     return 1;
 }
-static int place(const Surfaces *s, uint32_t bytes, uint32_t *at) { return find(s, bytes, 0, at); }
-/* The same for a color surface. It is better begun inside an old one than not
- * at all. */
-static int place_color(Surfaces *s, uint32_t bytes, uint32_t *at) {
-    if (!find(s, bytes, 1, at) && !find(s, bytes, 0, at)) return 0;
-    unsigned i = 0;
-    while (i < PLACES && !(s->places[i].bytes && s->places[i].at == *at)) ++i;
-    if (i == PLACES) { i = s->place; s->place = (s->place + 1) % PLACES; s->places[i].bytes = 0; }
-    s->places[i].at = *at;
-    if (s->places[i].bytes < bytes) s->places[i].bytes = bytes;
+/* Reuses an exact freed slot of the same kind and dimensions, or claims a
+ * disjoint one. Falls back to ignoring history only when memory is full. */
+static int place_surface(Surfaces *s, uint32_t bytes, uint32_t width, uint32_t height, uint32_t kind, uint32_t *at) {
+    if (!find(s, bytes, width, height, kind, 1, at) && !find(s, bytes, width, height, kind, 0, at)) return 0;
+    uint32_t end = *at + bytes;
+    for (unsigned i = 0; i < PLACES; ++i) {
+        if (s->places[i].bytes && s->places[i].at == *at && s->places[i].bytes == bytes
+            && s->places[i].width == width && s->places[i].height == height && s->places[i].kind == kind)
+            return 1;
+    }
+    unsigned slot = PLACES;
+    for (unsigned i = 0; i < PLACES; ++i) {
+        uint32_t start = s->places[i].at, size = s->places[i].bytes;
+        if (size && *at < start + size && start < end) s->places[i].bytes = 0;
+        if (!s->places[i].bytes && slot == PLACES) slot = i;
+    }
+    if (slot == PLACES) { slot = s->place; s->place = (s->place + 1) % PLACES; }
+    s->places[slot].at = *at;
+    s->places[slot].bytes = bytes;
+    s->places[slot].width = width;
+    s->places[slot].height = height;
+    s->places[slot].kind = kind;
     return 1;
 }
 
@@ -99,7 +116,7 @@ static int add_depth(Surfaces *s, const GeSurface *want) {
     width = (width*s->scale + 31) & ~31u;
     height = (height*s->scale + 31) & ~31u;
     uint32_t bytes = (width*height*5 + ALIGN-1) & ~(ALIGN-1u), at;
-    if (!place(s, bytes, &at)) return 1;
+    if (!place_surface(s, bytes, width, height, 1, &at)) return 1;
     /* Not DF32M_S8: its mask bit would be loaded from whatever the memory
      * holds, and a console then rejects every fragment. */
     int rc = sceGxmDepthStencilSurfaceInit(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8,
@@ -121,7 +138,7 @@ static int add_depth(Surfaces *s, const GeSurface *want) {
 static int make_color(Surfaces *s, Color *c, const GeSurface *want) {
     uint32_t width = want->stride*s->scale, height = want->height*s->scale, at;
     uint32_t bytes = (width*height*4 + ALIGN-1) & ~(ALIGN-1u);
-    if (!place_color(s, bytes, &at)) return 1;
+    if (!place_surface(s, bytes, width, height, 0, &at)) return 1;
     int rc = sceGxmColorSurfaceInit(&c->surface, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
         SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, width, height, width, s->memory + at);
     if (rc) return rc;

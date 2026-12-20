@@ -4,7 +4,7 @@
 #define SURFACES_H
 #include "ge_gxm.h"
 
-enum { COLORS = 32, DEPTHS = 16, SHAPES = 16, PLACES = 64 };
+enum { COLORS = 32, DEPTHS = 16, SHAPES = 16, PLACES = 128 };
 /* Pixels of one buffer, at the resolution drawn. */
 typedef struct {
     GeSurface is;
@@ -33,9 +33,9 @@ typedef struct {
     /* What a draw that samples its own buffer reads: a copy of that buffer. */
     Color shade;
     Shape shapes[SHAPES];
-    /* Where color surfaces have begun, and how far the largest there went,
-     * whether or not they are still held (find()). */
-    struct { uint32_t at, bytes; } places[PLACES];
+    /* Where surfaces have begun, with their size, dimensions and kind
+     * (0 colour, 1 depth), whether or not they are still held (find()). */
+    struct { uint32_t at, bytes, width, height, kind; } places[PLACES];
     unsigned place;
 } Surfaces;
 
