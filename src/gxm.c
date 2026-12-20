@@ -732,7 +732,12 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         g->aside.cached_flush = 0;
         g->aside.cached_bands = 0;
     }
-    if (g->aside.valid && same_buffer(&g->aside.of, &r->target) && r->color_write) {
+    /* color_write describes the simple full-RGB path, not whether the
+     * generic shader changes any framebuffer bytes. A partially masked RGB
+     * draw or a stencil-only pass still changes what a later texture reads. */
+    if (g->aside.valid && same_buffer(&g->aside.of, &r->target) &&
+        (r->color_write || (r->shader == 3 && (r->pixel[7][0] < 255 || r->pixel[7][1] < 255 ||
+         r->pixel[7][2] < 255 || r->pixel[7][3] < 255)))) {
         float part[4];
         /* Pixels brought in from memory were never in the copy. */
         if (!r->primitive) { g->aside.valid = 0; g->aside.full = 0; g->aside.cached_flush = 0; g->aside.cached_bands = 0; }
