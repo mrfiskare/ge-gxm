@@ -2,6 +2,29 @@
 
 ## Latest full validation
 
+The depth-mirror sprite feedback renderer revision `1a4eb5228dc2de711142a0e7d5775002dbfe2727`
+completed all 1,166 framedumps on pinned Vita3K 4691. The [artifact record and hardware
+checks](#bounded-candidate-validation) below identify the tested executable and dependencies.
+
+| Measure | Previous verified build | Feedback revision |
+|---|---:|---:|
+| Colour exact / close | 294 / 764 | 294 / 768 |
+| Wrong / refused / crashed / no reference | 75 / 5 / 0 / 28 | 71 / 5 / 0 / 28 |
+| Depth exact / within one / different / not compared | 1,002 / 9 / 98 / 57 | 1,002 / 9 / 98 / 57 |
+| Both colour and depth pass | 950 | 954 |
+| Batch losses / isolated recoveries | 0 / 0 | 0 / 0 |
+
+The only classification changes were `_0001`, `_0002`, `_0004`, and `_0005` in
+the UCES01225 smoke group, all wrong → close. No depth metric changed. The
+other per-capture metric changes were the two residual smoke cases below,
+`NPUG98755_0001` (10,199 → 6,166 differing pixels, still close), and
+ThrillVille `17169 ULES00889_0001` (5,240 → 5,253 differing pixels, failing
+neighborhood pixels 3,125 → 3,105, still wrong). All report rows were compared
+against the previous full run; the inherited feedback candidate had targeted
+results only, and the six smoke comparisons match it on both platforms.
+
+## Previous full validation
+
 Commit `a6085e2` was validated across host tests, official Vita3K 4691 (`8041ef142`, Vulkan,
 cold isolated profile, 1× resolution multiplier), and one physical Vita with VitaCompanion 1.12
 loaded (firmware, model and clocks not recorded).
@@ -152,6 +175,38 @@ height, and limits the mirrored overlap scan to the scissor. The band cache is a
 row-level approximation; filtering across a band seam, horizontal cache-line
 ordering, and arbitrary intra-triangle feedback are not established PSP rules.
 
+#### Bounded candidate validation
+
+- Tested source `1a4eb5228dc2de711142a0e7d5775002dbfe2727` (tree
+  `5f0ca5b3ef6d3d4418072b08acb141273b253bd8`) rebuilt the tested executable
+  byte-for-byte (`3a3c201b95e83e9621261298dc65904b448752be0c838d64afd6ff39d56d7041`).
+  Tested VPK SHA-256 `dc9a41391d6f1f169267dda01e0f17e6d1226ea490c6c55744e0b5208f348ea4`.
+  NativeRes core `8140645230b629130330e36bafb4a6d48edeffd0`, VitaSDK GCC 10.3.0,
+  Rust `1.101.0-nightly (21b707e3f 2026-09-30)`. The clean-build deterministic
+  GXM archive hash is `8937ea5da690e50f12c177d27e6c40e945c612e066faa5679c161b6dcf4098d5`;
+  `libgefront.a` is `e7d6970172e2144124c0a953b89ec793465f0b7e0d256804c734d6a56d0c7304`;
+  the generated shader table is `a826e7965c92fdc199c714482fdfbff4e9dfcff01baf43dc586a0e2e2d9950ae`.
+- **Host:** 72/72 Rust tests and 6/6 Python tooling tests. NativeRes's host bridge
+  checks and opt-in target plugin build also pass when explicitly selecting this commit.
+- **Vita3K 4691:** 296/296 built-ins at both resolutions, 105/107 CRCs for the
+  107 PSP probes (same two known mismatches); unclean shutdown after results.
+  All six smoke results match the inherited candidate's colour and depth metrics.
+- **Physical Vita:** 296/296 built-ins at both resolutions, all six smoke jobs
+  returned and colour/depth metrics match the inherited physical results. In
+  particular the six depth comparisons still differ by 2–9 pixels. The run
+  ended `DONE rc=0 cleanup=0` with VitaCompanion 1.12 loaded.
+  The separate 107-probe run matched 105 CRCs (`pixel-14` and `pixel-15`);
+  the app reported `DONE rc=-9 cleanup=0` after logging all probes and a passing suite.
+- **Timing:** the median of the 146 common physical-Vita synthetic case means
+  was 97.80 → 97.42 ms at 480×272 and 308.66 → 308.53 ms at 960×544 in paired
+  `ge-bench gxm --on vita --runs 1 --settle 390` runs (ge-bench `921721f`,
+  firmware 3.65, 333/111/222/111 MHz CPU/GPU/bus/xbar). Both ended cleanly.
+  One run per build is not evidence of a small speedup. The
+  comparable six smoke captures recorded 41.35 → 64.02 s of Vita3K guest
+  elapsed time (inherited candidate: 62.61 s), from different sessions. This
+  indicates a cost to investigate on the feedback path, not a measured game
+  FPS change. All figures include submission, synchronization and readback.
+
 ### Next compatibility targets
 
 The baseline report groups several superficially different symptoms:
@@ -167,7 +222,24 @@ The baseline report groups several superficially different symptoms:
 | Cars Race-O-Rama (2 wrong) | Shared 4444 offscreen passes, then the same address interpreted as 565 at stride 512 and 8888 at stride 256. Nearly the whole frame differs; displayed depth is exact. | Isolate the first mismatch in the format/stride changes before generalizing to Split/Second. |
 
 These are investigation groups, not confirmed common root causes or proof of
-external limitations.
+external limitations. PPSSPP software `de65557` passed the unchanged PSP
+comparison on `ULUS10428_0003` (3 differing pixels), `20839 UCES00422_0001` (138)
+and `9308 UCUS98758_0002` (45). It was still wrong on the sampled Brave Story,
+Split/Second, Pursuit Force and Remember11 cases. Cars `_0003` is a strong next
+target: near draw 2365 the game repeatedly samples the second depth mirror at
+`0x042cc000` into a 565 target at `0x040883c0`, rebinds that address as 8888
+with the same byte pitch, then composites by drawing into 1024-pixel-stride
+565 views of the displayed framebuffer. This makes the intermediate mirror
+and reinterpretation steps better diagnostic targets than the final depth CRC.
+Matching physical-Vita active-target checkpoints at draws 2300, 2364, 2679,
+2700 and 2717 differ from PPSSPP software by only 0.023–0.040 RGB levels per
+channel on average. The final DISPLAY declares `0x04088000`, 512, raw format
+`0xffffff01`. Stock PPSSPP rejects that raw format and falls back to the last
+drawn 8888 target at `0x04000000`; the local PSP replay utility instead masks
+the high bytes and honors the DISPLAY. PPSSPP's final render-target screenshot
+also differs from the collection's PSP reference by only three pixels. This
+isolates a display-selection disagreement; it does not justify changing the
+renderer or substituting a reference without verified capture provenance.
 
 ## Historical full-run results
 
