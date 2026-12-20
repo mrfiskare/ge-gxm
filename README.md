@@ -157,7 +157,7 @@ In summary:
   compared; 954 pass both). See
   [docs/validation.md](docs/validation.md) for tested revisions and remaining differences.
 - **Host:** 72 GE tests and six Python tooling tests pass.
-- **Physical Vita:** the latest built-in suite passes 298/298; the sprite-feedback build's PSP probe run matched 105/107.
+- **Physical Vita:** the latest built-in suite passes 298/298; the PSP probe run matched 105/107.
   Four of six targeted smoke captures passed colour; the six depth comparisons differed by 2–9 pixels. See
   [validation](docs/validation.md#latest-full-validation).
 

@@ -24,7 +24,7 @@ The framedump runner compares all available PSP colour images and depth buffers 
 `hrydgard/ppsspp-framedumps` commit `e94a1c214cbda54ec8c9cb8d8a35734239760030`. The last verified full
 Vita3K 4691 results are 294 exact, 768 close, 71 wrong, 5 refused, 0 crashed and 28 without a
 colour reference; depth results are 1,002 exact, 9 within one step, 98 different and 57 not compared.
-The final physical Vita build passed 298 built-in cases; the preceding sprite-feedback build matched 105/107 PSP probes.
+The final physical Vita build passed 298 built-in cases and matched 105/107 PSP probes.
 See [validation](validation.md) for the depth-mirror sprite feedback correction, its targeted results,
 and the limits of that evidence.
 

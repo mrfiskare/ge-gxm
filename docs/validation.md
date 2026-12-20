@@ -30,10 +30,10 @@ tracks partial colour and stencil writes when deciding whether a later draw can
 reuse a framebuffer snapshot. The final RGB regression fixture, with the fix
 disabled, read stale pixels at both scales (1,024 and 4,096 mismatches). With
 the fix enabled, Vita3K 4691 and physical Vita both passed 298/298 at 480×272
-and 960×544. The emulator ran all 107 probes, matching 105 CRCs; only the
-known `pixel-14` and `pixel-15` mismatches remained. The separate physical
-107-probe run used the preceding sprite-feedback revision; the masked-write
-revision's physical suite and three framedumps ran cleanly. The framedumps
+and 960×544. Both platforms ran all 107 probes on the final-fixture VPK,
+returning identical CRCs and matching 105 references; only the known
+`pixel-14` and `pixel-15` mismatches remained. The physical probe run ended
+`DONE rc=-9 cleanup=0`; the suite-only run and three framedumps ran cleanly. The framedumps
 were smoke `_0004` and Jak and Daxter (close), and MLB `_0002` (wrong); depth
 differed by 8, 3, and 36 pixels, respectively.
 
