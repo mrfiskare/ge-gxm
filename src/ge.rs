@@ -1388,16 +1388,21 @@ impl Visitor<'_> {
             } else {None};
             (combined,view_z)
         });
+        let vp_scale = [0u8, 1, 2].map(|a| nativeres_core::ge_state::float24(ge.used(0x42 + a)));
+        let vp_center = [0u8, 1, 2].map(|a| nativeres_core::ge_state::float24(ge.used(0x45 + a)));
+        let vp_off = [ge.used(0x4c) as f32, ge.used(0x4d) as f32];
+        let depth_clip_off = ge.used(0x1c) == 0;
+        let uv_scale = [0u8, 1].map(|a| nativeres_core::ge_state::float24(ge.used(0x48 + a)));
+        let uv_off = [0u8, 1].map(|a| nativeres_core::ge_state::float24(ge.used(0x4a + a)));
+        let uv_identity = uv_scale[0] == 1.0 && uv_scale[1] == 1.0 && uv_off[0] == 0.0 && uv_off[1] == 0.0;
         let screen=|c:&ClipVertex| -> Vertex {
-            let component=|coord,axis:u8| ge_math::viewport(coord,c.w,
-                nativeres_core::ge_state::float24(ge.used(0x42+axis)),
-                nativeres_core::ge_state::float24(ge.used(0x45+axis))).filter(|v| v.is_finite());
-            let xy=|coord,axis| component(coord,axis).map(|v| (ge_math::floor(v*16.0)-ge.used(0x4c+axis) as f32)/16.0);
+            let component=|coord,axis:usize| ge_math::viewport(coord,c.w,vp_scale[axis],vp_center[axis]).filter(|v| v.is_finite());
+            let xy=|coord,axis:usize| component(coord,axis).map(|v| (ge_math::floor(v*16.0)-vp_off[axis])/16.0);
             // Where the viewport gives no number the vertex is on no screen.
             let (Some(x),Some(y),Some(z))=(xy(c.x,0),xy(c.y,1),component(c.z,2)) else {
                 return Vertex { z:-1.0, ..Vertex::default() };
             };
-            Vertex {x,y,z:if ge.used(0x1c)==0 && !(0.0..65536.0).contains(&z) {-1.0} else {z.clamp(0.0,65535.0) as u32 as f32/DEPTHS},
+            Vertex {x,y,z:if depth_clip_off && !(0.0..65536.0).contains(&z) {-1.0} else {z.clamp(0.0,65535.0) as u32 as f32/DEPTHS},
                 rgba:c.color,u:c.u,v:c.v,w:c.w,fog:c.fog,q:1.0,specular:0}
         };
         // The buffer this draw samples, if it samples one the list has drawn
@@ -1736,11 +1741,15 @@ impl Visitor<'_> {
                 // The GE scales and offsets coordinates in its own 24-bit
                 // arithmetic, and only the ones it reads.
                 if textured && texgen==0 {
-                    let float24 = nativeres_core::ge_state::float24;
-                    let scaled = |v: f32, axis: u8| ge_math::truncate24(ge_math::add(
-                        ge_math::product_to_f24(ge_math::truncate24(v) as f64*float24(ge.used(0x48+axis)) as f64),
-                        float24(ge.used(0x4a+axis))));
-                    [clip.u,clip.v] = [scaled(texcoord[0],0),scaled(texcoord[1],1)];
+                    if uv_identity {
+                        let norm = |v: f32| { let t = ge_math::truncate24(v); if t == 0.0 { 0.0 } else { t } };
+                        [clip.u,clip.v] = [norm(texcoord[0]),norm(texcoord[1])];
+                    } else {
+                        let scaled = |v: f32, axis: usize| ge_math::truncate24(ge_math::add(
+                            ge_math::product_to_f24(ge_math::truncate24(v) as f64*uv_scale[axis] as f64),
+                            uv_off[axis]));
+                        [clip.u,clip.v] = [scaled(texcoord[0],0),scaled(texcoord[1],1)];
+                    }
                 }
                 if texgen!=0 {
                     // The generated coordinates replace the ones the format
@@ -2083,10 +2092,12 @@ impl Visitor<'_> {
                     let corners=[ca,cb,cc];
                     if corners.iter().fold(63,|mask,c| mask & c.outside())!=0 { continue; }
                     if clip {
-                        let mut cut=[ca;6];
-                        used=geclip::cut(&corners,&viewport,&mut cut);
-                        for k in 0..used {
-                            pieces[k]=Vertex{q:cut[k].q,specular:cut[k].specular,..screen(&cut[k].v)};
+                        if !corners.iter().all(|c| c.v.z >= -c.v.w && viewport.in_range(&c.v)) {
+                            let mut cut=[ca;6];
+                            used=geclip::cut(&corners,&viewport,&mut cut);
+                            for k in 0..used {
+                                pieces[k]=Vertex{q:cut[k].q,specular:cut[k].specular,..screen(&cut[k].v)};
+                            }
                         }
                     } else if corners.iter().any(|c|c.v.w<=0.0 || !viewport.in_range(&c.v)) { continue; }
                 }
@@ -2466,22 +2477,45 @@ fn sprite_uv_planes(a:&Vertex,b:&Vertex,through:bool,tw:u32,th:u32)->Option<([[f
 /// gpu/probe exp36-41). Whole steps per pixel from a pixel near the triangle,
 /// and what is left of them in 1/16384, so that both are exact in the shader;
 /// that pixel's column and row come last in each.
-fn depth_plane_with(setup: &TriSetup, v: &[Vertex]) -> [[f32; 4]; 2] {
+fn depth_plane_with_mode(setup: &TriSetup, v: &[Vertex], allow_i64: bool) -> [[f32; 4]; 2] {
     let z = [0, 1, 2].map(|i| (v[i].z * DEPTHS) as i64);
     let flat = [[z[0] as f32, 0.0, 0.0, 0.0], [0.0; 4]];
     if z[0] == z[1] && z[0] == z[2] { return flat; }
     let det = setup.det;
     if det == 0 { return flat; }
     let (x, y) = (&setup.x, &setup.y);
-    let gradient = |n: i64| (i128::from(n * det.signum()) * i128::from(setup.q) >> (setup.e + 2)) as i64;
-    let kx = gradient((z[1] - z[0]) * (y[2] - y[0]) - (z[2] - z[0]) * (y[1] - y[0]));
-    let ky = gradient((z[2] - z[0]) * (x[1] - x[0]) - (z[1] - z[0]) * (x[2] - x[0]));
+    let dx1 = x[1] - x[0];
+    let dx2 = x[2] - x[0];
+    let dy1 = y[1] - y[0];
+    let dy2 = y[2] - y[0];
+    let dz1 = z[1] - z[0];
+    let dz2 = z[2] - z[0];
+    let sign = det.signum();
+    let (kx, ky) = if allow_i64
+        && setup.q.unsigned_abs() < (1u64 << 20)
+        && dx1.unsigned_abs() <= (1u64 << 15)
+        && dx2.unsigned_abs() <= (1u64 << 15)
+        && dy1.unsigned_abs() <= (1u64 << 15)
+        && dy2.unsigned_abs() <= (1u64 << 15)
+        && dz1.unsigned_abs() <= (1u64 << 16)
+        && dz2.unsigned_abs() <= (1u64 << 16)
+    {
+        let nx = (dz1 * dy2 - dz2 * dy1) * sign;
+        let ny = (dz2 * dx1 - dz1 * dx2) * sign;
+        ((nx * setup.q) >> (setup.e + 2), (ny * setup.q) >> (setup.e + 2))
+    } else {
+        let gradient = |n: i64| (i128::from(n * sign) * i128::from(setup.q) >> (setup.e + 2)) as i64;
+        (gradient(dz1 * dy2 - dz2 * dy1), gradient(dz2 * dx1 - dz1 * dx2))
+    };
     let k = setup.anchor;
     let (column, row) = (setup.column, setup.row);
     let base = (z[k] << 14) + kx * (column * 16 + 8 - x[k]) + ky * (row * 16 + 8 - y[k]);
     let whole = |v: i64| (v >> 14) as f32;
     let part = |v: i64| (v & 16383) as f32;
     [[whole(base), whole(kx * 16), whole(ky * 16), column as f32], [part(base), part(kx * 16), part(ky * 16), row as f32]]
+}
+fn depth_plane_with(setup: &TriSetup, v: &[Vertex]) -> [[f32; 4]; 2] {
+    depth_plane_with_mode(setup, v, true)
 }
 fn depth_plane(v: &[Vertex]) -> [[f32; 4]; 2] {
     let setup = TriSetup::of(v);
@@ -3203,6 +3237,13 @@ mod tests {
                 ..Vertex::default()
             });
             let setup = TriSetup::of(&tri);
+            let dp_fast = depth_plane_with_mode(&setup, &tri, true);
+            let dp_ref = depth_plane_with_mode(&setup, &tri, false);
+            for r in 0..2 {
+                for c in 0..4 {
+                    assert_eq!(dp_fast[r][c].to_bits(), dp_ref[r][c].to_bits());
+                }
+            }
             let value = [tri[0].u as f64, tri[1].u as f64, tri[2].u as f64];
             for through in [false, true] {
                 let fast = fixed_plane_with(&setup, &value, 1.0, through, true);

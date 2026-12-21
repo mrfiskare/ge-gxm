@@ -22,15 +22,17 @@ static const struct { const char *name; float value[4]; } blend_state[] = {
     {"uWrite", {1,1,1,0}}, {"uStencilTest", {-1,256,1,0}}, {"uStencilWrite", {0}},
 };
 static const unsigned fast_pixel_index[11] = {0, 1, 19, 20, 21, 22, 23, 27, 28, 25, 26};
+static const unsigned fast_lin_index[10] = {0, 1, 19, 20, 21, 22, 27, 28, 25, 26};
 struct GeGxm {
     SceGxmContext *ctx;
     SceGxmShaderPatcher *patch;
-    SceGxmShaderPatcherId ids[18];
+    SceGxmShaderPatcherId ids[19];
     SceGxmVertexProgram *vs[4];
-    SceGxmFragmentProgram *fs[16];
+    SceGxmFragmentProgram *fs[17];
     /* General and fixed LOD fragment programs, with and without depth. */
     const SceGxmProgramParameter *pixel_params[4][PIXEL];
     const SceGxmProgramParameter *fast_params[2][11];
+    const SceGxmProgramParameter *fast_lin_params[10];
     const SceGxmProgramParameter *planes[5];
     unsigned scale;
     const SceGxmProgramParameter *wvp[4], *tint, *fog_scale[2], *tex_size[2], *fix[2], *alpha;
@@ -195,7 +197,8 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         (const SceGxmProgram *)pixel_v, (const SceGxmProgram *)depth_f, (const SceGxmProgram *)pixel_depth_f,
         (const SceGxmProgram *)pixel_fixed_f, (const SceGxmProgram *)pixel_fixed_depth_f,
         (const SceGxmProgram *)depth_load_f,
-        (const SceGxmProgram *)pixel_fast_f, (const SceGxmProgram *)pixel_fast_depth_f};
+        (const SceGxmProgram *)pixel_fast_f, (const SceGxmProgram *)pixel_fast_depth_f,
+        (const SceGxmProgram *)pixel_fast_lin_depth_f};
     int rc;
     /* A scene's notification has to lie in the region GXM sets aside for
      * them: a console refuses to end the scene with any other address. */
@@ -287,7 +290,14 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         g->fast_params[j][i]=sceGxmProgramFindParameterByName(programs[16+j],fast_names[i]);
         if (!g->fast_params[j][i]) { rc=-5; goto fail; }
     }
-    static const unsigned fragment_id[] = {1, 1, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 15, 3, 16, 17};
+    static const char *const fast_lin_names[10] = {
+        "sizeInfo","texMode","uvS0","uvS1","uvT0","uvT1","uvQ0","uvQ1","depth0","depth1"
+    };
+    for (unsigned i=0;i<10;i++) {
+        g->fast_lin_params[i]=sceGxmProgramFindParameterByName(programs[18],fast_lin_names[i]);
+        if (!g->fast_lin_params[i]) { rc=-5; goto fail; }
+    }
+    static const unsigned fragment_id[] = {1, 1, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 15, 3, 16, 17, 18};
     for (unsigned i = 0; i < sizeof(fragment_id)/sizeof(fragment_id[0]); ++i) {
         SceGxmBlendInfo blend = {.colorMask = i && i != 12 ? SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B : 0,
             .colorFunc = SCE_GXM_BLEND_FUNC_NONE, .alphaFunc = SCE_GXM_BLEND_FUNC_NONE};
@@ -996,7 +1006,14 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (r->shader==3) {
         unsigned writes_depth=slopes(vertices, count, r);
         fast_opaque = is_fast_opaque(vertices, count, r);
-        if (fast_opaque) fragment = writes_depth ? 15 : 14;
+        if (fast_opaque) {
+            if (writes_depth && !r->source.address && r->pixel[1][0] == 0.0f && r->pixel[1][3] == 1.0f
+                && r->pixel[0][3] != 0.0f && r->pixel[23][0] == 1.0f && r->pixel[23][1] == 1.0f && r->pixel[23][3] == 0.0f) {
+                fragment = 16;
+            } else {
+                fragment = writes_depth ? 15 : 14;
+            }
+        }
         else fragment=r->pixel[23][1]<0 ? 10+writes_depth : writes_depth ? 9 : 7;
     }
     if (depth_load) fragment=12;
@@ -1168,36 +1185,46 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (!rc) rc = sceGxmSetUniformDataF(uniform, g->wvp[vs], 0, 16, projection);
     if (rc) return rc;
     if (generic) {
-        float pixel[PIXEL][4];
-        memcpy(pixel,r->pixel,sizeof(r->pixel));
-        /* The region clip works by tiles of 32 pixels; the rest of the
-         * scissor is the fragment program's. */
-        for (unsigned i=0;i<4;i++) pixel[33][i]=r->scissor[i];
-        pixel[12][1]=1.0f/g->scale;
-        /* pixel_f.cg DROP, and whether failing the stencil test changes nothing. */
-        pixel[17][3]=r->depth_func==4 || r->depth_func==5;
-        pixel[15][3]=pixel[18][0]==0;
-        unsigned factor=feedback?feedback:1;
-        pixel[0][0]=(feedback||(textured&&r->texture_levels==1)?r->pixel[0][0]:textured?r->texture_width:8)*factor;
-        pixel[0][1]=(feedback||(textured&&r->texture_levels==1)?r->pixel[0][1]:textured?r->texture_height:1)*factor;
-        /* A draw that wants exactly the uniforms the last one wanted keeps
-         * them: reserving a buffer means filling all of it again. */
+        unsigned factor = feedback ? feedback : 1;
+        float size_w = (feedback || (textured && r->texture_levels == 1) ? r->pixel[0][0] : textured ? r->texture_width : 8) * factor;
+        float size_h = (feedback || (textured && r->texture_levels == 1) ? r->pixel[0][1] : textured ? r->texture_height : 1) * factor;
         if (fast_opaque) {
-            unsigned wd = fragment == 15;
-            unsigned n = wd ? 11u : 9u;
+            float size_info[4] = {size_w, size_h, r->pixel[0][2], r->pixel[0][3]};
             int rc = f ? 0 : sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
-            for (unsigned i = 0; i < n && !rc; ++i)
-                rc = sceGxmSetUniformDataF(f, g->fast_params[wd][i], 0, 4, pixel[fast_pixel_index[i]]);
+            if (fragment == 16) {
+                for (unsigned i = 0; i < 10 && !rc; ++i)
+                    rc = sceGxmSetUniformDataF(f, g->fast_lin_params[i], 0, 4, i == 0 ? size_info : r->pixel[fast_lin_index[i]]);
+            } else {
+                unsigned wd = fragment == 15;
+                unsigned n = wd ? 11u : 9u;
+                for (unsigned i = 0; i < n && !rc; ++i)
+                    rc = sceGxmSetUniformDataF(f, g->fast_params[wd][i], 0, 4, i == 0 ? size_info : r->pixel[fast_pixel_index[i]]);
+            }
             if (rc) return rc;
             g->state.pixels = 0;
-        } else if (!g->state.pixels || memcmp(g->state.pixel,pixel,sizeof(pixel))) {
-            int rc=f?0:sceGxmReserveFragmentDefaultUniformBuffer(ctx,&f);
-            const SceGxmProgramParameter *const *params=g->pixel_params[fragment>=10 ? fragment-8 : fragment==9];
-            for (unsigned i=0;i<PIXEL && !rc;i++)
-                if (params[i]) rc=sceGxmSetUniformDataF(f,params[i],0,4,pixel[i]);
-            if (rc) return rc;
-            memcpy(g->state.pixel,pixel,sizeof(pixel));
-            g->state.pixels=1;
+        } else {
+            float pixel[PIXEL][4];
+            memcpy(pixel,r->pixel,sizeof(r->pixel));
+            /* The region clip works by tiles of 32 pixels; the rest of the
+             * scissor is the fragment program's. */
+            for (unsigned i=0;i<4;i++) pixel[33][i]=r->scissor[i];
+            pixel[12][1]=1.0f/g->scale;
+            /* pixel_f.cg DROP, and whether failing the stencil test changes nothing. */
+            pixel[17][3]=r->depth_func==4 || r->depth_func==5;
+            pixel[15][3]=pixel[18][0]==0;
+            pixel[0][0]=size_w;
+            pixel[0][1]=size_h;
+            /* A draw that wants exactly the uniforms the last one wanted keeps
+             * them: reserving a buffer means filling all of it again. */
+            if (!g->state.pixels || memcmp(g->state.pixel,pixel,sizeof(pixel))) {
+                int rc=f?0:sceGxmReserveFragmentDefaultUniformBuffer(ctx,&f);
+                const SceGxmProgramParameter *const *params=g->pixel_params[fragment>=10 ? fragment-8 : fragment==9];
+                for (unsigned i=0;i<PIXEL && !rc;i++)
+                    if (params[i]) rc=sceGxmSetUniformDataF(f,params[i],0,4,pixel[i]);
+                if (rc) return rc;
+                memcpy(g->state.pixel,pixel,sizeof(pixel));
+                g->state.pixels=1;
+            }
         }
     }
     rc = sceGxmSetVertexStream(ctx, 0, start);

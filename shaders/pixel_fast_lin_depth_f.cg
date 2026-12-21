@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Zero-branch float3 fast opaque 3D linear-filtered modulate path with exact
+// GE integer depth output. Matches pixel_depth_f.cg bit-for-bit when
+// is_fast_lin_depth() holds (texMode.x == 0, texMode.w == 1, filt == 1,
+// uvLod == (1, 1, 0, 0), full non-feedback texture, 8888, tile-aligned).
+// shacc: precise
+// shacc: exact-math
+
+#define PLANE_AT(p0, p1, px) ((p0).x + (p0).y*(px).x + (p0).z*(px).y \
+    + floor(((p1).x + (p1).y*(px).x + (p1).z*(px).y)*(1.0/16384)))
+
+__regformat unsigned char4 main(
+    float4 pos:WPOS,
+    float4 color:TEXCOORD1,
+    float2 pixelPos:TEXCOORD3,
+    uniform sampler2D tex:TEXUNIT0, uniform sampler2D reciprocals:TEXUNIT1,
+    uniform float4 sizeInfo, uniform float4 texMode,
+    uniform float4 uvS0, uniform float4 uvS1,
+    uniform float4 uvT0, uniform float4 uvT1,
+    uniform float4 uvQ0, uniform float4 uvQ1,
+    uniform float4 depth0, uniform float4 depth1,
+    out float depth:DEPTH
+    ) : COLOR {
+    float2 px=floor(pixelPos);
+    float2 dfrom=px-float2(depth0.w,depth1.w);
+    float deep=clamp(depth0.x+depth0.y*dfrom.x+depth0.z*dfrom.y+floor((depth1.x+depth1.y*dfrom.x+depth1.z*dfrom.y)*(1.0/16384)),0,65535);
+    depth=(deep+1)*(1.0/131072);
+
+    float2 from=px-float2(uvS1.w,uvT1.w);
+    float2 st=float2(PLANE_AT(uvS0,uvS1,from),PLANE_AT(uvT0,uvT1,from));
+    float q=PLANE_AT(uvQ0,uvQ1,from);
+    float both=max(q,0.00001);
+    float exponent=floor(log2(both));
+    float up=exp2(15-exponent);
+    float high=step(65536.0,both*up);
+    float low=step(both*up,32767.5);
+    up*=1-high*0.5+low;
+    both*=up;
+    float upper=floor(both*(1.0/256));
+    float4 r=floor(tex2D<float4>(reciprocals,float2((both-upper*256+0.5)*(1.0/256),(upper-127.5)*(1.0/128)))*255+0.5);
+    float2 sz=abs(st);
+    float2 whole=sz*(256+r.y+r.z*256)+floor(sz*r.x*(1.0/256));
+    st=q>0.5 ? sign(st)*whole*(1.0/16777216)*(float2(uvS0.w,uvT0.w)*up) : float2(0.999984741,0.999984741);
+
+    float2 size=sizeInfo.xy;
+    float2 inv=1.0/size;
+    float2 st16=st*size*16;
+    float2 grid=(sign(st16)*floor(abs(st16))-8)*(1.0/16);
+    float2 lo=(floor(grid)+0.5)*inv;
+    float2 hi=lo+inv;
+    float2 w=frac(grid);
+    float3 a=tex2D<float4>(tex,lo).rgb;
+    float3 b=tex2D<float4>(tex,float2(hi.x,lo.y)).rgb;
+    float3 top=floor(lerp(a,b,w.x)*255+0.03125);
+    float3 c=tex2D<float4>(tex,float2(lo.x,hi.y)).rgb;
+    float3 d=tex2D<float4>(tex,hi).rgb;
+    float3 bottom=floor(lerp(c,d,w.x)*255+0.03125);
+    float3 t=floor(lerp(top,bottom,w.y));
+
+    float3 src=floor(color.rgb*255+0.01);
+    float3 rgb=min(float3(255,255,255),floor((src+1)*t*texMode.z*(1.0/256)));
+    return unsigned char4((unsigned char3)rgb,(unsigned char)255);
+}
