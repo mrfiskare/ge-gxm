@@ -63,6 +63,29 @@ The two full-corpus Vita3K runs recorded summed guest render times of
 only, as sessions and host load were not controlled. The six smoke cases took
 61.52 → 61.15 s in those full runs. Neither measure is real-game FPS.
 
+## Front-end instruction counts (candidate on `fe2b59b`)
+
+Not yet run on a Vita or in Vita3K. These are ARM instructions for one steady frame in `libgefront.a`, built for
+`armv7-sony-vita-newlibeabihf` and run under `qemu-arm` 8.2.2 (Cortex-A9) with stub backend callbacks, memory
+tracking on and a full-screen clear first. They leave out GXM and the GPU, and are not times: vector instructions
+take longer than most others.
+
+| Scene | `fe2b59b` | Candidate | Change |
+|---|---:|---:|---:|
+| ge-fast `heavy` | 8,322,992 | 3,987,473 | −52.1% |
+| ge-fast `fps60` | 2,460,561 | 1,121,947 | −54.4% |
+| ge-fast `grid16` | 3,118,599 | 2,075,794 | −33.4% |
+| 48 textured strips of 40 16-bit vertices | 12,477,464 | 7,097,648 | −43.1% |
+
+For scale, the recorded Vita front-end times of `fe2b59b` (26.02 ms on heavy, 7.57 ms on fps60) come to 340 and
+370 million instructions a second, counted as that replay ran: tracking off and no clear.
+
+Everything handed to the draw callback (vertices, raster state and a sample of texels) was the same as with
+`fe2b59b` in 34,000 random lists on the host and 13,000 with the Vita target's code under `qemu-arm`. Half of them
+used the backend callbacks, whose arguments and final video memory were compared too. The lists cover all
+primitive kinds, vertex formats, indices, skinning, morphing, lighting, fog, texture generation, clipping and
+numbers that are not finite. Host tests: 80 passed.
+
 ## Previous full validation
 
 Commit `a6085e2` was validated across host tests, official Vita3K 4691 (`8041ef142`, Vulkan,
