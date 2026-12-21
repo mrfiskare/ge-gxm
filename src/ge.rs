@@ -621,8 +621,6 @@ struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_
     generated_normals: bool,
     on_screen: bool,
     /// Cached `view * projection` (invalidated on opcodes 0x3c..=0x3f).
-    vp_valid: bool,
-    vp_matrix: [f32; 16],
     /// Whether any texture/CLUT/transfer register changed since last decode.
     texture_dirty: bool }
 
@@ -864,7 +862,6 @@ impl Visitor<'_> {
     fn command(&mut self, c: Command, ge: &GeState, mem: &mut impl PspMemory) {
         self.stage.set(0);
         let opcode = c.opcode();
-        if matches!(opcode, 0x3c..=0x3f) { self.vp_valid = false; }
         if matches!(opcode, 0xa0..=0xc8 | 0xcb | 0xea) { self.texture_dirty = true; }
         self.error = if !check(c) { -2 } else if opcode == op::PRIM {
             self.primitive(c.data(), ge, mem).unwrap_or_else(|e| e)
@@ -1420,21 +1417,10 @@ impl Visitor<'_> {
         let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
         let matrix = if transformed {
             let m = &ge.matrices;
-            let affine = |a: &[f32; 12]| -> [f32; 16] {
-                let mut out = [0.0f32; 16];
-                for c in 0..3 { for k in 0..4 { out[k * 4 + c] = a[k * 3 + c]; } }
-                out[15] = 1.0;
-                out
-            };
-            if !self.vp_valid {
-                let proj = m.projection;
-                self.vp_matrix = combine_affine_fast(&m.view, &proj);
-                self.vp_valid = true;
-            }
-            let combined = combine_affine_fast(&m.world, &self.vp_matrix);
+            let (combined, view_world) = transform_matrices(&m.world, &m.view, &m.projection);
             let unpacked_combined = UnpackedMat4::of(&combined);
             let view_z = if fog {
-                Some(combine_affine_fast(&m.world, &affine(&m.view)))
+                Some(view_world)
             } else { None };
             Some((combined, unpacked_combined, view_z))
         } else { None };
@@ -2522,6 +2508,20 @@ fn subpixel_i32(pixels: f32) -> i32 {
     if (truncated as f32) > scaled { truncated - 1 } else { truncated }
 }
 
+fn affine(a: &[f32; 12]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for c in 0..3 { for k in 0..4 { out[k * 4 + c] = a[k * 3 + c]; } }
+    out[15] = 1.0;
+    out
+}
+
+fn transform_matrices(world: &[f32; 12], view: &[f32; 12], projection: &[f32; 16]) -> ([f32; 16], [f32; 16]) {
+    // GE multiplication truncates at every matrix product. A cached
+    // view × projection changes results by regrouping the operands.
+    let world_view = combine_affine_fast(world, &affine(view));
+    (ge_math::combine(&world_view, projection), world_view)
+}
+
 /// Bit-exact `ge_math::combine(&affine(a), b)` using 32-bit integer row sums
 /// on float24 inputs (falls back to `ge_math::combine` on non-f24/extreme values).
 #[inline]
@@ -2597,10 +2597,7 @@ fn combine_affine_fast(a: &[f32; 12], b: &[f32; 16]) -> [f32; 16] {
     if ok {
         out
     } else {
-        let mut aff = [0.0f32; 16];
-        for c in 0..3 { for k in 0..4 { aff[k * 4 + c] = a[k * 3 + c]; } }
-        aff[15] = 1.0;
-        ge_math::combine(&aff, b)
+        ge_math::combine(&affine(a), b)
     }
 }
 
@@ -3404,7 +3401,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     ge.textures.last = None;
     let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
-    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, generated_normals: false, on_screen: ge.on_screen, vp_valid: false, vp_matrix: [0.0; 16], texture_dirty: true };
+    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, generated_normals: false, on_screen: ge.on_screen, texture_dirty: true };
     let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
     ge.on_screen = visitor.on_screen;
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }
@@ -5226,6 +5223,19 @@ mod tests {
         // Shifting upward (-1y) never writes ahead of reading, so it stays one draw.
         let up = run(1, 0, 34, 33);
         assert_eq!(up.len(), 1);
+    }
+
+    #[test]
+    fn combined_transform_preserves_ge_product_order() {
+        let world = [1., 0., 0., 0., 1., 0., 0., 0., 1., 65536., 0., 0.];
+        let mut view = world;
+        view[9] = -65536.;
+        let mut projection = affine(&world);
+        projection[12] = 1.;
+        let (combined, world_view) = transform_matrices(&world, &view, &projection);
+        assert_eq!(world_view[12], 0.);
+        assert_eq!(combined[12], 1.);
+        assert_ne!(combine_affine_fast(&world, &combine_affine_fast(&view, &projection))[12], combined[12]);
     }
 
     #[test]

@@ -224,7 +224,8 @@ class Run:
         listing = self.home/'jobs.txt'
         listing.write_text('\n'.join(str(path) for _, path, _ in jobs), encoding='utf-8')
         command = [sys.executable, str(TOOLS/'replay_vita3k.py'), '--vpk', str(self.args.vpk), '--job-list', str(listing),
-            '--probes-only', '--stall-timeout', str(self.args.stall_timeout), '--timeout', str(self.args.stall_timeout*(len(jobs)+2))]
+            '--profile', str(self.home/'profile'), '--probes-only', '--stall-timeout', str(self.args.stall_timeout),
+            '--timeout', str(self.args.stall_timeout*(len(jobs)+2))]
         text = subprocess.run(command, capture_output=True, text=True, errors='replace').stdout
         found = re.search(r'^Evidence: (.+)$', text, re.M)
         if not found:
