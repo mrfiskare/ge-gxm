@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// pixel_fast_f.cg for a triangle that is not at one depth, which works out the
+// GE's whole depth of every pixel (tools/compile_gxp.py puts the file here).
+#define WRITE_DEPTH 1
+#include "pixel_fast_f.cg"

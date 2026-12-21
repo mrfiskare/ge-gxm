@@ -1652,16 +1652,19 @@ impl Visitor<'_> {
                     return if code==0 { Ok(()) } else { Err(if code<0 {code} else {-5}) };
                 }
                 stage.set(5);
+                let skip_edges = through || (raster.texture_levels <= 1 && (raster.filter & 1) == ((raster.filter >> 8) & 1));
                 for tri in v.chunks_exact(3) {
-                    let (parts,gradient)=tri_uv_planes(tri,tw,th,through).unwrap_or(([[0.0;4];6],0.0));
+                    let setup = TriSetup::of(tri);
+                    let (mut parts,gradient)=tri_uv_planes_with(&setup,tri,tw,th,through).unwrap_or(([[0.0;4];6],0.0));
+                    if skip_edges { parts[5][3] = 0.0; }
                     let (parts,scale)=over_q(parts,through);
                     raster.pixel[1][3]=flag(&parts);
                     raster.pixel[19..23].copy_from_slice(&parts[..4]);
                     raster.pixel[27..29].copy_from_slice(&parts[4..]);
                     (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient,scale);
-                    [raster.pixel[25],raster.pixel[26]]=depth_plane(tri);
+                    [raster.pixel[25],raster.pixel[26]]=depth_plane_with(&setup,tri);
                     // Only a level that follows q asks which pixel it is of.
-                    let edges=if level_mode==1 || level_mode==3 {NO_EDGES} else {edge_functions(tri)};
+                    let edges=if skip_edges || level_mode==1 || level_mode==3 {NO_EDGES} else {edge_functions(tri)};
                     raster.pixel[30..33].copy_from_slice(&edges);
                     let code=(self.draw)(self.user,tri.as_ptr(),3,&raster);
                     if code!=0 { return Err(if code<0 {code} else {-5}); }
@@ -2213,60 +2216,126 @@ fn fog_factor(z:f32,end:f32,slope:f32) -> f32 {
 // 2^24 over a 480x272 frame. It starts at the triangle's first pixel
 // (`first_pixel`), since one seen from its edge is far too steep for numbers
 // that fit the whole frame. `post` is an extra power-of-two scale.
-fn fixed_plane(x:&[i64;3],y:&[i64;3],value:&[f64;3],post:f64,through:bool)->Option<([[f32;4];2],f64)> {
-    let pow2=|n:i32| if (-1022..=1023).contains(&n) { Some(f64::from_bits(((n+1023) as u64)<<52)) } else { None };
-    let mut top=i32::MIN;
+struct TriSetup {
+    x: [i64; 3],
+    y: [i64; 3],
+    det: i64,
+    q: i64,
+    e: i32,
+    anchor: usize,
+    column: i64,
+    row: i64,
+    right: bool,
+}
+impl TriSetup {
+    fn of(tri: &[Vertex]) -> Self {
+        let x: [i64; 3] = core::array::from_fn(|i| line::subpixel(tri[i].x));
+        let y: [i64; 3] = core::array::from_fn(|i| line::subpixel(tri[i].y));
+        Self::from_xy(x, y)
+    }
+    fn from_xy(x: [i64; 3], y: [i64; 3]) -> Self {
+        let det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+        let (q, e) = if det != 0 { ge_math::setup_recip(det.unsigned_abs()) } else { (0, 0) };
+        let mut order = [0usize, 1, 2];
+        order.sort_unstable_by_key(|&i| (y[i], x[i]));
+        let [t, m, b] = order;
+        let right = y[t] != y[m] && y[m] != y[b] && (x[b] - x[t]) * (y[m] - y[t]) > (y[b] - y[t]) * (x[m] - x[t]);
+        let mut anchor = order[0];
+        if det != 0 {
+            for i in order {
+                if (if right { -x[i] } else { x[i] }, y[i]) < (if right { -x[anchor] } else { x[anchor] }, y[anchor]) {
+                    anchor = i;
+                }
+            }
+        }
+        let (column, row) = first_pixel(&x, &y);
+        Self { x, y, det, q, e, anchor, column, row, right }
+    }
+}
+
+fn fixed_plane_with(setup: &TriSetup, value: &[f64; 3], post: f64, through: bool, allow_i64: bool) -> Option<([[f32; 4]; 2], f64)> {
+    let pow2 = |n: i32| if (-1022..=1023).contains(&n) { Some(f64::from_bits(((n + 1023) as u64) << 52)) } else { None };
+    let mut top = i32::MIN;
     for &v in value {
         if !v.is_finite() { return None; }
-        if v!=0.0 { top=top.max(((v.to_bits()>>52) & 0x7ff) as i32 - 1023); }
+        if v != 0.0 { top = top.max(((v.to_bits() >> 52) & 0x7ff) as i32 - 1023); }
     }
-    let shift=if top==i32::MIN {0} else {14-top};
-    let (up,down)=(pow2(shift)?,pow2(-shift)?);
-    let mut z=[0i64;3];
+    let shift = if top == i32::MIN { 0 } else { 14 - top };
+    let (up, down) = (pow2(shift)?, pow2(-shift)?);
+    let mut z = [0i64; 3];
     for i in 0..3 {
-        let scaled=value[i]*up;
+        let scaled = value[i] * up;
         if !(-9.0e18..9.0e18).contains(&scaled) { return None; }
-        z[i]=scaled as i64;
+        z[i] = scaled as i64;
     }
-    let det=(x[1]-x[0])*(y[2]-y[0])-(x[2]-x[0])*(y[1]-y[0]);
-    let (mut kx,mut ky)=(0i128,0i128);
-    let mut anchor=0usize;
-    if det!=0 {
-        let nx=(z[1]-z[0]) as i128*(y[2]-y[0]) as i128-(z[2]-z[0]) as i128*(y[1]-y[0]) as i128;
-        let ny=(z[2]-z[0]) as i128*(x[1]-x[0]) as i128-(z[1]-z[0]) as i128*(x[2]-x[0]) as i128;
-        let (q,e)=ge_math::setup_recip(det.unsigned_abs());
-        let sign=if det<0 {-1i128} else {1};
-        kx=(sign*nx*q as i128)>>(e+2);
-        ky=(sign*ny*q as i128)>>(e+2);
-        let mut order=[0usize,1,2];
-        order.sort_unstable_by_key(|&i|(y[i],x[i]));
-        let right=walks_left(x,y);
-        anchor=order.into_iter().min_by_key(|&i|(if right {-x[i]} else {x[i]},y[i]))?;
+    let (x, y, det) = (&setup.x, &setup.y, setup.det);
+    let (mut kx, mut ky) = (0i128, 0i128);
+    let anchor = if det != 0 { setup.anchor } else { 0usize };
+    if det != 0 {
+        let dx1 = x[1] - x[0];
+        let dx2 = x[2] - x[0];
+        let dy1 = y[1] - y[0];
+        let dy2 = y[2] - y[0];
+        let dz1 = z[1] - z[0];
+        let dz2 = z[2] - z[0];
+        let sign = if det < 0 { -1i64 } else { 1i64 };
+        let use_i64 = allow_i64
+            && setup.q.unsigned_abs() < (1u64 << 20)
+            && z[0].unsigned_abs() <= (1u64 << 18)
+            && z[1].unsigned_abs() <= (1u64 << 18)
+            && z[2].unsigned_abs() <= (1u64 << 18)
+            && dx1.unsigned_abs() <= (1u64 << 15)
+            && dx2.unsigned_abs() <= (1u64 << 15)
+            && dy1.unsigned_abs() <= (1u64 << 15)
+            && dy2.unsigned_abs() <= (1u64 << 15);
+        if use_i64 {
+            let nx = dz1 * dy2 - dz2 * dy1;
+            let ny = dz2 * dx1 - dz1 * dx2;
+            kx = i128::from((sign * nx * setup.q) >> (setup.e + 2));
+            ky = i128::from((sign * ny * setup.q) >> (setup.e + 2));
+        } else {
+            let nx = i128::from(dz1) * i128::from(dy2) - i128::from(dz2) * i128::from(dy1);
+            let ny = i128::from(dz2) * i128::from(dx1) - i128::from(dz1) * i128::from(dx2);
+            kx = (i128::from(sign) * nx * i128::from(setup.q)) >> (setup.e + 2);
+            ky = (i128::from(sign) * ny * i128::from(setup.q)) >> (setup.e + 2);
+        }
     }
-    if kx==0 && ky==0 && through {
-        // A constant plane nothing divides needs no fixed point: 16384*2^-14 and the like are
-        // exactly where the shader compiler's arithmetic stops being reliable,
-        // so hand the value over directly.
-        let flat=value[anchor]*post;
+    if kx == 0 && ky == 0 && through {
+        let flat = value[anchor] * post;
         if !flat.is_finite() { return None; }
-        return Some(([[flat as f32,0.0,0.0,1.0],[0.0;4]],0.0));
+        return Some(([[flat as f32, 0.0, 0.0, 1.0], [0.0; 4]], 0.0));
     }
-    let base=((z[anchor] as i128)<<14)-kx*x[anchor] as i128-ky*y[anchor] as i128;
-    // Pixel centres sit at 16 px + 8 subpixels.
-    let split=|v:i128| (v>>14,v-((v>>14)<<14));
-    let (column,row)=first_pixel(x,y);
-    let (whole,part)=split(base+(16*column+8) as i128*kx+(16*row+8) as i128*ky);
-    let (step_x,rest_x)=split(16*kx);
-    let (step_y,rest_y)=split(16*ky);
-    // As far as it is drawn, and to the end of a span of four pixels.
-    let reach=|c:&[i64;3],from:i64| ((c[0].max(c[1]).max(c[2])>>4).min(1023)-from+4).max(0) as u128;
-    if whole.unsigned_abs()+reach(x,column)*step_x.unsigned_abs()+reach(y,row)*step_y.unsigned_abs()>=1<<24 { return None; }
-    // The steepest of the two directions, in value units per pixel: what the
-    // GE's automatic level selection measures (ppsspp-ref Rasterizer.cpp
-    // UVPlaneGradient).
-    let gradient=(kx.abs().max(ky.abs()) as f64)*(16.0/16384.0)*down;
-    Some(([[whole as f32,step_x as f32,step_y as f32,(down*post) as f32],
-        [part as f32,rest_x as f32,rest_y as f32,0.0]],gradient))
+    let (column, row) = (setup.column, setup.row);
+    let base = if allow_i64
+        && z[anchor].unsigned_abs() <= (1u64 << 18)
+        && kx.unsigned_abs() < (1u128 << 44)
+        && ky.unsigned_abs() < (1u128 << 44)
+        && x[anchor].unsigned_abs() < (1u64 << 16)
+        && y[anchor].unsigned_abs() < (1u64 << 16)
+        && (16 * column + 8).unsigned_abs() < (1u64 << 16)
+        && (16 * row + 8).unsigned_abs() < (1u64 << 16)
+    {
+        let (kx64, ky64) = (kx as i64, ky as i64);
+        i128::from((z[anchor] << 14) + kx64 * (16 * column + 8 - x[anchor]) + ky64 * (16 * row + 8 - y[anchor]))
+    } else {
+        ((i128::from(z[anchor]) << 14) - kx * i128::from(x[anchor]) - ky * i128::from(y[anchor]))
+            + i128::from(16 * column + 8) * kx
+            + i128::from(16 * row + 8) * ky
+    };
+    let split = |v: i128| (v >> 14, v - ((v >> 14) << 14));
+    let (whole, part) = split(base);
+    let (step_x, rest_x) = split(16 * kx);
+    let (step_y, rest_y) = split(16 * ky);
+    let reach = |c: &[i64; 3], from: i64| ((c[0].max(c[1]).max(c[2]) >> 4).min(1023) - from + 4).max(0) as u128;
+    if whole.unsigned_abs() + reach(x, column) * step_x.unsigned_abs() + reach(y, row) * step_y.unsigned_abs() >= 1 << 24 { return None; }
+    let gradient = (kx.abs().max(ky.abs()) as f64) * (16.0 / 16384.0) * down;
+    Some(([[whole as f32, step_x as f32, step_y as f32, (down * post) as f32],
+        [part as f32, rest_x as f32, rest_y as f32, 0.0]], gradient))
+}
+
+fn fixed_plane(x: &[i64; 3], y: &[i64; 3], value: &[f64; 3], post: f64, through: bool) -> Option<([[f32; 4]; 2], f64)> {
+    let setup = TriSetup::from_xy(*x, *y);
+    fixed_plane_with(&setup, value, post, through, true)
 }
 
 /// The column and row a triangle begins at, as far as it is on the screen.
@@ -2285,15 +2354,6 @@ fn vertex_stq(v:&Vertex,through:bool,scale:(f32,f32))->Option<(f64,f64,f64)> {
     };
     let of=|c:f32,by:f32| f64::from(ge_math::product_to_f24(f64::from(ge_math::truncate24(c*by))*r));
     Some((of(v.u,scale.0),of(v.v,scale.1),if v.q==1.0 {r} else {of(v.q,1.0)}))
-}
-
-/// Whether the GE walks a triangle's rows from the right: the long edge is
-/// that side (PPSSPP ComputePlane).
-fn walks_left(x:&[i64;3],y:&[i64;3])->bool {
-    let mut order=[0usize,1,2];
-    order.sort_unstable_by_key(|&i|(y[i],x[i]));
-    let [t,m,b]=order;
-    y[t]!=y[m] && y[m]!=y[b] && (x[b]-x[t])*(y[m]-y[t])>(y[b]-y[t])*(x[m]-x[t])
 }
 
 /// Edges that have every pixel inside.
@@ -2322,24 +2382,24 @@ fn edge_functions(tri:&[Vertex])->[[f32;4];3] {
 // A triangle's planes. Through mode keeps texel coordinates in the plane and
 // divides afterwards, which sets the plane's own quantum; the decoder has
 // already normalized the coordinates, so they go back to texels first.
-fn tri_uv_planes(tri:&[Vertex],tw:u32,th:u32,through:bool)->Option<([[f32;4];6],f32)> {
-    let x:[i64;3]=core::array::from_fn(|i| line::subpixel(tri[i].x));
-    let y:[i64;3]=core::array::from_fn(|i| line::subpixel(tri[i].y));
-    let size=if through {(tw.max(1) as f32,th.max(1) as f32)} else {(1.0,1.0)};
-    let (mut s,mut t,mut q)=([0.0;3],[0.0;3],[0.0;3]);
-    for i in 0..3 { (s[i],t[i],q[i])=vertex_stq(&tri[i],through,size)?; }
-    let after=|n:u32| if through {1.0/f64::from(n.max(1))} else {1.0};
-    let (mut ps,gs)=fixed_plane(&x,&y,&s,after(tw),through)?;
-    let (mut pt,gt)=fixed_plane(&x,&y,&t,after(th),through)?;
-    let (column,row)=first_pixel(&x,&y);
-    (ps[1][3],pt[1][3])=(column as f32,row as f32);
-    let (mut pq,_)=fixed_plane(&x,&y,&q,1.0,through)?;
+fn tri_uv_planes_with(setup: &TriSetup, tri: &[Vertex], tw: u32, th: u32, through: bool) -> Option<([[f32; 4]; 6], f32)> {
+    let size = if through { (tw.max(1) as f32, th.max(1) as f32) } else { (1.0, 1.0) };
+    let (mut s, mut t, mut q) = ([0.0; 3], [0.0; 3], [0.0; 3]);
+    for i in 0..3 { (s[i], t[i], q[i]) = vertex_stq(&tri[i], through, size)?; }
+    let after = |n: u32| if through { 1.0 / f64::from(n.max(1)) } else { 1.0 };
+    let (mut ps, gs) = fixed_plane_with(setup, &s, after(tw), through, true)?;
+    let (mut pt, gt) = fixed_plane_with(setup, &t, after(th), through, true)?;
+    (ps[1][3], pt[1][3]) = (setup.column as f32, setup.row as f32);
+    let (mut pq, _) = fixed_plane_with(setup, &q, 1.0, through, true)?;
     // Which of four pixels in a row gives them all their mip level.
-    pq[1][3]=if walks_left(&x,&y) {2.0} else {1.0};
-    // Through mode's planes already hold texels; the others hold normalized
-    // coordinates, which the texture's size turns into texels.
-    let (fs,ft)=if through {(1.0,1.0)} else {(f64::from(tw.max(1)),f64::from(th.max(1)))};
-    Some(([ps[0],ps[1],pt[0],pt[1],pq[0],pq[1]],(gs*fs).max(gt*ft) as f32))
+    pq[1][3] = if setup.right { 2.0 } else { 1.0 };
+    let (fs, ft) = if through { (1.0, 1.0) } else { (f64::from(tw.max(1)), f64::from(th.max(1))) };
+    Some(([ps[0], ps[1], pt[0], pt[1], pq[0], pq[1]], (gs * fs).max(gt * ft) as f32))
+}
+#[cfg(test)]
+fn tri_uv_planes(tri: &[Vertex], tw: u32, th: u32, through: bool) -> Option<([[f32; 4]; 6], f32)> {
+    let setup = TriSetup::of(tri);
+    tri_uv_planes_with(&setup, tri, tw, th, through)
 }
 
 /// The shader divides the whole numbers on the planes, so the powers of two
@@ -2406,28 +2466,26 @@ fn sprite_uv_planes(a:&Vertex,b:&Vertex,through:bool,tw:u32,th:u32)->Option<([[f
 /// gpu/probe exp36-41). Whole steps per pixel from a pixel near the triangle,
 /// and what is left of them in 1/16384, so that both are exact in the shader;
 /// that pixel's column and row come last in each.
-fn depth_plane(v:&[Vertex])->[[f32;4];2] {
-    let z=[0,1,2].map(|i| (v[i].z*DEPTHS) as i64);
-    let flat=[[z[0] as f32,0.0,0.0,0.0],[0.0;4]];
-    if z[0]==z[1] && z[0]==z[2] { return flat }
-    let x=[0,1,2].map(|i| line::subpixel(v[i].x));
-    let y=[0,1,2].map(|i| line::subpixel(v[i].y));
-    let det=(x[1]-x[0])*(y[2]-y[0])-(x[2]-x[0])*(y[1]-y[0]);
-    if det==0 { return flat }
-    let (q,e)=ge_math::setup_recip(det.unsigned_abs());
-    let gradient=|n:i64| (i128::from(n*det.signum())*i128::from(q)>>(e+2)) as i64;
-    let kx=gradient((z[1]-z[0])*(y[2]-y[0])-(z[2]-z[0])*(y[1]-y[0]));
-    let ky=gradient((z[2]-z[0])*(x[1]-x[0])-(z[1]-z[0])*(x[2]-x[0]));
-    let mut order=[0usize,1,2];
-    order.sort_unstable_by_key(|&i|(y[i],x[i]));
-    let right=walks_left(&x,&y);
-    let mut k=order[0];
-    for i in order { if (if right {-x[i]} else {x[i]},y[i]) < (if right {-x[k]} else {x[k]},y[k]) { k=i; } }
-    let (column,row)=first_pixel(&x,&y);
-    let base=(z[k]<<14)+kx*(column*16+8-x[k])+ky*(row*16+8-y[k]);
-    let whole=|v:i64| (v>>14) as f32;
-    let part=|v:i64| (v&16383) as f32;
-    [[whole(base),whole(kx*16),whole(ky*16),column as f32],[part(base),part(kx*16),part(ky*16),row as f32]]
+fn depth_plane_with(setup: &TriSetup, v: &[Vertex]) -> [[f32; 4]; 2] {
+    let z = [0, 1, 2].map(|i| (v[i].z * DEPTHS) as i64);
+    let flat = [[z[0] as f32, 0.0, 0.0, 0.0], [0.0; 4]];
+    if z[0] == z[1] && z[0] == z[2] { return flat; }
+    let det = setup.det;
+    if det == 0 { return flat; }
+    let (x, y) = (&setup.x, &setup.y);
+    let gradient = |n: i64| (i128::from(n * det.signum()) * i128::from(setup.q) >> (setup.e + 2)) as i64;
+    let kx = gradient((z[1] - z[0]) * (y[2] - y[0]) - (z[2] - z[0]) * (y[1] - y[0]));
+    let ky = gradient((z[2] - z[0]) * (x[1] - x[0]) - (z[1] - z[0]) * (x[2] - x[0]));
+    let k = setup.anchor;
+    let (column, row) = (setup.column, setup.row);
+    let base = (z[k] << 14) + kx * (column * 16 + 8 - x[k]) + ky * (row * 16 + 8 - y[k]);
+    let whole = |v: i64| (v >> 14) as f32;
+    let part = |v: i64| (v & 16383) as f32;
+    [[whole(base), whole(kx * 16), whole(ky * 16), column as f32], [part(base), part(kx * 16), part(ky * 16), row as f32]]
+}
+fn depth_plane(v: &[Vertex]) -> [[f32; 4]; 2] {
+    let setup = TriSetup::of(v);
+    depth_plane_with(&setup, v)
 }
 fn color_planes(v:[Vertex;3],fog:bool)->Option<[[f32;4];4]> {
     let x=v.map(|v|line::subpixel(v.x));
@@ -3126,6 +3184,40 @@ mod tests {
         // Along whole steps it is exact: 64 depths over 256 pixels.
         let v = [(0.0,0.0,1000.0),(256.0,0.0,1064.0),(0.0,64.0,1000.0)].map(|(x,y,z)| Vertex { x, y, z: z/DEPTHS, ..Vertex::default() });
         assert_eq!(depth_plane(&v), [[1000.0,0.0,0.0,0.0],[2048.0,4096.0,0.0,0.0]]);
+    }
+
+    /// The i64 plane fast path matches the i128 reference path bit-for-bit.
+    #[test]
+    fn fixed_plane_i64_matches_i128() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = |n: u32| { seed ^= seed<<13; seed ^= seed>>17; seed ^= seed<<5; seed%n };
+        for _ in 0..4000 {
+            let tri = [0; 3].map(|_| Vertex {
+                x: next(480 * 16) as f32 / 16.0,
+                y: next(272 * 16) as f32 / 16.0,
+                z: next(65536) as f32 / DEPTHS,
+                u: (next(1024) as f32 - 512.0) / 64.0,
+                v: (next(1024) as f32 - 512.0) / 64.0,
+                w: (next(200) as f32 + 1.0) / 10.0,
+                q: 1.0,
+                ..Vertex::default()
+            });
+            let setup = TriSetup::of(&tri);
+            let value = [tri[0].u as f64, tri[1].u as f64, tri[2].u as f64];
+            for through in [false, true] {
+                let fast = fixed_plane_with(&setup, &value, 1.0, through, true);
+                let ref128 = fixed_plane_with(&setup, &value, 1.0, through, false);
+                assert_eq!(fast.is_some(), ref128.is_some());
+                if let (Some((fp, fg)), Some((rp, rg))) = (fast, ref128) {
+                    for r in 0..2 {
+                        for c in 0..4 {
+                            assert_eq!(fp[r][c].to_bits(), rp[r][c].to_bits());
+                        }
+                    }
+                    assert_eq!(fg.to_bits(), rg.to_bits());
+                }
+            }
+        }
     }
 
     /// The shader compares 1/w with one number where the GE subtracts two
