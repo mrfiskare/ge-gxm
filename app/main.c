@@ -9,8 +9,8 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { RAM = 0x08000000, VERTICES = 2048, TRANSFER = 4096, TEXELS = 6144, CLUT = 8192, REPEAT = 4 };
-static uint32_t ram[4096];
+enum { RAM = 0x08000000, VERTICES = 2048, TRANSFER = 4096, TEXELS = 6144, CLUT = 8192, EXTRA = 16384, REPEAT = 4 };
+static uint32_t ram[16384];
 static uint8_t probe_memory[JOB_MEMORY];
 static unsigned probe_size;
 /* Video memory, for a recorded job that holds the pixels a buffer had. */
@@ -36,7 +36,8 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic clear", "logic and reverse", "logic copy", "logic and inverted", "logic noop", "logic or",
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
-    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush", "clamped doubled specular blend", "textured depth range", "mirrored depth texture self-aliasing", "self-sampled texture 8-row cache bands", "masked writes in framebuffer feedback"};
+    "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush", "clamped doubled specular blend", "textured depth range", "mirrored depth texture self-aliasing", "self-sampled texture 8-row cache bands", "masked writes in framebuffer feedback",
+    "batched triangles past 256 and state breaks", "batched per-triangle params and linear depth", "indexed u8 u16 strips fans and vertex reuse", "framebuffer feedback around batched draws", "arena wraparound under batching"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -141,6 +142,7 @@ enum { BUFFERS_BEFORE = 1000 };
 
 static void fixture(unsigned mode) {
     memset(ram, 0, sizeof(ram));
+    memset(vram_memory, 0, sizeof(vram_memory));
     commands = 0; cursor = VERTICES/4;
     cmd(0x10, 0x080000); cmd(0x01, VERTICES); cmd(0x12, 0x800000 | 0x100 | 0x1c);
     cmd(0x16, 271<<10 | 479); cmd(0x9c, 0); cmd(0x9d, 512); cmd(0xd2, mode>=80 && mode<=82 ? mode-80 : 3); cmd(0xd4, 0); cmd(0xd5, 271<<10 | 479);
@@ -1090,6 +1092,182 @@ static void fixture(unsigned mode) {
             cmd(0x04, 6 << 16 | 2);
         }
     }
+    if (mode >= 149 && mode <= 153) {
+        static const float id_m[] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
+        static const float proj_256[] = {1.0f/256.0f,0,0,0, 0,1.0f/256.0f,0,0, 0,0,1,0, 0,0,0,1};
+        cmd(0x3a, 0); for (unsigned i=0; i<12; ++i) cmd_float(0x3b, id_m[i]);
+        cmd(0x3c, 0); for (unsigned i=0; i<12; ++i) cmd_float(0x3d, id_m[i]);
+        cmd(0x3e, 0); for (unsigned i=0; i<16; ++i) cmd_float(0x3f, proj_256[i]);
+        cmd_float(0x42, 256); cmd_float(0x43, 256); cmd_float(0x44, 32767);
+        cmd_float(0x45, 256); cmd_float(0x46, 256); cmd_float(0x47, 32768);
+        cmd(0x1c, 1); cmd(0x1d, 0); cmd(0x1f, 0); cmd(0x21, 0);
+        cmd(0x23, 1); cmd(0xde, 4); cmd(0xe7, 0);
+        /* Solid white 8x8 RGBA8888 texture at TEXELS, solid RED at TEXELS+256. */
+        for (unsigned i=0; i<64; ++i) {
+            ram[TEXELS/4 + i] = 0xffffffffu;
+            ram[TEXELS/4 + 64 + i] = 0xff000000u | RED;
+        }
+        cmd(0xa0, TEXELS); cmd(0xa8, 0x080008); cmd(0xb8, 0x0303);
+        cmd(0xc3, 3); cmd(0xc6, 0); cmd(0xc7, 0x101); cmd(0xc9, 0x100);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        cmd(0x12, 0x19f);
+        cursor = EXTRA/4;
+        #define EMIT_Q(x0, y0, x1, y1, zval, wsc, col) do { \
+            float _xs[2] = { ((float)(x0) - 256.0f) * (wsc), ((float)(x1) - 256.0f) * (wsc) }; \
+            float _ys[2] = { ((float)(y0) - 256.0f) * (wsc), ((float)(y1) - 256.0f) * (wsc) }; \
+            static const unsigned char _ix[6] = { 0, 1, 0, 1, 1, 0 }; \
+            static const unsigned char _iy[6] = { 0, 0, 1, 0, 1, 1 }; \
+            for (unsigned _k = 0; _k < 6; ++_k) { \
+                float _uv[2] = { (float)_ix[_k], (float)_iy[_k] }; \
+                float _p[3] = { _xs[_ix[_k]], _ys[_iy[_k]], (zval) }; \
+                memcpy(ram + cursor, _uv, sizeof(_uv)); cursor += 2; \
+                ram[cursor++] = 0xff000000u | (col); \
+                memcpy(ram + cursor, _p, sizeof(_p)); cursor += 3; \
+            } \
+        } while (0)
+        if (mode == 149) {
+            /* 18x8 = 144 quads = 288 triangles (> BATCH_MAX_TRIS = 256) in one PRIM. */
+            unsigned start_v = cursor * 4;
+            for (unsigned row=0; row<8; ++row) for (unsigned col=0; col<18; ++col) {
+                uint32_t c = ((col + row) & 1) ? RED : GREEN;
+                EMIT_Q(col*16, row*16, col*16+16, row*16+16, 0.0f, 1.0f, c);
+            }
+            cmd(0x01, start_v);
+            cmd(0x04, 3 << 16 | (144 * 6));
+            /* State break 1: aligned scissor [32,0]..[63,31]. */
+            cmd(0xd4, 32); cmd(0xd5, (31<<10) | 63);
+            unsigned sb1 = cursor * 4;
+            EMIT_Q(0, 0, 64, 32, -0.5f, 1.0f, 0x00ff5030u);
+            cmd(0x01, sb1); cmd(0x04, 3 << 16 | 6);
+            cmd(0xd4, 0); cmd(0xd5, (271<<10) | 479);
+            /* State break 2: depth test LESS ordering (closer wins, farther rejected). */
+            unsigned sb2 = cursor * 4;
+            EMIT_Q(64, 0, 96, 32, -0.5f, 1.0f, 0x0000f0f0u);
+            EMIT_Q(64, 0, 96, 32, 0.25f, 1.0f, RED);
+            cmd(0x01, sb2); cmd(0x04, 3 << 16 | 12);
+            /* State break 3: texture swap to solid RED. */
+            cmd(0xa0, TEXELS + 256); cmd(0xcb, 0);
+            unsigned sb3 = cursor * 4;
+            EMIT_Q(96, 0, 128, 32, -0.5f, 1.0f, 0x00ffffffu);
+            cmd(0x01, sb3); cmd(0x04, 3 << 16 | 6);
+            /* State break 4: blend enable (additive fixed 1 + 1) over clean BLUE at y=128..160. */
+            cmd(0xa0, TEXELS); cmd(0xcb, 0);
+            cmd(0x21, 1); cmd(0xdf, 0x00aa); cmd(0xe0, 0xffffff); cmd(0xe1, 0xffffff);
+            unsigned sb4 = cursor * 4;
+            EMIT_Q(128, 128, 160, 160, -0.5f, 1.0f, 0x000000ffu);
+            cmd(0x01, sb4); cmd(0x04, 3 << 16 | 6);
+            cmd(0x21, 0);
+        } else if (mode == 150) {
+            /* Differing perspective w, flat + sloped depth planes, point vs linear filter. */
+            unsigned q0 = cursor * 4;
+            EMIT_Q(0, 0, 64, 64, 0.0f, 1.0f, RED);
+            cmd(0x01, q0); cmd(0x04, 3 << 16 | 6);
+            /* Change projection w scale to 2.0 (exact power of two) -> w=2.0. */
+            cmd(0x3e, 15); cmd_float(0x3f, 2.0f);
+            unsigned q1 = cursor * 4;
+            EMIT_Q(64, 0, 128, 64, -0.25f * 2.0f, 2.0f, RED);
+            EMIT_Q(64, 0, 128, 64, 0.25f * 2.0f, 2.0f, GREEN); /* behind, must be rejected */
+            cmd(0x01, q1); cmd(0x04, 3 << 16 | 12);
+            /* Linear-filtered fs[16] path with w=2.0 + depth reject. */
+            cmd(0xc6, 0x101);
+            unsigned q2 = cursor * 4;
+            EMIT_Q(128, 0, 192, 64, -0.25f * 2.0f, 2.0f, GREEN);
+            EMIT_Q(128, 0, 192, 64, 0.25f * 2.0f, 2.0f, RED); /* behind, must be rejected */
+            cmd(0x01, q2); cmd(0x04, 3 << 16 | 12);
+            cmd(0x3e, 15); cmd_float(0x3f, 1.0f);
+            /* Sloped depth plane on linear-filtered fs[16]: z goes from -0.5 to +0.5 across x=[192,256). */
+            unsigned q3 = cursor * 4;
+            float sl[4][2] = {{192,0},{256,0},{192,64},{256,64}};
+            float slz[4] = {-0.5f, 0.5f, -0.5f, 0.5f};
+            static const unsigned char sidx[6] = {0,1,2,1,3,2};
+            for (unsigned k=0; k<6; ++k) {
+                unsigned j = sidx[k];
+                float uv[2] = {(float)(j&1),(float)(j>>1)};
+                float p[3] = {sl[j][0]-256.0f, sl[j][1]-256.0f, slz[j]};
+                memcpy(ram+cursor, uv, 8); cursor += 2;
+                ram[cursor++] = 0xff000000u | GREEN;
+                memcpy(ram+cursor, p, 12); cursor += 3;
+            }
+            cmd(0x01, q3); cmd(0x04, 3 << 16 | 6);
+            /* Flat RED at z=0.0 wins where slope > 0.0 (x >= 224). */
+            unsigned q4 = cursor * 4;
+            EMIT_Q(192, 0, 256, 64, 0.0f, 1.0f, RED);
+            cmd(0x01, q4); cmd(0x04, 3 << 16 | 6);
+        } else if (mode == 151) {
+            /* Indexed U8 triangles, U16 strip, U16 fan with shared vertices & flat shading. */
+            cmd(0x1e, 0); cmd(0x50, 0);
+            unsigned vbase = cursor * 4;
+            static const uint16_t vx[12] = {0,64,0,64, 64,128,64,128, 128,192,128,192};
+            static const uint16_t vy[12] = {0,0,64,64, 0,0,64,64, 0,0,64,64};
+            static const uint32_t vc[12] = {RED,RED,GREEN,GREEN, RED,GREEN,RED,RED, GREEN,GREEN,RED,0x0000f0f0u};
+            for (unsigned i=0; i<12; ++i) {
+                ram[cursor++] = 0; ram[cursor++] = 0;
+                ram[cursor++] = 0xff000000u | vc[i];
+                float p[3] = {vx[i], vy[i], 10000.0f};
+                memcpy(ram+cursor, p, 12); cursor += 3;
+            }
+            /* U8 indexed triangles: quad 0 -> flat GREEN (provoking=2). */
+            unsigned i8 = cursor * 4;
+            uint8_t idx8[6] = {0, 1, 2, 1, 3, 2};
+            memcpy(ram + cursor, idx8, sizeof(idx8)); cursor += 2;
+            cmd(0x12, 0x800000 | (1 << 11) | 0x19f);
+            cmd(0x01, vbase); cmd(0x02, i8); cmd(0x04, 3 << 16 | 6);
+            /* U16 indexed strip: quad 1 -> vertices 4,5,6,7 (flat provoking=6,7 -> RED). */
+            unsigned i16s = cursor * 4;
+            uint16_t idx16s[4] = {4, 5, 6, 7};
+            memcpy(ram + cursor, idx16s, sizeof(idx16s)); cursor += 2;
+            cmd(0x12, 0x800000 | (2 << 11) | 0x19f);
+            cmd(0x01, vbase); cmd(0x02, i16s); cmd(0x04, 4 << 16 | 4);
+            /* U16 indexed fan: quad 2 -> vertices 8,9,11,10 (tri 0 provoking=11 -> 0x0000f0f0, tri 1 provoking=10 -> RED). */
+            unsigned i16f = cursor * 4;
+            uint16_t idx16f[4] = {8, 9, 11, 10};
+            memcpy(ram + cursor, idx16f, sizeof(idx16f)); cursor += 2;
+            cmd(0x02, i16f); cmd(0x04, 5 << 16 | 4);
+        } else if (mode == 152) {
+            /* Batched fast-opaque GREEN -> feedback copy to [128,192) -> batched RED over [0,64). */
+            unsigned b0 = cursor * 4;
+            EMIT_Q(0, 0, 64, 64, 0.0f, 1.0f, GREEN);
+            cmd(0x01, b0); cmd(0x04, 3 << 16 | 6);
+            cmd(0xa0, 0); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0606);
+            cmd(0xc3, 3); cmd(0xc6, 0); cmd(0xc7, 0x101); cmd(0xc9, 0x103); cmd(0xcb, 0);
+            cmd(0x12, 0x800000 | 0x100 | 2);
+            unsigned fb = cursor * 4;
+            int16_t s[10] = {0, 0, 128, 0, 0, 64, 64, 192, 64, 0};
+            memcpy(ram + cursor, s, sizeof(s)); cursor += 5;
+            cmd(0x01, fb); cmd(0x04, 6 << 16 | 2);
+            /* Second batched fast-opaque draw overwrites [0,64) with RED after feedback. */
+            cmd(0xa0, TEXELS); cmd(0xa8, 0x080008); cmd(0xb8, 0x0303);
+            cmd(0xc9, 0x100); cmd(0xcb, 0); cmd(0x12, 0x19f);
+            unsigned b1 = cursor * 4;
+            EMIT_Q(0, 0, 64, 64, -0.5f, 1.0f, RED);
+            cmd(0x01, b1); cmd(0x04, 3 << 16 | 6);
+        } else if (mode == 153) {
+            /* 20 x 1 MiB (512x512 RGBA8888) fresh texture uploads > 16 MiB arena.
+             * Only alpha of texel (0,0) toggles (0xff vs 0xfe), keeping RGB 0xffffff
+             * everywhere while defeating arena memcmp deduplication. */
+            memset(vram_memory + 0x100000, 255, 512 * 512 * 4);
+            cmd(0xa0, 0x100000); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0909);
+            cmd(0xc3, 3); cmd(0xc6, 0); cmd(0xc7, 0x101); cmd(0xc9, 0x100);
+            /* Align 16-byte transfer source blocks for 0xfeffffff and 0xffffffff. */
+            while (cursor & 3) cursor++;
+            unsigned src_a = cursor * 4;
+            for (unsigned k=0; k<4; ++k) ram[cursor++] = 0xfeffffffu;
+            unsigned src_b = cursor * 4;
+            for (unsigned k=0; k<4; ++k) ram[cursor++] = 0xffffffffu;
+            cmd(0xb3, 0x080000 | 32);
+            cmd(0xb4, 0x100000); cmd(0xb5, 0x040000 | 512);
+            cmd(0xeb, 0); cmd(0xec, 0); cmd(0xee, 0);
+            for (unsigned i=0; i<20; ++i) {
+                cmd(0xb2, (i & 1) ? src_a : src_b);
+                cmd(0xea, 1); /* 4 bpp 1x1 transfer into (0,0) of 0x0410_0000 */
+                cmd(0xcb, 0);
+                unsigned q = cursor * 4;
+                EMIT_Q(i * 16, 0, i * 16 + 16, 16, 0.0f, 1.0f, (i & 1) ? RED : GREEN);
+                cmd(0x01, q); cmd(0x04, 3 << 16 | 6);
+            }
+        }
+        #undef EMIT_Q
+    }
     if (mode==88) {
         /* A list that draws into a second buffer and then samples it from
          * the first: the GE holds both in memory, a backend holds each as
@@ -1747,6 +1925,35 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==146) return x<40 && y<240 ? (y<236 || x<8 || (x>=16 && x<32) ? 0x0000ff00u : 0x00000000u) : BLUE;
     if (mode==147) return x<64 && y<16 ? (y==0 || y==8 || y==9 ? 0x00424242u : y<=6 ? 0x00848484u : y==7 ? 0x00c6c6c6u : 0x00000000u) : BLUE;
     if (mode==148) return (x<32 || (x>=64 && x<96)) && y<32 ? 0x0000ff7fu : BLUE;
+    if (mode==149) {
+        if (y<32 && x>=32 && x<64) return 0x00ff5030u;
+        if (y<32 && x>=64 && x<96) return 0x0000f0f0u;
+        if (y<32 && x>=96 && x<128) return RED;
+        if (y>=128 && y<160 && x>=128 && x<160) return 0x00a044ffu;
+        if (x<288 && y<128) return (((x/16) + (y/16)) & 1) ? RED : GREEN;
+        return BLUE;
+    }
+    if (mode==150) {
+        if (y<64 && x<128) return RED;
+        if (y<64 && x>=128 && x<192) return GREEN;
+        if (y<64 && x>=192 && x<256) return x<224 ? GREEN : RED;
+        return BLUE;
+    }
+    if (mode==151) {
+        if (y<64 && x<64) return GREEN;
+        if (y<64 && x>=64 && x<128) return RED;
+        if (y<64 && x>=128 && x<192) return (px - 128 * scale) >= py ? 0x0000f0f0u : RED;
+        return BLUE;
+    }
+    if (mode==152) {
+        if (y<64 && x<64) return RED;
+        if (y<64 && x>=128 && x<192) return GREEN;
+        return BLUE;
+    }
+    if (mode==153) {
+        if (y<16 && x<320) return ((x/16) & 1) ? RED : GREEN;
+        return BLUE;
+    }
     if (mode==142) return y>=64 && y<128 ? GREEN : BLUE;
     if (mode==143) return x<64 && y<64 ? (x<32 ? 0x00636363u : 0x00c6c6c6u) : BLUE;
     if (mode==134) return x<256 && y<128 ? GREEN : BLUE;
