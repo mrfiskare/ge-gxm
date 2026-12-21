@@ -58,6 +58,7 @@ struct GeGxm {
     struct { uint32_t seq, end; } segments[MAX_ARENA_SEGMENTS];
     unsigned seg_count;
     uint32_t seg_tail;
+    uint32_t scene_start;
     int async_dirty;
     /* Whether a scene is open, the buffer it draws into, and the one the
      * frame drew into first. */
@@ -88,6 +89,7 @@ struct GeGxm {
 static void recycle(GeGxm *g) {
     g->used = g->table_end;
     g->seg_tail = g->table_end;
+    g->scene_start = g->table_end;
     g->seg_count = 0;
     g->async_dirty = 0;
     g->texture_bytes = 0;
@@ -104,12 +106,15 @@ static void arena_release(GeGxm *g, uint32_t done) {
         if (released < g->seg_count)
             memmove(g->segments, g->segments + released, (g->seg_count - released) * sizeof(g->segments[0]));
         g->seg_count -= released;
-        if (g->seg_count == 0 && g->seg_tail == g->used) {
-            g->used = g->table_end;
-            g->seg_tail = g->table_end;
-            g->texture_bytes = 0;
-            g->last_texture = NULL;
+        if (g->seg_count == 0) {
             g->async_dirty = 0;
+            if ((!g->open && g->seg_tail == g->used) || (g->open && g->scene_start == g->used)) {
+                g->used = g->table_end;
+                g->seg_tail = g->table_end;
+                g->scene_start = g->table_end;
+                g->texture_bytes = 0;
+                g->last_texture = NULL;
+            }
         }
     }
 }
@@ -139,25 +144,35 @@ static int arena_alloc(GeGxm *g, uint32_t size, uint32_t align, uint32_t *offset
     if (size == 0) size = 1;
     if (g->completion) arena_release(g, *g->completion);
     for (;;) {
-        uint32_t at = (g->used + align - 1u) & ~(align - 1u);
-        if (g->seg_count == 0 || g->used >= g->seg_tail) {
-            if (at <= g->bytes && size <= g->bytes - at && (g->seg_count == 0 || at + size < g->bytes || g->seg_tail > g->table_end)) {
+        int empty = (g->seg_count == 0) && (!g->open || g->used == g->scene_start);
+        if (empty) {
+            g->used = g->seg_tail = g->scene_start = g->table_end;
+            g->texture_bytes = 0;
+            g->last_texture = NULL;
+            uint32_t at = (g->used + align - 1u) & ~(align - 1u);
+            if (at <= g->bytes && size <= g->bytes - at) {
                 g->used = at + size;
                 *offset_out = at;
                 return 0;
             }
-            if (g->seg_count > 0) {
-                uint32_t wrap_at = (g->table_end + align - 1u) & ~(align - 1u);
-                if (wrap_at < g->seg_tail && size < g->seg_tail - wrap_at) {
-                    g->used = wrap_at + size;
-                    g->texture_bytes = 0;
-                    g->last_texture = NULL;
-                    *offset_out = wrap_at;
-                    return 0;
-                }
+            return 1;
+        }
+        uint32_t tail = (g->seg_count > 0) ? g->seg_tail : g->scene_start;
+        uint32_t at = (g->used + align - 1u) & ~(align - 1u);
+        if (g->used >= tail) {
+            if (at <= g->bytes && size <= g->bytes - at) {
+                g->used = at + size;
+                *offset_out = at;
+                return 0;
+            }
+            uint32_t wrap_at = (g->table_end + align - 1u) & ~(align - 1u);
+            if (wrap_at < tail && size < tail - wrap_at) {
+                g->used = wrap_at + size;
+                *offset_out = wrap_at;
+                return 0;
             }
         } else {
-            if (at < g->seg_tail && size < g->seg_tail - at) {
+            if (at < tail && size < tail - at) {
                 g->used = at + size;
                 *offset_out = at;
                 return 0;
@@ -483,7 +498,7 @@ static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
 
 /* Opens a scene on a buffer the front end has reserved. */
 static int begin(GeGxm *g, const GeSurface *target) {
-    int rc = g->open ? end_async_internal(g, NULL) : 0;
+    int rc = g->open ? end(g) : 0;
     if (rc) return rc;
     Color *color = surfaces_color(&g->surfaces, target);
     Depth *depth = surfaces_depth(&g->surfaces, target);
@@ -498,6 +513,7 @@ static int begin(GeGxm *g, const GeSurface *target) {
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, &depth->surface);
     if (rc) return rc;
     g->open = 1;
+    g->scene_start = g->used;
     g->target = *target;
     if (depth->rows < color->is.height*g->scale) depth->rows = color->is.height*g->scale;
     if (!g->first.stride) g->first = *target;
@@ -520,6 +536,7 @@ static int begin_copy(GeGxm *g) {
     int rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &g->copy, NULL);
     if (rc) return rc;
     g->open = 1;
+    g->scene_start = g->used;
     memset(&g->target, 0, sizeof g->target);
     context(g, 1);
     sceGxmSetFrontDepthFunc(g->ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
@@ -675,6 +692,7 @@ static int copy_aside_rows(GeGxm *g, const GeSurface *of, uint32_t row0, uint32_
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &to->surface, NULL);
     if (rc) return rc;
     g->open = 1;
+    g->scene_start = g->used;
     memset(&g->target, 0, sizeof g->target);
     context(g, g->scale);
     sceGxmSetFrontDepthFunc(g->ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
@@ -759,7 +777,7 @@ int ge_gxm_begin(GeGxm *g, unsigned s) {
         surfaces_forget_all(&g->surfaces);
         g->aside.valid = 0; g->aside.full = 0; g->aside.cached_flush = 0; g->aside.cached_bands = 0;
     } else {
-        if (g->open) rc = end_async_internal(g, NULL);
+        if (g->open) rc = end(g);
         if (g->completion) arena_release(g, *g->completion);
     }
     g->scale = g->surfaces.scale = s;
@@ -971,16 +989,31 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         covered(vertices, count, r, part);
         join(g->aside.now, part);
     }
-    /* Allocate vertices AFTER any copy_aside scene break so recycle() cannot
-     * reset g->used behind voff and let the next draw overwrite this vertex data. */
+    /* Reserve vertices and (if needed) texture atomically AFTER any copy_aside
+     * scene break so splitting the scene on arena overflow cannot invalidate
+     * voff or leave the draw half-committed. */
+    unsigned tex_width = textured ? r->texture_width : 8;
+    unsigned tex_height = textured ? r->texture_height : 1;
+    unsigned tex_narrow = textured && !r->source.address && tex_width < 8;
+    uint32_t tex_size = (!r->source.address && (textured || advanced))
+        ? (tex_narrow ? 8 : tex_width) * tex_height * 4u : 0;
+    unsigned tex_known = !r->source.address && textured && r->texture == g->last_texture
+        && r->texture_serial && r->texture_serial == g->last_serial && tex_size == g->texture_bytes;
+    unsigned tex_upload = tex_size && !tex_known &&
+        (!textured || tex_narrow || tex_size != g->texture_bytes
+         || memcmp(g->arena + g->texture_offset, r->texture, tex_size) != 0);
+    uint32_t vbytes = (bytes + 15u) & ~15u;
+    uint32_t total = vbytes + (tex_upload ? ((tex_size + 15u) & ~15u) : 0);
     uint32_t voff = 0;
     {
-        int a_rc = arena_alloc(g, bytes, 16, &voff);
+        int a_rc = arena_alloc(g, total, 16, &voff);
         if (a_rc > 0) {
             int rc = begin(g, &r->target);
-            if (!rc) a_rc = arena_alloc(g, bytes, 16, &voff);
             if (rc) return rc;
-            if (a_rc != 0) return -6;
+            tex_upload = tex_size != 0;
+            total = vbytes + (tex_upload ? ((tex_size + 15u) & ~15u) : 0);
+            a_rc = arena_alloc(g, total, 16, &voff);
+            if (a_rc != 0) return a_rc > 0 ? -6 : a_rc;
         } else if (a_rc < 0) return a_rc;
     }
     void *start = g->arena + voff;
@@ -1085,28 +1118,19 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         }
     }
     if (textured || advanced) {
-        unsigned width=textured?r->texture_width:8, height=textured?r->texture_height:1;
+        unsigned width = tex_width, height = tex_height;
         /* Mip levels arrive stacked in one texture (ge.rs decode_levels),
          * so the height already covers them all. */
         /* A linear texture's rows are whole multiples of eight texels; the
          * GE's narrowest are one, two and four, so those are padded. A
          * stride would say their width as well, but the console refuses to
          * repeat a texture that has one. */
-        unsigned narrow = textured && !feedback && width < 8;
-        uint32_t size = (narrow ? 8 : width) * height * 4;
+        unsigned narrow = tex_narrow;
+        uint32_t size = tex_size;
         /* Deduplicate the immutable GXM upload, not the guest memory read.
          * Guest writes and CLUT reloads remain visible on the next draw. */
-        uint32_t offset = g->texture_offset;
-        /* The front end decodes a texture once per primitive run and counts
-         * its decodes: the same address and count mean the arena already
-         * holds exactly these texels, so a run compares them once instead of
-         * once per primitive. Count 0 is no decode of its own: the pixels of
-         * a buffer fetched from memory, whose address the next ones reuse. */
-        unsigned known = !r->source.address && textured && r->texture == g->last_texture
-            && r->texture_serial && r->texture_serial == g->last_serial && size == g->texture_bytes;
-        if (!feedback && !known && (!textured || narrow || size != g->texture_bytes || memcmp(g->arena + offset,r->texture,size)!=0)) {
-            int a_rc = arena_alloc(g, size, 16, &offset);
-            if (a_rc != 0) return a_rc > 0 ? -6 : a_rc;
+        uint32_t offset = (!feedback && tex_upload) ? (voff + vbytes) : g->texture_offset;
+        if (!feedback && tex_upload) {
             if (textured) {
                 if (narrow) for (unsigned y = 0; y < height; ++y)
                     memcpy(g->arena + offset + y*32, (const uint32_t *)r->texture + y*width, width*4);
