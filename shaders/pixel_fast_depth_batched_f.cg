@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Depth-writing variant of pixel_fast_batched_f.cg.
+// shacc: precise
+// shacc: exact-math
+#define WRITE_DEPTH
+#include "pixel_fast_batched_f.cg"
