@@ -3909,7 +3909,7 @@ mod tests {
             write(unsafe { &raw mut (*p.cast::<(Rig,Vec<(u32,u32)>)>()).0 }.cast(), address, n)
         }
         let mut seen = (Rig::new(), Vec::<(u32,u32)>::new());
-        seen.0.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011c, 0x9c19_daaa, 0x9d00_0200, 0x9e08_800f, 0x9f00_0200, 0xd200_0001,
+        seen.0.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011c, 0x9c19_daaa, 0x9d00_0200, 0x9e08_800f, 0x9f00_0200, 0xd200_0001, 0x2300_0001, 0xde00_0001,
             0x1600_0000 | 271<<10 | 479, 0xd500_0000 | 271<<10 | 479, 0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
         for (i,(x,y)) in [(0u32,0u32),(400,0),(0,200)].into_iter().enumerate() { seen.0.words(0x1000+i*12, &[0xff00ff00, y<<16 | x, 100]); }
         let mut ge = Ge::new();
