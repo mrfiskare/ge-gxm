@@ -135,7 +135,7 @@ int gpu_init(void) {
         if (memory_error) return memory_error;
     }
     SceGxmShaderPatcherParams pp = {.hostAllocCallback=patch_alloc, .hostFreeCallback=patch_free,
-        .bufferMemSize=64*1024, .vertexUsseMemSize=64*1024, .fragmentUsseMemSize=64*1024};
+        .bufferMemSize=64*1024, .vertexUsseMemSize=64*1024, .fragmentUsseMemSize=256*1024};
     pp.bufferMem = alloc("ge-patch", pp.bufferMemSize, 0, NULL);
     pp.vertexUsseMem = alloc("ge-vusse", pp.vertexUsseMemSize, 1, &pp.vertexUsseOffset);
     pp.fragmentUsseMem = alloc("ge-fusse", pp.fragmentUsseMemSize, 2, &pp.fragmentUsseOffset);
@@ -157,6 +157,10 @@ int gpu_init(void) {
 int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, GpuJob *job, const uint32_t **pixels, uint32_t *stride) {
     void (*progress)(const char *, uint32_t, int) = job ? job->progress : NULL;
     if (progress) progress("begin", 0, 0);
+#ifdef GE_QUICK
+    ge_quick(ge, 1);
+    ge_gxm_set_quick(backend, 1);
+#endif
     CALL(ge_gxm_begin(backend, scale));
     /* A job's list stops wherever the CPU wrote to memory between draws. */
     uint32_t stall = job ? job->next(job->user) : 0;
@@ -175,6 +179,9 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, G
     step("run", rc);
     if (progress) progress("end-scene", 0, rc);
     int ended = step("end", ge_gxm_end(backend));
+#ifdef GE_QUICK
+    if (!ended) ended = step("quick program", ge_gxm_quick_error(backend));
+#endif
     if (!rc) rc = ended;
     if (!rc && !job) rc = step("read back", ge_gxm_pixels(backend, 480*scale, 272*scale, pixels, stride));
     return rc;

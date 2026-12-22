@@ -158,6 +158,11 @@ int ge_show(Ge *, uint32_t address, uint32_t stride, uint32_t format, GeRead, Ge
  * shuffle video memory, for textures, transfers and ge_sync. The callbacks
  * are always given the plain address of the bytes themselves. */
 int ge_address_translation(Ge *, uint32_t translation);
+/* With `quick`, a draw at the display's resolution rather than the GE's: a
+ * mesh comes whole, without the planes the GE walks its texture coordinates and
+ * depths on (pixel[19..22] and pixel[25..28] are 0), where nothing else it
+ * draws needs them. 0, as at first, is exact. */
+void ge_quick(Ge *, int quick);
 /* Copy synchronized guest bytes through any VRAM mirror, wrapping within the
  * mirror. The output must not overlap memory returned by read. Call ge_sync
  * first so rendered pixels are visible; this function does not submit draws. */

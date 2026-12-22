@@ -1,5 +1,103 @@
 # Validation
 
+## Quick mode
+
+Off by default (`ge_quick` and `ge_gxm_set_quick`; `APP_FLAGS=-DGE_QUICK` turns it on in the app). GXM filters and
+blends in place of the fragment programs, a texture is sampled at every pixel of the target instead of every PSP
+pixel, and a mesh is one draw. The picture is not the GE's exact one. The renderer needs 256 KiB of the shader
+patcher's fragment memory: with 64 KiB a Vita refused the quick programs (`0x805b0024`) and drew with much longer ones.
+
+On a Vita, 2026-12-22, standalone timing at 333 MHz CPU and 111 MHz GPU, drawn at 960x544, in ms per frame. Measured
+on `d9167b7` with the first version of the mode, before sprites took their planes' coordinates and before mip levels.
+CPU submit includes the front end.
+
+| Scene | Mode | Front end | CPU submit | GPU wait | Total |
+|---|---|---:|---:|---:|---:|
+| `heavy` | exact | 14.8 | 29.7 | 38.7 | 68.5 |
+| `heavy` | quick | 9.7 | 11.1 | 7.2 | 18.5 |
+| `fps60` | exact | 4.4 | 8.2 | 28.3 | 36.6 |
+| `fps60` | quick | 3.1 | 3.6 | 6.1 | 9.8 |
+| `grid16` | exact | 7.7 | 9.2 | 90.3 | 99.8 |
+| `grid16` | quick | 4.5 | 4.9 | 8.3 | 13.3 |
+
+These are synthetic scenes. Seven recorded game frames were replayed on the same Vita that day at 960x544, before the
+sprite fix in `157be14`. The times are for replaying a whole recording, in ms, so they are not frame rates:
+
+| Recording | GPU wait, exact | GPU wait, quick | CPU, exact | CPU, quick |
+|---|---:|---:|---:|---:|
+| God Eater | 1,994 | 89 | 429 | 385 |
+| Dante's Inferno | 24,660 | 8,478 | 4,950 | 2,424 |
+| God of War | 6,740 | 1,340 | 2,394 | 1,682 |
+| Jak and Daxter | 3,575 | 543 | 4,246 | 3,235 |
+| GTA | 2,916 | 113 | 4,430 | 1,895 |
+| SOCOM | 1,990 | 91 | 1,254 | 1,092 |
+| ATV Offroad | 2,943 | 85 | 1,871 | 1,352 |
+
+No quick program was refused in 21 replays, and the exact pictures were those of Vita3K in all seven.
+
+Three later changes save front-end work without changing what is drawn: matrices and lights are kept between draws and
+looked at again only when the state counts a change, bones are applied in vector lanes, and all the rows a drawn buffer
+is known to hold are remembered. Instructions of the front end for the same recordings in quick mode, counted on x86
+with warm caches, against `157be14`:
+
+| God of War | God Eater | Jak and Daxter | SOCOM | ATV Offroad | GTA | Dante's Inferno |
+|---:|---:|---:|---:|---:|---:|---:|
+| -27.8% | -17.8% | -12.2% | -11.3% | -7.3% | -5.4% | +0.2% |
+
+In Vita3K 4691 the pictures, depths and draw counts of 21 replays are the same with and without them, quick on and off.
+The suite passes 310/310 with quick off and differs in the same 33 cases with it on; the 107 probe CRCs are unchanged.
+Those runs and counts had the pending glow correction on both sides. 12,000 random lists with overlapping buffers gave
+the same output too.
+
+On the Vita, at 333 MHz and 960x544, the 14 pictures are identical too. Second drawing of the same recording, in ms:
+
+| Recording | Front end | Change | Whole frame |
+|---|---:|---:|---:|
+| God of War | 1,379 to 1,092 | -20.8% | -9.7% |
+| God Eater | 347 to 284 | -18.2% | -13.8% |
+| Jak and Daxter | 2,855 to 2,464 | -13.7% | -10.6% |
+| ATV Offroad | 1,301 to 1,191 | -8.4% | -7.5% |
+| SOCOM | 1,023 to 943 | -7.9% | -4.7% |
+| GTA | 1,199 to 1,137 | -5.2% | -3.4% |
+| Dante's Inferno | 2,145 to 2,107 | -1.8% | -0.3% |
+
+In Vita3K 4691, on `c704535` with this mode:
+
+- **Off:** the suite passes 310/310, and the 107 probe CRCs are those of `c704535`.
+- **On, suite:** 33 of 310 cases differ from the exact picture. All 14 cases of palettes and kept textures pass.
+- **On, 1,166 recordings:** no crash, and the same 5 refused. Of 1,161 pictures 310 differ from the exact one in at
+  least one block of 16x16 pixels, 166 in more than 20 of 510 blocks and 89 in more than 100. With the sprite fix of
+  `157be14` and the correction for blurs below: 295, 143 and 73.
+
+Known differences:
+
+- Blur passes glow too much, on a Vita as in Vita3K. The GE rounds each half of a blend down and the GPU rounds to the
+  nearest, which adds up over the passes. On the Vita the average is 31 of 255 levels too bright in God Eater, 26 in
+  Dante's Inferno and 5 in God of War. The colour is now taken down by a little less than half a level for that. In
+  Vita3K it leaves 8 of 36 levels in God Eater and 4 of 21 in Dante's Inferno, and turns God of War 1 to 2 too dark.
+  It is not enough for blur buffers of 16 bits (Fate/Extra, Shin Sangoku Musou), and Ridge Racer gets slightly worse.
+- SOCOM showed thin lines on a Vita at 480x272, where a point sample falls on the edge of a texel. Vita3K does not show
+  them. `157be14` removes SOCOM's wrong colours at 960x544 in Vita3K (472 of 510 blocks differed, now none); the lines
+  are gone on the Vita as well.
+- Mip levels are GXM's choice: the ground of ATV Offroad is closer in two recordings and too blurred in two.
+- 16-bit buffers are not rounded or dithered, and what is blended many times adds up to another shade.
+- Levels that are not each half the size of the one before, and textures that are not kept, use the largest level.
+
+With the correction for blurs, on a Vita on 2026-12-22: 31 of 310 suite cases differ from the exact picture, all of them
+in Vita3K as well. Average brightness of the picture above the exact one, of 255 levels, before and with it:
+
+| Recording | 480x272 | 960x544 |
+|---|---:|---:|
+| God Eater | +30.9 to +11.3 | +29.6 to +10.4 |
+| Dante's Inferno | +26.1 to +9.2 | +18.0 to +2.6 |
+| God of War | +4.9 to +2.4 | +3.8 to +1.3 |
+| Jak and Daxter | +1.1 to +0.6 | +1.4 to +0.8 |
+| GTA | +1.5 to +0.8 | +1.7 to +1.0 |
+| SOCOM | +0.1 to -2.8 | +1.8 to -2.8 |
+| ATV Offroad | +5.8 to +5.5 | +10.1 to +9.7 |
+
+The times stay nearly the same, except for SOCOM, which takes 6 to 11% longer.
+
 ## Kept textures that stay (against `8d23714`)
 
 Measured on 22 December 2026, on a PC except for the first item below. `src/room.rs` decides which kept textures make room,

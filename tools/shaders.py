@@ -10,7 +10,9 @@ for name in ("nativeres_color_v", "nativeres_color_f", "nativeres_texture_v", "n
              "nativeres_textured_read_nodepth_f", "planes_f", "pixel_f", "pixel_v", "depth_f", "pixel_depth_f",
              "pixel_fixed_f", "pixel_fixed_depth_f", "depth_load_f",
              "pixel_fast_f", "pixel_fast_depth_f", "pixel_fast_lin_depth_f",
-             "pixel_fast_batched_f", "pixel_fast_depth_batched_f", "pixel_fast_lin_depth_batched_f"):
+             "pixel_fast_batched_f", "pixel_fast_depth_batched_f", "pixel_fast_lin_depth_batched_f",
+             "pixel_quick_plain_f", "pixel_quick_textured_f",
+             "quick_plain_f", "quick_plain_tested_f", "quick_textured_f", "quick_textured_tested_f"):
     folder = root if name.startswith('nativeres_') else pathlib.Path('shaders')
     data = (folder / f"{name}.gxp").read_bytes()
     if data[:4] != b"GXP\0":
