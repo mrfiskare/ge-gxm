@@ -94,6 +94,8 @@ typedef struct {
     uint32_t textures;
     /* Pixels in `readbacks`, and buffers given up because there was no room. */
     uint32_t readback_pixels, evictions;
+    /* Those of the readbacks that were of depth. */
+    uint32_t depth_readbacks;
 } GeGxmWork;
 void ge_gxm_work(const GeGxm *, GeGxmWork *);
 /* A clock in microseconds for wait_us, which stays 0 without one. */

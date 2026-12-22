@@ -1149,6 +1149,7 @@ int ge_gxm_depth(GeGxm *g, uint32_t address, uint32_t stride, const uint32_t **v
     if (rc) return rc;
     const Depth *depth = surfaces_depth_at(&g->surfaces, address, stride);
     if (!depth) return 1;
+    ++g->work.depth_readbacks;
     /* Its height is rounded up to whole tiles, and Vita3K reads no surface
      * through a texture with more rows than were drawn. */
     unsigned w = depth->width/g->scale, h = depth->rows/g->scale;
