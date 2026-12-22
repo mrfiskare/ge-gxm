@@ -110,12 +110,12 @@ float4 CutTo(float4 x, float4 large, float4 grid, float4 way)
 }
 
 // One clip coordinate of `v`, a position of 24-bit floats and 1.
-float Clip(float4 v, float4 unit, float4 column)
+float Clip(float4 v, float4 unit, float4 across)
 {
-	float4 high = High84(column);
-	float4 weight = unit * Unit4(column);
+	float4 high = High84(across);
+	float4 weight = unit * Unit4(across);
 	float4 way = Sign4(weight);
-	float4 low = CutTo(v * (column - high), 3.0f * weight, weight * (1.0f / 4194304.0f), way);
+	float4 low = CutTo(v * (across - high), 3.0f * weight, weight * (1.0f / 4194304.0f), way);
 	float4 terms = v * high + low;
 	float4 size = abs(weight);
 	float4 grid = way * (max(max(size.x, size.y), max(size.z, size.w)) * (1.0f / 32768.0f));
@@ -131,9 +131,9 @@ float4 Product(float4 a, float4 b)
 	float4 low = a * (b - bHigh);
 	float4 sum = high + low;
 	float4 left = (low - (sum - high)) * Sign4(sum);
-	float4 step = Unit4(sum) * (1.0f / 8388608.0f);
-	return Cut244(sum - float4(left.x < 0.0f ? step.x : 0.0f, left.y < 0.0f ? step.y : 0.0f,
-		left.z < 0.0f ? step.z : 0.0f, left.w < 0.0f ? step.w : 0.0f));
+	float4 last = Unit4(sum) * (1.0f / 8388608.0f);
+	return Cut244(sum - float4(left.x < 0.0f ? last.x : 0.0f, left.y < 0.0f ? last.y : 0.0f,
+		left.z < 0.0f ? last.z : 0.0f, left.w < 0.0f ? last.w : 0.0f));
 }
 
 // The GE's adder.
@@ -183,12 +183,12 @@ float3 ColorScale(float3 c, float f)
 #endif
 
 #if TEXGEN == 2
-float Shade(float4 light, float half, float3 model, float3 normal)
+float Shade(float4 light, float midway, float3 model, float3 normal)
 {
 	float3 to = light.xyz - light.w * float3(dot(uWorld0, model), dot(uWorld1, model), dot(uWorld2, model));
 	to *= OverLength(dot(to, to));
-	to += half * uView;
-	to *= half > 0.5f ? OverLength(dot(to, to)) : 1.0f;
+	to += midway * uView;
+	to *= midway > 0.5f ? OverLength(dot(to, to)) : 1.0f;
 	return dot(to, normal) * 0.5f + 0.5f;
 }
 #endif
@@ -252,9 +252,9 @@ void main(
 	float4 v = float4(Cut24(model.x), Cut24(model.y), Cut24(model.z), 1.0f);
 	float4 unit = Unit4(v);
 	float w = Clip(v, unit, uClipW);
-	float4 clip = float4(Clip(v, unit, uClipX), Clip(v, unit, uClipY), Clip(v, unit, uClipZ), 1.0f);
+	float4 clipped = float4(Clip(v, unit, uClipX), Clip(v, unit, uClipY), Clip(v, unit, uClipZ), 1.0f);
 	float r = Reciprocal(w);
-	float4 ndc = Product(clip, float4(r, r, r, 1.0f));
+	float4 ndc = Product(clipped, float4(r, r, r, 1.0f));
 	float3 screen = Sum(Product(ndc, float4(uScreenScale, 1.0f)), float4(uScreenCentre, 1.0f)).xyz;
 	float2 at = (floor(screen.xy * 16.0f) - uOffset) * (1.0f / 16.0f);
 	float depth = floor(clamp(screen.z, 0.0f, 65535.0f)) * (1.0f / 65536.0f);
@@ -284,11 +284,11 @@ void main(
 	float4 ambient = uFrom.x > 0.5f ? own : uMaterialAmbient;
 	float3 diffuse = uFrom.y > 0.5f ? own.xyz : uMaterialDiffuse;
 	float3 specular = uFrom.z > 0.5f ? own.xyz : uMaterialSpecular;
-	float4 lit = ColorProduct(ambient, uAmbient);
-	lit.xyz += uEmissive;
+	float4 lighted = ColorProduct(ambient, uAmbient);
+	lighted.xyz += uEmissive;
 	for (int i = 0; i < 4; i++) {
 		float3 to = LIGHT(i, 0).xyz;
-		float3 half = LIGHT(i, 1).xyz;
+		float3 midway = LIGHT(i, 1).xyz;
 #if LIGHTS == 2
 		float point = LIGHT(i, 0).w;
 		float3 away = to - float3(dot(uWorld0, model), dot(uWorld1, model), dot(uWorld2, model));
@@ -305,25 +305,25 @@ void main(
 		float3 between = to + uView;
 		float between2 = dot(between, between);
 		between = between2 > 0.0f ? between * OverLength(between2) : float3(0.0f, 0.0f, 1.0f);
-		half = between;
+		midway = between;
 #endif
 		float facing = dot(to, world);
 		float amount = LIGHT(i, 4).w > 0.5f ? Power(facing, uExponent) : facing;
 		float3 ambientPart = ColorProduct(LIGHT(i, 3), ambient).xyz;
 		float3 diffusePart = ColorScale(ColorProduct(float4(LIGHT(i, 4).xyz, 1.0f), float4(diffuse, 1.0f)).xyz, amount);
-		float shine = amount >= 0.0f ? Power(dot(half, world), uExponent) : 0.0f;
+		float shine = amount >= 0.0f ? Power(dot(midway, world), uExponent) : 0.0f;
 		float3 specularPart = ColorScale(ColorProduct(float4(LIGHT(i, 5).xyz, 1.0f), float4(specular, 1.0f)).xyz, shine);
 #if LIGHTS == 2
 		ambientPart = ColorScale(ColorScale(ambientPart, fall), spot);
 		diffusePart = ColorScale(ColorScale(diffusePart, fall), spot);
 		specularPart = ColorScale(ColorScale(specularPart, fall), spot);
 #endif
-		lit.xyz += ambientPart + diffusePart;
+		lighted.xyz += ambientPart + diffusePart;
 		separate += LIGHT(i, 5).w * specularPart;
 	}
-	lit.xyz += (1.0f - uFrom.w) * separate;
+	lighted.xyz += (1.0f - uFrom.w) * separate;
 	separate = uFrom.w * min(separate, 255.0f);
-	color = min(lit, 255.0f);
+	color = min(lighted, 255.0f);
 #endif
 	vColor = color * (1.0f / 255.0f);
 	vSpecular = separate * (1.0f / 255.0f);
