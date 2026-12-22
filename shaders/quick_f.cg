@@ -19,6 +19,8 @@ half4 main(
     uniform float4 alpha,
     // In w, the least the fog's factor counts as: 1 without fog.
     uniform float4 fogColor,
+    // What the colour is multiplied by for blending, and in w what brings the
+    // GPU's rounding to the nearest level down to the GE's, which cuts.
     uniform float4 fixedSource,
     uniform float4 test, uniform float4 scissor
     ) : COLOR {
@@ -37,5 +39,5 @@ half4 main(
     float a=floor(c.a*255+0.5);
     if ((a-test.x)*(test.y-a)*test.z<0) discard;
 #endif
-    return half4(c.rgb*(half3)fixedSource.rgb,c.a*(half)alpha.y+(half)alpha.z);
+    return half4(c.rgb*(half3)fixedSource.rgb+(half)fixedSource.w,c.a*(half)alpha.y+(half)alpha.z);
 }

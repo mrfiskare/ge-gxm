@@ -1383,6 +1383,11 @@ static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
     }
     for (unsigned i = 0; i < 3; ++i) { u[3][i] = p[3][i]/255; u[4][i] = 1; }
     u[3][3] = p[3][3] > 0 ? 0 : 1;
+    /* The GE cuts the colour to whole levels, and again each half of a blend
+     * (pixel_f.cg blendTerm). The GPU takes the nearest, which adds up where
+     * a game blurs its picture over and over. A little less than half a level,
+     * so that what is whole already stays. */
+    float cut = -0.4f;
     memcpy(u[5], p[13], sizeof u[5]);
     for (unsigned i = 0; i < 4; ++i) u[6][i] = r->scissor[i];
     unsigned right = r->scissor[2] + 1, bottom = r->scissor[3] + 1, tile = 32/g->scale - 1;
@@ -1406,7 +1411,14 @@ static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
             if (from < 2) source = from ? SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_COLOR : SCE_GXM_BLEND_FACTOR_DST_COLOR;
             else if (from < 4) { source = from & 1 ? SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : SCE_GXM_BLEND_FACTOR_SRC_ALPHA; alpha_used = 1; }
             else if (from < 10) return 0;
-            else for (unsigned i = 0; i < 3; ++i) u[4][i] = p[5][i]/255;
+            else if (!white) {
+                float most = 0;
+                for (unsigned i = 0; i < 3; ++i) {
+                    if (p[5][i] > most) most = p[5][i];
+                    u[4][i] = p[5][i] > 0 ? (p[5][i] + 0.5f)/256 : 0;
+                }
+                cut += (most + 0.5f)/2560;
+            }
             if (to < 2) {
                 /* The fixed source is in the colour that this factor takes. */
                 if (from >= 10 && !white) {
@@ -1426,7 +1438,8 @@ static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
                     if (alpha_used) return 0;
                     alpha_used = 1;
                     target = SCE_GXM_BLEND_FACTOR_SRC_ALPHA;
-                    u[2][1] = 0; u[2][2] = k/255;
+                    u[2][1] = 0; u[2][2] = (k + 0.5f)/256;
+                    cut += u[2][2]/2 - 0.5f;
                 }
             }
         }
@@ -1434,6 +1447,7 @@ static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
         q->blend.colorSrc = source;
         q->blend.colorDst = target;
     }
+    u[4][3] = cut/255;
     if (p[7][3] == 0) {
         /* The stencil: the draw's own alpha, 0 or a value. A 565 buffer has
          * none and reads as opaque. */
