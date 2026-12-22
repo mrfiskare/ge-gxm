@@ -1,0 +1,94 @@
+//! Textures the backend keeps from one draw, and one frame, to the next. A game
+//! goes through its textures again in every frame, and decoding one takes far
+//! longer than telling that its bytes are still the same.
+//!
+//! What is kept here is what a texture was decoded from: the registers, the
+//! part of the palette it can reach and a digest of its bytes. The texels are
+//! with the backend, under the decode's serial number.
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{free, malloc};
+
+/// Four sums of every fourth word each. No step loses anything, so bytes that
+/// differ in one word never have the same digest.
+pub(crate) type Digest = [u32;4];
+pub(crate) const EMPTY: Digest = [0x9e37_79b1,0x85eb_ca77,0xc2b2_ae3d,0x27d4_eb2f];
+#[inline(always)]
+fn mix(sum: u32, word: u32) -> u32 { (sum ^ word).wrapping_mul(0x9e37_79b1).rotate_left(13) }
+pub(crate) fn digest(mut sums: Digest, bytes: &[u8]) -> Digest {
+    let mut blocks = bytes.chunks_exact(16);
+    for block in &mut blocks {
+        for (i, sum) in sums.iter_mut().enumerate() {
+            *sum = mix(*sum, u32::from_le_bytes([block[4*i],block[4*i+1],block[4*i+2],block[4*i+3]]));
+        }
+    }
+    for (i, &byte) in blocks.remainder().iter().enumerate() { sums[i&3] = mix(sums[i&3], byte as u32); }
+    sums
+}
+pub(crate) fn digest_words(mut sums: Digest, words: &[u32]) -> Digest {
+    for (i, &word) in words.iter().enumerate() { sums[i&3] = mix(sums[i&3], word); }
+    sums
+}
+
+/// Address and length of what each level was read from, and how many.
+pub(crate) type Sources = ([(u32,u32);8],usize);
+
+/// What a texture is asked for by.
+#[derive(Clone,Copy,PartialEq)]
+pub(crate) struct Key { pub registers: [u32;30], pub palette: Digest }
+impl Key {
+    fn short(&self) -> u32 { let d = digest_words(self.palette, &self.registers); (d[0]^d[1].rotate_left(8)^d[2].rotate_left(16)^d[3].rotate_left(24)) | 1 }
+}
+#[derive(Clone,Copy)]
+pub(crate) struct Entry {
+    pub key: Key, pub bytes: Digest, pub sources: Sources,
+    pub declared: (u32,u32), pub sizes: [f32;4], pub size: (u32,u32,u32), pub indexed: bool, pub opaque: bool, pub serial: u32,
+    /// When its bytes were last known to be the same: `Kept::now`, and
+    /// `Vram::written` where they are in video memory.
+    pub seen: (u32,u32),
+}
+
+const COUNT: usize = 256;
+pub(crate) struct Kept {
+    entries: *mut Entry,
+    /// `Key::short` of each entry, 0 for none, and when it was last used.
+    short: [u32;COUNT],
+    used: [u32;COUNT],
+    tick: u32,
+    /// Counts the times guest memory may have changed.
+    pub now: u32,
+    /// What the caller last named its memory (`ge_memory`), 0 for nothing.
+    pub memory: u32,
+}
+impl Kept {
+    pub(crate) const fn new() -> Self { Self { entries: core::ptr::null_mut(), short: [0;COUNT], used: [0;COUNT], tick: 0, now: 1, memory: 0 } }
+    pub(crate) fn changed(&mut self) { self.now = self.now.wrapping_add(1); }
+    /// The first entry from `from` on for this key: where it is.
+    pub(crate) fn next(&self, key: &Key, from: usize) -> Option<usize> {
+        let short = key.short();
+        (from..COUNT).find(|&i| self.short[i] == short && unsafe { (*self.entries.add(i)).key == *key })
+    }
+    pub(crate) fn entry(&mut self, at: usize) -> &mut Entry {
+        assert!(self.short[at] != 0);
+        self.tick = self.tick.wrapping_add(1);
+        self.used[at] = self.tick;
+        unsafe { &mut *self.entries.add(at) }
+    }
+    /// In place of the one for the same bytes, or the one unused for longest.
+    pub(crate) fn insert(&mut self, entry: Entry) {
+        if self.entries.is_null() {
+            self.entries = unsafe { malloc(COUNT*core::mem::size_of::<Entry>()) }.cast();
+            if self.entries.is_null() { return }
+        }
+        let mut same = self.next(&entry.key, 0);
+        while let Some(i) = same {
+            if unsafe { (*self.entries.add(i)).bytes == entry.bytes } { break }
+            same = self.next(&entry.key, i+1);
+        }
+        let at = same.unwrap_or_else(|| (0..COUNT).max_by_key(|&i| if self.short[i] == 0 { u32::MAX } else { self.tick.wrapping_sub(self.used[i]) }).unwrap_or(0));
+        self.short[at] = entry.key.short();
+        self.tick = self.tick.wrapping_add(1);
+        self.used[at] = self.tick;
+        unsafe { self.entries.add(at).write(entry); }
+    }
+}
+impl Drop for Kept { fn drop(&mut self) { unsafe { free(self.entries.cast()); } } }

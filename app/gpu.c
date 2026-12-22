@@ -23,11 +23,13 @@
 #define VERTEX_RING (32u*SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE)
 #define FRAGMENT_RING (64u*SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE)
 #define ARENA_BYTES (16*MIB)
+/* Textures kept between draws, which the suite is to cover as well. */
+#define TEXTURE_BYTES (8*MIB)
 /* Pixels read back, and the small blocks. */
 #define OTHER_BYTES (16*MIB)
 /* Video memory for the buffers a list draws into. */
 #define BUFFER_BYTES (64*MIB)
-_Static_assert(HEAP_BYTES + VDM_RING + VERTEX_RING + FRAGMENT_RING + ARENA_BYTES + OTHER_BYTES + JOB_GROWTH <= USER_BUDGET,
+_Static_assert(HEAP_BYTES + VDM_RING + VERTEX_RING + FRAGMENT_RING + ARENA_BYTES + TEXTURE_BYTES + OTHER_BYTES + JOB_GROWTH <= USER_BUDGET,
     "the conformance app does not fit in a console's main memory");
 unsigned int _newlib_heap_size_user = HEAP_BYTES;
 
@@ -140,9 +142,11 @@ int gpu_init(void) {
     /* Per-frame scratch for vertices and decoded textures: a recorded game
      * frame (tools/ppplay.py) holds thousands of batches, so this is sized
      * for one of those rather than for the built-in fixtures. */
-    GeGxmMemory memory = {.arena_bytes = ARENA_BYTES, .buffer_bytes = BUFFER_BYTES};
+    GeGxmMemory memory = {.arena_bytes = ARENA_BYTES, .buffer_bytes = BUFFER_BYTES,
+        .texture_bytes = TEXTURE_BYTES, .fragment_ring = FRAGMENT_RING, .vdm_ring = VDM_RING};
     memory.arena = alloc("ge-upload", memory.arena_bytes, 0, NULL);
     memory.buffers = alloc("ge-buffers", memory.buffer_bytes, 4, NULL);
+    memory.textures = alloc("ge-textures", memory.texture_bytes, 0, NULL);
     memory.readback = alloc("ge-readback", GE_GXM_READBACK, 0, NULL);
     if (memory_error) return memory_error;
     log_memory("after allocation");

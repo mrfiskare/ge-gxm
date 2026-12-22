@@ -37,7 +37,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
     "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush", "clamped doubled specular blend", "textured depth range", "mirrored depth texture self-aliasing", "self-sampled texture 8-row cache bands", "masked writes in framebuffer feedback",
-    "batched triangles past 256 and state breaks", "batched per-triangle params and linear depth", "indexed u8 u16 strips fans and vertex reuse", "framebuffer feedback around batched draws", "arena wraparound under batching"};
+    "batched triangles past 256 and state breaks", "batched per-triangle params and linear depth", "indexed u8 u16 strips fans and vertex reuse", "framebuffer feedback around batched draws", "arena wraparound under batching", "kept texture after a readback"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -1287,6 +1287,19 @@ static void fixture(unsigned mode) {
         ram[cursor++] = 128<<16 | 128; vertex(288, 188, 10000, 0xffffffff);
         cmd(0x04, 6 << 16 | 2);
     }
+    if (mode==154) {
+        /* Drawn again without a reset after its pixels were read back, which
+         * binds a texture of its own: the clear comes first, so this draw
+         * has to bind the texture kept from the frame before again. */
+        for (unsigned i=0;i<64;i++) ram[TEXELS/4+i]=0xff000000|GREEN;
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        cmd(0xa0,TEXELS); cmd(0xa8,0x080008); cmd(0xb8,0x0303);
+        cmd(0xc3,3); cmd(0xc7,0x101); cmd(0xc9,0x103);
+        cmd(0xcb,0); cmd(0x1e,1);
+        ram[cursor++]=0; vertex(64,64,10000,0xffffffff);
+        ram[cursor++]=0x080008; vertex(320,192,10000,0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
     if (mode==90 || mode==91) {
         /* A line and a point take their texels from the coordinates their
          * vertices hold: a line walks them along it as it does the colour
@@ -1954,6 +1967,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         if (y<16 && x<320) return ((x/16) & 1) ? RED : GREEN;
         return BLUE;
     }
+    if (mode==154) return x>=64 && x<320 && y>=64 && y<192 ? GREEN : BLUE;
     if (mode==142) return y>=64 && y<128 ? GREEN : BLUE;
     if (mode==143) return x<64 && y<64 ? (x<32 ? 0x00636363u : 0x00c6c6c6u) : BLUE;
     if (mode==134) return x<256 && y<128 ? GREEN : BLUE;
@@ -2035,7 +2049,8 @@ static int render(Ge *ge, unsigned mode, unsigned scale, unsigned repeats, const
         /* The list is built once and replayed: case 67's block transfer
          * overwrites the texels it starts from, so put them back. */
         if (mode == 67) for (unsigned j=0;j<64;j++) ram[TEXELS/4+j]=0xffff0000;
-        gpu_reset(ge);
+        /* Case 154 is about what one frame leaves for the next. */
+        if (mode != 154 || !i) gpu_reset(ge);
         rc = ge_start(ge, RAM);
         if (!rc) rc = gpu_render(ge, scale, guest, guest_write, NULL, NULL, actual, stride);
         if (!rc && mode == 7 && memcmp((const uint8_t *)ram + TRANSFER, (const uint8_t *)ram + 0x818, 24)) rc = -8;

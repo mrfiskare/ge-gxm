@@ -2,7 +2,9 @@
 #include "surfaces.h"
 #include <string.h>
 
-enum { ALIGN = 4096 };
+/* Scenes a frame may draw into buffers of one size, the most GXM takes: the
+ * next one waits for the GPU. */
+enum { ALIGN = 4096, SCENES = 8 };
 
 /* The lowest place with this much room between what is already held. When
  * `clear` is set, a surface also avoids overlapping any previously used slot
@@ -174,7 +176,7 @@ int surfaces_reserve(Surfaces *s, const GeSurface *want) {
         Color *c = surfaces_color(s, want);
         if (c && c->is.height < want->height) { c->bytes = 0; c = NULL; }
         int rc = c ? 0 : add_color(s, want);
-        if (!rc && !surfaces_depth(s, want)) rc = add_depth(s, want);
+        if (!rc && surfaces_deep(want) && !surfaces_depth(s, want)) rc = add_depth(s, want);
         if (rc != 1) return rc;
         /* The copy can be made again. */
         if (s->shade.bytes) { s->shade.bytes = 0; continue; }
@@ -214,7 +216,7 @@ SceGxmRenderTarget *surfaces_shape(Surfaces *s, uint32_t width, uint32_t height)
     }
     if (oldest->target) sceGxmDestroyRenderTarget(oldest->target);
     memset(oldest, 0, sizeof *oldest);
-    SceGxmRenderTargetParams params = {.width = width, .height = height, .scenesPerFrame = 3, .driverMemBlock = -1,
+    SceGxmRenderTargetParams params = {.width = width, .height = height, .scenesPerFrame = SCENES, .driverMemBlock = -1,
         .multisampleMode = SCE_GXM_MULTISAMPLE_NONE};
     if (sceGxmCreateRenderTarget(&params, &oldest->target)) { oldest->target = NULL; return NULL; }
     oldest->width = width; oldest->height = height; oldest->wanted = ++s->clock;

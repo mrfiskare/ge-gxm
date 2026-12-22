@@ -23,6 +23,16 @@ typedef struct {
     /* Where pixels are read back to: GE_GXM_READBACK bytes, which the CPU
      * reads. */
     void *readback;
+    /* Where decoded textures stay from one frame to the next, which spares
+     * decoding them again: 64-byte aligned, and more than GE_KEPT_BYTES. NULL
+     * decodes a texture each time a draw changes to it. The CPU only writes
+     * here. */
+    void *textures;
+    uint32_t texture_bytes;
+    /* The sizes of the context's own fragment and VDM ring buffers, 0 for
+     * GXM's defaults. One scene cannot use more than they hold, so a frame
+     * with very many draws is split into several. */
+    uint32_t fragment_ring, vdm_ring;
 } GeGxmMemory;
 enum { GE_GXM_READBACK_STRIDE = 1024, GE_GXM_READBACK_ROWS = 544,
     GE_GXM_READBACK = GE_GXM_READBACK_STRIDE*GE_GXM_READBACK_ROWS*4 };
@@ -58,6 +68,25 @@ void ge_gxm_forget(GeGxm *);
 /* Directs GPU completion notifications to a caller-owned word in GXM's
  * notification region (must be initialized to 0 before first use). */
 void ge_gxm_set_notification(GeGxm *, volatile uint32_t *slot);
+/* What the lists since ge_gxm_begin cost. */
+typedef struct {
+    uint32_t draws;
+    /* Draws that bring pixels in from guest memory, among them. */
+    uint32_t loads;
+    uint32_t scenes;
+    /* Copies of a buffer for draws that sample the buffer they draw into. */
+    uint32_t copies;
+    /* Copies for the CPU, and how often and how long it waited for the GPU. */
+    uint32_t readbacks, waits, wait_us;
+    uint32_t vertex_bytes, texture_bytes;
+    /* Draws sent to the GPU: several of `draws` may share one. */
+    uint32_t submits;
+    /* Textures decoded to be kept; texture_bytes counts theirs too. */
+    uint32_t textures;
+} GeGxmWork;
+void ge_gxm_work(const GeGxm *, GeGxmWork *);
+/* A clock in microseconds for wait_us, which stays 0 without one. */
+void ge_gxm_set_clock(GeGxm *, uint32_t (*now)(void));
 /* Ends the open scene with a fragment notification without waiting on the CPU.
  * Sets *fence_out to the submitted fence sequence when non-NULL. */
 int ge_gxm_end_async(GeGxm *, uint32_t *fence_out);
@@ -66,6 +95,9 @@ uint32_t ge_gxm_fence_done(const GeGxm *);
 /* Waits until the GPU has completed `fence` (wrap-safe) and reclaims finished
  * arena segments. */
 int ge_gxm_wait_fence(GeGxm *, uint32_t fence);
+/* After the frame's lists and before ge_gxm_end_async: has the buffer at this
+ * address hold what the PSP's screen would show (ge_show). */
+int ge_gxm_show(GeGxm *, Ge *, uint32_t address, uint32_t stride, uint32_t format, GeRead, GeWrite, void *memory_user);
 /* Returns the GPU-mapped linear A8B8G8R8 surface backing `display_address`
  * (or the first drawn buffer if 0 or unmatched) for direct presentation without
  * readback or staging copy. Valid while the slot is kept alive by the caller. */
