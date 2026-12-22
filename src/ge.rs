@@ -174,13 +174,14 @@ static SERIAL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::ne
 struct Decoded { primitive: u32, registers: [u32;30], declared: (u32,u32), sizes: [f32;4], result: (u32,u32,u32,*const u8), sources: kept::Sources }
 impl Decoded {
     fn registers(ge: &GeState) -> [u32;30] {
-        core::array::from_fn(|i| match i {
-            // Whether the texture function reads the texels' alpha: they are
-            // decoded opaque when it does not.
-            29 => ge.used(0xc9)&0x100,
-            _ => ge.used(match i { 0..=7 => 0xa0+i, 8..=15 => 0xa8+i-8, 16..=23 => 0xb8+i-16,
-                24 => 0xc2, 25 => 0xc3, 26 => 0xc5, 27 => 0xc6, _ => 0xc8 } as u8),
-        })
+        let mut out = [0;30];
+        for i in 0..16 { out[i] = ge.used(0xa0+i as u8); }
+        for i in 0..8 { out[16+i] = ge.used(0xb8+i as u8); }
+        (out[24], out[25], out[26], out[27], out[28]) = (ge.used(0xc2), ge.used(0xc3), ge.used(0xc5), ge.used(0xc6), ge.used(0xc8));
+        // Whether the texture function reads the texels' alpha: they are
+        // decoded opaque when it does not.
+        out[29] = ge.used(0xc9)&0x100;
+        out
     }
 }
 #[derive(Clone,Copy)]
@@ -375,9 +376,15 @@ impl Textures {
         let key = kept::Key { registers, palette: self.palette_digest(ge) };
         let now = (self.kept.now, vram.written());
         let mut bytes = None;
+        // The last one is most likely it; if its bytes have changed, all are
+        // looked through.
+        let mut last = self.kept.last(&key);
         let mut from = 0;
-        while let Some(i) = self.kept.next(&key, from) {
-            from = i+1;
+        loop {
+            let i = match last.take() {
+                Some(i) => i,
+                None => { let Some(i) = self.kept.next(&key, from) else { break }; from = i+1; i }
+            };
             let entry = self.kept.entry(i);
             let (sources, count) = (entry.sources.0, entry.sources.1);
             let sources = &sources[..count];
@@ -700,7 +707,7 @@ struct Derived {
     matrix_count: Option<u32>,
     light_count: Option<(u32, u32, bool, bool)>,
     /// The world, view and projection matrices these are of.
-    matrices: Option<[u32; 40]>,
+    matrices: Option<([f32; 12], [f32; 12], [f32; 16])>,
     /// The view and the projection matrix taken apart, if they can be: a
     /// scene keeps them while each thing in it has a world matrix of its own.
     apart: [Option<gesimd::Matrix>; 2],
@@ -718,8 +725,8 @@ const LIT: [core::ops::RangeInclusive<u8>; 4] = [0x17..=0x1b, 0x51..=0x51, 0x53.
 const LIT_WORDS: usize = 5 + 1 + 6 + 64 + 12 + 3;
 /// Whether two are the same, bit for bit.
 #[inline(always)]
-fn same<const N: usize>(a: &[u32; N], b: &[u32; N]) -> bool {
-    a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b)) == 0
+fn same<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
+    a.iter().zip(b).fold(0, |all, (a, b)| all | (a.to_bits() ^ b.to_bits())) == 0
 }
 impl Derived {
     const NONE: Self = Self { matrix_count: None, light_count: None, matrices: None, apart: [None; 2], combined: [0.0; 16], unpacked: None, view_world: [0.0; 16], lit: None, lights: None };
@@ -727,16 +734,14 @@ impl Derived {
         let (m, count) = (&ge.matrices, Some(ge.matrix_generation()));
         if self.matrix_count == count { return }
         self.matrix_count = count;
-        let mut now = [0; 40];
-        for (to, v) in now.iter_mut().zip(m.world.iter().chain(&m.view).chain(&m.projection)) { *to = v.to_bits(); }
-        let changed = |part: core::ops::Range<usize>| self.matrices.as_ref().is_none_or(|was| was[part.clone()] != now[part]);
-        let (view, projection) = (changed(12..24), changed(24..40));
-        if !view && !projection && !changed(0..12) { return }
+        let (world, view, projection) = self.matrices.as_ref().map_or((true, true, true), |was|
+            (!same(&was.0, &m.world), !same(&was.1, &m.view), !same(&was.2, &m.projection)));
+        if !world && !view && !projection { return }
         if view { self.apart[0] = gesimd::Matrix::of(&affine(&m.view)); }
         if projection { self.apart[1] = gesimd::Matrix::of(&m.projection); }
         (self.combined, self.view_world) = transform_matrices(&m.world, &m.view, &m.projection, &self.apart);
         self.unpacked = gesimd::Matrix::of(&self.combined);
-        self.matrices = Some(now);
+        self.matrices = Some((m.world, m.view, m.projection));
     }
     fn light(&mut self, ge: &GeState, has_color: bool, force: bool) {
         let count = Some((ge.lighting_changes(), ge.matrix_generation(), has_color, force));
@@ -747,7 +752,7 @@ impl Derived {
         for range in LIT { for opcode in range { now[n] = ge.register(opcode); n += 1; } }
         let view = &ge.matrices.view;
         for v in ge.matrices.world.iter().chain([&view[2], &view[5], &view[8]]) { now[n] = v.to_bits(); n += 1; }
-        if self.lit.as_ref().is_some_and(|(was, a, b)| (*a, *b) == (has_color, force) && same(was, &now)) { return }
+        if self.lit.as_ref().is_some_and(|(was, a, b)| (*a, *b) == (has_color, force) && *was == now) { return }
         self.lights = gelight::Lights::of(ge, has_color, force);
         self.lit = Some((now, has_color, force));
     }
@@ -1101,6 +1106,16 @@ fn frame_texture(ge: &GeState, vram: &Vram) -> Option<(usize,Surface,u32,u32,u32
     Some((index, buffer, row, column, w.min(buffer.stride-column), h.min(buffer.height-row)))
 }
 
+/// Whether these vertices sample past what a buffer `held` texels wide and
+/// high has of a texture of this `size`.
+fn past_buffer<'a>(v: impl Iterator<Item=&'a Vertex> + Clone, size: (u32,u32), held: (u32,u32), wrap: u32) -> bool {
+    let past = |size: u32, held: u32, clamped: bool, of: fn(&Vertex)->f32| held < size && {
+        let (low,high) = v.clone().map(of).fold((f32::MAX,f32::MIN),|(l,h),t| (l.min(t),h.max(t)));
+        high*size as f32 > held as f32 || !clamped && low < 0.0
+    };
+    past(size.0,held.0,wrap&1!=0,|v| v.u/v.q) || past(size.1,held.1,wrap&0x100!=0,|v| v.v/v.q)
+}
+
 /// Whether the texture matrix divides the coordinates it generates by their
 /// third component, which the GE does per pixel (PPSSPP's
 /// `MatrixNeedsProjection`, nativeres `Texgen::projective`).
@@ -1224,6 +1239,7 @@ fn used_bits(opcode: u8) -> u32 { USED_BITS[opcode as usize] }
 /// A register as the GE reads it: the bits it has a use for.
 pub(crate) trait UsedBits { fn used(&self, opcode: u8) -> u32; }
 impl UsedBits for GeState {
+    #[inline(always)]
     fn used(&self, opcode: u8) -> u32 {
         let v = self.register(opcode) & used_bits(opcode);
         // Values past the last the GE defines act as another (ppsspp-ref
@@ -1243,9 +1259,30 @@ impl UsedBits for GeState {
 
 // Unsupported opcodes are faults even if their payload is zero. The only
 // exception is known enable bits, for which disabling the feature is valid.
+#[inline(always)]
 fn check(c: Command) -> bool {
-    let d = c.data() & used_bits(c.opcode());
-    match c.opcode() {
+    c.0 & UNSUPPORTED[c.opcode() as usize] == 0 || c.opcode() == op::VERTEX_TYPE && supported(c.opcode(), c.data())
+}
+/// Of every command the bits none of which may be set: for an unsupported
+/// command all of them, its own number's included. A vertex format's bits are
+/// not judged one by one, so it is looked at whole.
+static UNSUPPORTED: [u32;256] = {
+    let mut out = [0;256];
+    let mut i = 0;
+    while i < 256 {
+        if !supported(i as u8, 0) { out[i] = !0; }
+        let mut bit = 0;
+        while bit < 24 {
+            if !supported(i as u8, 1 << bit) { out[i] |= 1 << bit; }
+            bit += 1;
+        }
+        i += 1;
+    }
+    out
+};
+const fn supported(opcode: u8, data: u32) -> bool {
+    let d = data & bits_in_use(opcode);
+    match opcode {
         op::NOP | 0xff | op::BASE | op::OFFSET_ADDRESS | op::ORIGIN | op::VERTEX_ADDRESS |
         op::INDEX_ADDRESS | 0x07 | 0x09 | 0x0e | op::JUMP | op::CALL | op::RET | op::END | op::FINISH | op::PRIM => true,
         // A format without a position is valid: its draws show nothing.
@@ -1413,6 +1450,16 @@ impl Visitor<'_> {
 }
 
 impl Visitor<'_> {
+    /// A command that only sets a register: whether it is one that can be
+    /// drawn with.
+    #[inline(always)]
+    fn register(&mut self, c: Command) -> bool {
+        if matches!(c.opcode(), 0xa0..=0xc9 | 0xea) { self.texture_dirty = true; }
+        if check(c) { return true }
+        self.stage.set(0);
+        (self.error, self.fault) = (-2, c.0);
+        false
+    }
     /// What a command does beside setting its register.
     fn command(&mut self, c: Command, ge: &GeState, mem: &mut impl PspMemory) {
         self.stage.set(0);
@@ -2501,14 +2548,7 @@ impl Visitor<'_> {
             if reach[0]>=reach[2] || reach[1]>=reach[3] { return Ok(()) }
             // Past the buffer's last row or column the texture goes on with
             // whatever memory holds there, another buffer included.
-            let frame_source = frame_source.filter(|&(_,_,_,w,h)| {
-                let wrap = tex_wrap_reg;
-                let past = |size: u32, held: u32, clamped: bool, of: &dyn Fn(&Vertex)->f32| held < size && {
-                    let (low,high) = v.iter().map(of).fold((f32::MAX,f32::MIN),|(l,h),t| (l.min(t),h.max(t)));
-                    high*size as f32 > held as f32 || !clamped && low < 0.0
-                };
-                !past(tw,w,wrap&1!=0,&|v| v.u/v.q) && !past(th,h,wrap&0x100!=0,&|v| v.v/v.q)
-            });
+            let frame_source = frame_source.filter(|&(_,_,_,w,h)| !past_buffer(v.iter(), (tw,th), (w,h), tex_wrap_reg));
             if textured {
                 stage.set(4);
                 match frame_source {
@@ -3411,10 +3451,6 @@ impl Visitor<'_> {
                         }
                         // One the depth range may cut has uniforms of its own.
                         let alone = depth_range && !in_range_each(&[a, b, c]);
-                        if alone && n != 0 || n + 3 > batch.len() || named + 3 > order.len() {
-                            submit(&batch[..n], &[], &order[..named], None)?;
-                            (n, named) = (0, 0);
-                        }
                         for (k, slot) in slots.into_iter().enumerate() {
                             if flags[k] & Mesh::DONE == 0 && mesh.flags[slot] & Mesh::DONE == 0 {
                                 let Shade { color, specular, uv, q, fog } = shade_in_mesh(mesh, buf, slot)?;
@@ -3422,6 +3458,12 @@ impl Visitor<'_> {
                                 (v.rgba, v.specular, v.u, v.v, v.q, v.fog) = (color, specular, uv[0], uv[1], q, fog);
                                 mesh.flags[slot] |= Mesh::DONE;
                             }
+                        }
+                        if alone && n != 0 || n + 3 > batch.len() || named + 3 > order.len() {
+                            submit(&batch[..n], &[], &order[..named], None)?;
+                            (n, named) = (0, 0);
+                        }
+                        for slot in slots {
                             // A flat triangle's vertices have its colour, and
                             // are nobody else's.
                             let place = usize::from(mesh.places[slot]);
@@ -4807,6 +4849,20 @@ mod tests {
 
     /// What a read gave is only there until the next one: a host may put
     /// everything it reads together in one place.
+    #[test]
+    fn commands_are_checked_as_they_are_listed() {
+        let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+        for opcode in 0..=255u8 {
+            let look = |data: u32| assert_eq!(check(Command(u32::from(opcode) << 24 | data)), supported(opcode, data), "{opcode:02x} {data:06x}");
+            for data in [0, 0xff_ffff] { look(data); }
+            for a in 0..24 { for b in 0..=a { look(1 << a | 1 << b); look((1 << a) - (1 << b)); } }
+            for _ in 0..4096 {
+                random ^= random << 13; random ^= random >> 7; random ^= random << 17;
+                look(random as u32 >> 8 & (random >> 32) as u32 >> 8);
+            }
+        }
+    }
+
     #[test]
     fn vertices_outlive_the_texture_read_between_them() {
         struct Host { ram: Vec<u8>, given: Vec<u8>, passing: bool, corners: Vec<[u32;5]> }

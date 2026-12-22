@@ -43,6 +43,16 @@ impl Window {
     }
 }
 
+/// The commands neither the list nor `Visitor::command` does anything for.
+static ONLY_A_REGISTER: [bool;256] = {
+    let mut only = [true;256];
+    let others = [op::JUMP, BOUNDING_BOX_JUMP, op::CALL, op::RET, op::END, op::FINISH, SIGNAL, op::ORIGIN, op::OFFSET_ADDRESS,
+        op::VERTEX_ADDRESS, op::INDEX_ADDRESS, op::PRIM, BOUNDING_BOX, op::BEZIER, op::SPLINE, op::TRANSFER_START, 0xc4, 0xcb, 0xf7];
+    let mut i = 0;
+    while i < others.len() { only[others[i] as usize] = false; i += 1; }
+    only
+};
+
 /// Whether a list may go on there.
 fn valid(address: u32) -> bool {
     matches!(address, 0x0400_0000..=0x047f_ffff | 0x0800_0000..=0x0bff_ffff | 0x0001_0000..=0x0001_3fff)
@@ -92,6 +102,13 @@ impl List {
             let command = Command(word);
             let data = command.data();
             let mut next = pc.wrapping_add(4);
+            // Nine in ten commands set a register and do nothing else.
+            if ONLY_A_REGISTER[command.opcode() as usize] {
+                ge.set_plain_register(command);
+                if !visitor.register(command) { return Walked::Failed }
+                self.pc = next;
+                continue
+            }
             let mut end = None;
             if visitor.holds_up(command, ge) && visitor.draw_waiting(ge, mem) != 0 { return Walked::Failed }
             match command.opcode() {

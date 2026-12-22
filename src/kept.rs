@@ -55,6 +55,8 @@ pub(crate) struct Kept {
     /// `Key::short` of each entry, 0 for none, and when it was last used.
     short: [u32;COUNT],
     used: [u32;COUNT],
+    /// Where the last one of each of 256 kinds of key was.
+    near: [u16;256],
     tick: u32,
     /// The tick when guest memory last may have changed and the time before.
     frames: [u32;2],
@@ -66,10 +68,17 @@ pub(crate) struct Kept {
     pub memory: u32,
 }
 impl Kept {
-    pub(crate) const fn new() -> Self { Self { entries: core::ptr::null_mut(), short: [0;COUNT], used: [0;COUNT], tick: 0, frames: [0;2], turn: 0, now: 1, memory: 0 } }
+    pub(crate) const fn new() -> Self { Self { entries: core::ptr::null_mut(), short: [0;COUNT], used: [0;COUNT], near: [0;256], tick: 0, frames: [0;2], turn: 0, now: 1, memory: 0 } }
     pub(crate) fn changed(&mut self) {
         self.now = self.now.wrapping_add(1);
         self.frames = [self.frames[1], self.tick];
+    }
+    /// The entry last used for this key, if it is still there and no other has
+    /// been in its place since.
+    pub(crate) fn last(&self, key: &Key) -> Option<usize> {
+        let short = key.short();
+        let i = self.near[(short >> 8 & 255) as usize] as usize;
+        (self.short[i] == short && unsafe { (*self.entries.add(i)).key == *key }).then_some(i)
     }
     /// The first entry from `from` on for this key: where it is.
     pub(crate) fn next(&self, key: &Key, from: usize) -> Option<usize> {
@@ -90,6 +99,7 @@ impl Kept {
         assert!(self.short[at] != 0);
         self.tick = self.tick.wrapping_add(1);
         self.used[at] = self.tick;
+        self.near[(self.short[at] >> 8 & 255) as usize] = at as u16;
         unsafe { &mut *self.entries.add(at) }
     }
     /// In place of the one for the same bytes, or the one unused for longest.
