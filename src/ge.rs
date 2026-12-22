@@ -707,6 +707,7 @@ struct Scratch {
     vcache_vals: [Node; 64],
     nodes: [Node; 6],
     vertices: Held,
+    indices: Held,
 }
 /// A copy of what the host read.
 struct Held { bytes: *mut u8, room: usize }
@@ -737,6 +738,7 @@ impl Scratch {
             vcache_vals: [Node::ZERO; 64],
             nodes: [Node::ZERO; 6],
             vertices: Held { bytes: core::ptr::null_mut(), room: 0 },
+            indices: Held { bytes: core::ptr::null_mut(), room: 0 },
         }
     }
 }
@@ -1372,13 +1374,16 @@ fn fetch(ge: &GeState, mem: &mut impl PspMemory, f: nativeres_core::vertex::Vert
     } else {
         raw.position = raw.position.map(|v| v*f.position_scale());
         raw.texcoord = raw.texcoord.map(|v| v*f.texcoord_scale());
-        if weight_count!=0 {
-            let bones = &raw.weights[..weight_count];
-            (raw.position,normal) = gesimd::skin(&ge.matrices.bones,bones,raw.position,normal).unwrap_or_else(||
-                (gelight::skin(ge,bones,raw.position,true), normal.map(|n| gelight::skin(ge,bones,n,false))));
-        }
     }
-    Ok(Fetched { position: raw.position, normal, color: raw.color, texcoord: raw.texcoord })
+    let fetched = Fetched { position: raw.position, normal, color: raw.color, texcoord: raw.texcoord };
+    Ok(if through || weight_count==0 { fetched } else { skinned(ge,&raw.weights[..weight_count],fetched) })
+}
+
+/// A vertex through the bones its weights name.
+fn skinned(ge: &GeState, weights: &[f32], v: Fetched) -> Fetched {
+    let (position,normal) = gesimd::skin(&ge.matrices.bones,weights,v.position,v.normal).unwrap_or_else(||
+        (gelight::skin(ge,weights,v.position,true), v.normal.map(|n| gelight::skin(ge,weights,n,false))));
+    Fetched { position, normal, ..v }
 }
 
 /// Control points past the ones a patch usually has.
@@ -2292,26 +2297,42 @@ impl Visitor<'_> {
             Ok(())
         };
         stage.set(2);
-        // Fast bulk vertex buffer pointer when unmorphed, non-indexed/bounded
-        // and word-aligned, avoiding per-vertex FFI read_words calls.
+        // The indices and the vertices read at once where that is possible,
+        // instead of asking the host for each one. The host may put what it
+        // reads next, a texture, in the same place.
         let v_layout = ge.vertex_layout();
         let v_stride = v_layout.size as usize;
-        let bulk_vbuf: Option<&[u8]> = if given.is_none()
-            && f.morph_count() == 1
-            && f.index_format() == IndexFormat::None
-            && !f.has_weights()
-            && v_stride > 0
-            && ge.vertex_address & 3 == 0
-        {
-            let total = (count as usize).checked_mul(v_stride).unwrap_or(0);
-            let phys = physical(ge.vertex_address);
-            if total > 0 && (phys as usize).checked_add(total).is_some_and(|e| e <= 0x1000_0000) {
-                let p = (self.read)(self.user, phys, total as u32);
-                // The host may put what it reads next, a texture, in the
-                // same place.
-                if p.is_null() { None } else { Some(self.scratch.vertices.copy(p, total).ok_or(-6)?) }
-            } else { None }
-        } else { None };
+        let (read, user) = (self.read, self.user);
+        let bulk = |held: &mut Held, address: u32, total: usize| -> Result<Option<&[u8]>, i32> {
+            let phys = physical(address);
+            if total == 0 || (phys as usize).checked_add(total).is_none_or(|e| e > 0x1000_0000) { return Ok(None) }
+            let p = read(user, phys, total as u32);
+            if p.is_null() { Ok(None) } else { held.copy(p, total).ok_or(-6).map(Some) }
+        };
+        let index_size = match f.index_format() { IndexFormat::None => 0, IndexFormat::U8 => 1, IndexFormat::U16 => 2, IndexFormat::U32 => 4 };
+        let bulk_indices = if given.is_none() { bulk(&mut self.scratch.indices, ge.index_address, count as usize*index_size)? } else { None };
+        let held_index = |indices: &[u8], i: u32| {
+            let at = i as usize*index_size;
+            indices.get(at..at+index_size).map(|b| b.iter().rev().fold(0, |all, &b| all<<8 | u32::from(b)))
+        };
+        // The first vertex the draw names and how many there are from it on.
+        let named = match bulk_indices {
+            _ if index_size == 0 => Some((0, count)),
+            Some(indices) => {
+                let (low, high) = (0..count).filter_map(|i| held_index(indices, i)).fold((u32::MAX, 0), |(l,h), i| (l.min(i), h.max(i)));
+                // Not where most of what lies between them is another draw's.
+                high.checked_sub(low).filter(|&n| n < 2*count).map(|n| (low, n+1))
+            }
+            None => None,
+        };
+        let bulk_vbuf = match named {
+            Some((first, n)) if given.is_none() && f.morph_count() == 1 && v_stride > 0 && ge.vertex_address & 3 == 0 =>
+                match (first as usize).checked_mul(v_stride).and_then(|at| ge.vertex_address.checked_add(u32::try_from(at).ok()?)) {
+                    Some(address) => bulk(&mut self.scratch.vertices, address, (n as usize).checked_mul(v_stride).unwrap_or(0))?.map(|b| (first, b)),
+                    None => None,
+                },
+            _ => None,
+        };
         let fast_vtype = if given.is_none() && f.morph_count() == 1 && !f.has_weights() { f.0 & 0x00ff_e7ff } else { u32::MAX };
         let v_pos_scale = f.position_scale();
         let v_uv_scale = f.texcoord_scale();
@@ -2330,9 +2351,10 @@ impl Visitor<'_> {
         };
         let reach = core::cell::Cell::from_mut(&mut self.reach);
         let read_vertex = |mem: &mut _, i: u32| -> Result<Fetched, i32> {
-            Ok(if let Some(buf) = bulk_vbuf {
-                let off = (i as usize) * v_stride;
-                let s = &buf[off..off + v_stride];
+            let place = |first: u32| match bulk_indices { Some(indices) => held_index(indices, i)?.checked_sub(first), None => Some(i) };
+            Ok(if let Some((first, buf)) = bulk_vbuf {
+                let off = (place(first).ok_or(-3)? as usize) * v_stride;
+                let s = buf.get(off..off + v_stride).ok_or(-3)?;
                 match fast_vtype {
                     // TEX_32F | COL_8888 | POS_32F (3D, 24 bytes) — used by cubes & many 3D meshes.
                     0x0000_019f => {
@@ -2357,7 +2379,11 @@ impl Visitor<'_> {
                         Fetched { texcoord: [u, v].map(f32::from_bits), position: [x, y, z].map(f32::from_bits), color: None, normal: None }
                     }
                     _ => match fetch_from_bytes(f, &v_layout, s, v_pos_scale, v_uv_scale, through) {
-                        Some(fetched) => fetched,
+                        Some(fetched) if weight_count == 0 => fetched,
+                        Some(fetched) => match weights_from_bytes(f, s, weight_count) {
+                            Some(weights) => skinned(ge, &weights[..weight_count], fetched),
+                            None => fetch(ge, mem, f, i, &morph_weights, weight_count)?,
+                        },
                         None => fetch(ge, mem, f, i, &morph_weights, weight_count)?,
                     },
                 }
@@ -2510,6 +2536,7 @@ impl Visitor<'_> {
         };
         let index = |mem: &mut _, i: u32| -> Result<u32, i32> {
             if !use_vcache { return Ok(i); }
+            if let Some(indices) = bulk_indices { return held_index(indices, i).ok_or(-3) }
             Ok(match idx_fmt {
                 IndexFormat::U8 => u32::from(PspMemory::read_u8(mem, ge.index_address + i).ok_or(-3)?),
                 IndexFormat::U16 => u32::from(PspMemory::read_u16(mem, ge.index_address + 2 * i).ok_or(-3)?),
@@ -2816,7 +2843,7 @@ impl Visitor<'_> {
                     for k in 0..3 {
                         let vertex = i * step + k as u32;
                         let idx = index(mem, vertex)?;
-                        let same = |&&slot: &&usize| if let Some(buf) = bulk_vbuf {
+                        let same = |&&slot: &&usize| if let (0, Some((_, buf))) = (index_size, bulk_vbuf) {
                             let bytes = |i: u32| &buf[i as usize * v_stride..][..v_stride];
                             same_bytes(bytes(keys[slot]), bytes(vertex))
                         } else { use_vcache && keys[slot] == idx };
@@ -3202,7 +3229,20 @@ fn clip_component_fast(v: [f32; 3], m: &[f32; 16], c: usize) -> f32 {
     f32::from_bits(sign | ((exp as u32) << 23) | ((m16 & 0x7fff) << 8))
 }
 
-/// Fast direct byte-slice decoder for unmorphed, unskinned vertices.
+/// A vertex's bone weights from its bytes, scaled.
+#[inline]
+fn weights_from_bytes(f: nativeres_core::vertex::VertexFormat, s: &[u8], count: usize) -> Option<[f32;8]> {
+    let (mut out, scale) = ([0.0;8], f.weight_scale());
+    let size = [0, 1, 2, 4][(f.0 >> 9 & 3) as usize];
+    for (out, b) in out.get_mut(..count)?.iter_mut().zip(s.get(..count*size)?.chunks_exact(size.max(1))) {
+        *out = match *b { [a] => f32::from(a)*scale, [a,b] => f32::from(u16::from_le_bytes([a,b]))*scale,
+            [a,b,c,d] => f32::from_le_bytes([a,b,c,d]), _ => return None };
+    }
+    Some(out)
+}
+
+/// Fast direct byte-slice decoder for unmorphed vertices: scaled, but not
+/// moved by bones.
 #[inline]
 fn fetch_from_bytes(
     f: nativeres_core::vertex::VertexFormat,
