@@ -162,6 +162,7 @@ impl Surface {
 }
 
 /// A pixel as the GE stores it in a buffer of this format.
+#[inline(always)]
 fn encode(format: u32, p: u32) -> u32 {
     let (r,g,b,a) = (p&255, p>>8&255, p>>16&255, p>>24);
     match format {
@@ -171,7 +172,33 @@ fn encode(format: u32, p: u32) -> u32 {
         _ => p,
     }
 }
+/// A run of pixels stored so.
+fn encode_run(format: u32, pixels: &[u32], out: &mut [u8]) {
+    #[inline(always)]
+    fn narrow(format: u32, pixels: &[u32], out: &mut [u8]) {
+        for (to, &p) in out.as_chunks_mut::<2>().0.iter_mut().zip(pixels) { *to = (encode(format, p) as u16).to_le_bytes(); }
+    }
+    match format {
+        0 => narrow(0, pixels, out),
+        1 => narrow(1, pixels, out),
+        2 => narrow(2, pixels, out),
+        _ => for (to, &p) in out.as_chunks_mut::<4>().0.iter_mut().zip(pixels) { *to = p.to_le_bytes(); },
+    }
+}
 /// And back, as the GE expands it.
+fn decode_run(format: u32, stored: &[u8], out: &mut [u32]) {
+    #[inline(always)]
+    fn wide(format: u32, stored: &[u8], out: &mut [u32]) {
+        for (to, &v) in out.iter_mut().zip(stored.as_chunks::<2>().0) { *to = decode(format, u16::from_le_bytes(v) as u32); }
+    }
+    match format {
+        0 => wide(0, stored, out),
+        1 => wide(1, stored, out),
+        2 => wide(2, stored, out),
+        _ => for (to, &v) in out.iter_mut().zip(stored.as_chunks::<4>().0) { *to = u32::from_le_bytes(v); },
+    }
+}
+#[inline(always)]
 fn decode(format: u32, v: u32) -> u32 {
     let five = |v: u32| (v&31)<<3 | (v&31)>>2;
     match format {
@@ -358,6 +385,18 @@ impl Vram {
             if let (Some(write), true) = (host.write, held != 0) {
                 let out = write(host.user, 0x0400_0000 + at, Layout::RUN);
                 if out.is_null() { return Err(-3) }
+                // Read at once where the buffer has them side by side, as it
+                // does unless a row ends among them.
+                const VALUES: usize = (Layout::RUN/2) as usize;
+                let (x, y) = pixel(at);
+                if y < held && x + VALUES as u32 <= across.min(s.depth_stride) {
+                    let mut row = [0u32;VALUES];
+                    unsafe { row.as_mut_ptr().copy_from_nonoverlapping(values.add((y*across+x) as usize), VALUES); }
+                    let out = unsafe { &mut *out.cast::<[[u8;2];VALUES]>() };
+                    for (to, value) in out.iter_mut().zip(row) { *to = (value as u16).to_le_bytes(); }
+                    self.sunk[run] = mine;
+                    continue
+                }
                 for byte in (0..Layout::RUN).step_by(2) {
                     let (x, y) = pixel(at+byte);
                     if y >= held || x >= across { clean = false; continue }
@@ -603,19 +642,25 @@ impl Vram {
             let code = (buffers.store)(host.user, &s, top, rows, &mut pixels, &mut across);
             if code < 0 { return Err(code) }
             if pixels.is_null() || across < s.stride { return Err(-25) }
-            let pixels = unsafe { slice::from_raw_parts(pixels, (across*rows) as usize) };
             while block <= last {
                 if self.owner[block] != mine { block += 1; continue }
                 let (from, to) = inside(block);
                 let out = write(host.user, 0x0400_0000 + base + from, to-from);
                 if out.is_null() { return Err(-3) }
                 let out = unsafe { slice::from_raw_parts_mut(out, (to-from) as usize) };
-                let mut index = from/bpp;
-                for bytes in out.chunks_exact_mut(bpp as usize) {
-                    let (x, y) = (index%s.stride, index/s.stride);
-                    let value = encode(s.format, pixels[((y-top)*across + x) as usize]).to_le_bytes();
-                    bytes.copy_from_slice(&value[..bpp as usize]);
-                    index += 1;
+                let (mut y, mut x) = (from/pitch-top, from%pitch/bpp);
+                let mut done = 0;
+                while done < out.len() {
+                    // The backend's memory may be uncached, where reading
+                    // pixel by pixel takes many times as long.
+                    let mut row = [0u32;(BLOCK/2) as usize];
+                    let count = ((s.stride-x) as usize).min((out.len()-done)/bpp as usize);
+                    let row = &mut row[..count];
+                    unsafe { row.as_mut_ptr().copy_from_nonoverlapping(pixels.add((y*across + x) as usize), count); }
+                    let next = done + count*bpp as usize;
+                    encode_run(s.format, row, &mut out[done..next]);
+                    done = next;
+                    (y, x) = (y+1, 0);
                 }
                 self.owner[block] &= !NEWER;
                 block += 1;
@@ -801,13 +846,18 @@ impl Vram {
             let bytes = (rows*pitch).min(VRAM-at);
             let guest = (host.read)(host.user, 0x0400_0000+at, bytes);
             if guest.is_null() { return Err(-3) }
-            for i in 0..count {
-                let value = if (i as u32+1)*bpp <= bytes { unsafe {
-                    if bpp==4 { guest.cast::<u32>().add(i).read_unaligned() } else { guest.cast::<u16>().add(i).read_unaligned() as u32 }
-                } } else { 0 };
-                unsafe { texels.add(i).write(decode(s.format, value)); }
+            let guest = unsafe { slice::from_raw_parts(guest, bytes as usize) };
+            // Only what is drawn below has to be there.
+            unsafe { texels.write_bytes(0, count); }
+            let texels = unsafe { slice::from_raw_parts_mut(texels, count) };
+            for block in first..=last {
+                if missing[block/32]>>(block%32)&1 == 0 { continue }
+                let from = ((block as u32*BLOCK).max(at)-at)/bpp*bpp;
+                let to = ((block as u32+1)*BLOCK).saturating_sub(at).min(bytes);
+                if from >= to { continue }
+                decode_run(s.format, &guest[from as usize..to as usize], &mut texels[(from/bpp) as usize..(to/bpp) as usize]);
             }
-            let raster = Raster::load(s, texels.cast(), rows);
+            let raster = Raster::load(s, texels.as_ptr().cast(), rows);
             let mut batch = [Vertex::default();192];
             let mut n = 0;
             let mut rect = |r: Rect| -> Result<(),i32> {

@@ -880,6 +880,7 @@ static int begin_copy(GeGxm *g) {
 static int end_copy(GeGxm *g, unsigned width, unsigned height, int rc) {
     int ended = end(g);
     if (!rc) rc = ended;
+    g->work.readback_pixels += width*height;
     /* A copy from render to linear memory is also what makes the pixels
      * visible to the CPU in an emulator that keeps them to itself. */
     if (!rc) rc = sceGxmTransferCopy(width, height, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
@@ -1157,7 +1158,9 @@ static int reserve(void *p, const GeSurface *want) {
     Color *c = surfaces_color(&g->surfaces, want);
     if (c && c->is.height >= want->height && (!surfaces_deep(want) || surfaces_depth(&g->surfaces, want))) return 0;
     int rc = split(g);
-    return rc ? rc : surfaces_reserve(&g->surfaces, want);
+    if (!rc) rc = surfaces_reserve(&g->surfaces, want);
+    g->work.evictions += rc == 1;
+    return rc;
 }
 static int store(void *p, const GeSurface *from, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch) {
     GeGxm *g = ((Submission *)p)->g;
@@ -1190,7 +1193,9 @@ static int room_aside(void *p, const GeSurface *of) {
     if (rc) return rc;
     /* What the old copy held is gone with it. */
     g->aside.valid = 0; g->aside.full = 0; g->aside.cached_flush = 0; g->aside.cached_bands = 0;
-    return surfaces_reserve_shade(&g->surfaces, of);
+    rc = surfaces_reserve_shade(&g->surfaces, of);
+    g->work.evictions += rc == 1;
+    return rc;
 }
 static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL, room_aside};
 static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held, room_aside};
