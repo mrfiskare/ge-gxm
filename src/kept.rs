@@ -34,14 +34,14 @@ pub(crate) type Sources = ([(u32,u32);8],usize);
 
 /// What a texture is asked for by.
 #[derive(Clone,Copy,PartialEq)]
-pub(crate) struct Key { pub registers: [u32;29], pub palette: Digest }
+pub(crate) struct Key { pub registers: [u32;30], pub palette: Digest }
 impl Key {
     fn short(&self) -> u32 { let d = digest_words(self.palette, &self.registers); (d[0]^d[1].rotate_left(8)^d[2].rotate_left(16)^d[3].rotate_left(24)) | 1 }
 }
 #[derive(Clone,Copy)]
 pub(crate) struct Entry {
     pub key: Key, pub bytes: Digest, pub sources: Sources,
-    pub declared: (u32,u32), pub sizes: [f32;4], pub size: (u32,u32,u32), pub indexed: bool, pub serial: u32,
+    pub declared: (u32,u32), pub sizes: [f32;4], pub size: (u32,u32,u32), pub indexed: bool, pub opaque: bool, pub serial: u32,
     /// When its bytes were last known to be the same: `Kept::now`, and
     /// `Vram::written` where they are in video memory.
     pub seen: (u32,u32),

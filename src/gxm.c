@@ -1174,6 +1174,14 @@ static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL}
 static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held};
 static const GeBuffers *calls(const GeGxm *g) { return g->kept.memory ? &keeping_calls : &buffer_calls; }
 
+/* Whether the region clip alone makes the scissor: it leaves whole tiles of 32
+ * pixels, and nothing is drawn past the buffer's own edge. */
+static int whole_tiles(const GeRaster *r) {
+    return !(r->scissor[0] & 31u) && !(r->scissor[1] & 31u)
+        && (r->scissor[2] + 1u >= r->target.width || !((r->scissor[2] + 1u) & 31u))
+        && (r->scissor[3] + 1u >= r->target.height || !((r->scissor[3] + 1u) & 31u));
+}
+
 /* Whether a draw needs the program that works out every pixel's depth: the
  * depth of a triangle on a slope is the GE's only from there. */
 static int slopes(const GeVertex *v, uint32_t count, const GeRaster *r) {
@@ -1184,6 +1192,7 @@ static int slopes(const GeVertex *v, uint32_t count, const GeRaster *r) {
      * (pixel_f.cg DROP): not for a draw that may have to. */
     if (pixel[13][0] > 0 || pixel[13][1] < 255 || pixel[13][2] < 0 || pixel[16][3] || pixel[14][0] > 0
         || pixel[14][1] < 255 || pixel[14][2] < 0 || pixel[5][3] + pixel[6][3] > 0.5f) return 0;
+    if (whole_tiles(r)) return 1;
     for (uint32_t i = 0; i < count; ++i)
         if (v[i].x < r->scissor[0] || v[i].y < r->scissor[1] || v[i].x > r->scissor[2]+1.0f || v[i].y > r->scissor[3]+1.0f) return 0;
     return 1;
@@ -1203,9 +1212,7 @@ static int is_fast_opaque(const GeVertex *v, uint32_t count, const GeRaster *r) 
     if (r->pixel[7][0] != 0.0f || r->pixel[7][1] != 0.0f || r->pixel[7][2] != 0.0f || r->pixel[7][3] < 255.0f) return 0;
     if (r->pixel[24][1] != 0.0f) return 0;
     if (r->pixel[5][3] != 0.0f || r->pixel[6][3] != 0.0f) return 0;
-    if ((r->scissor[0] & 31u) != 0 || (r->scissor[1] & 31u) != 0) return 0;
-    if ((r->scissor[2] + 1u) < r->target.width && ((r->scissor[2] + 1u) & 31u) != 0) return 0;
-    if ((r->scissor[3] + 1u) < r->target.height && ((r->scissor[3] + 1u) & 31u) != 0) return 0;
+    if (!whole_tiles(r)) return 0;
     for (uint32_t i = 0; i < count; ++i)
         if (v[i].specular != 0) return 0;
     return 1;
@@ -1556,8 +1563,11 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     unsigned depth_func = r->depth_test ? depth[r->depth_func] : SCE_GXM_DEPTH_FUNC_ALWAYS;
     unsigned depth_write = r->depth_write ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
     if (!held || memcmp(g->state.scissor, r->scissor, sizeof g->state.scissor)) {
+        /* A console clips whole tiles of 32 pixels and the fragment program
+         * cuts the rest, so the end is given as its tile's last pixel. Vita3K
+         * 4691 leaves out a tile whose first pixel is the end. */
         sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, r->scissor[0]*g->scale, r->scissor[1]*g->scale,
-            (r->scissor[2]+1)*g->scale - 1, (r->scissor[3]+1)*g->scale - 1);
+            ((r->scissor[2]+1)*g->scale - 1) | 31, ((r->scissor[3]+1)*g->scale - 1) | 31);
         memcpy(g->state.scissor, r->scissor, sizeof g->state.scissor);
     }
     if (!held || g->state.depth_func != depth_func) {

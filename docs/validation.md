@@ -1,5 +1,59 @@
 # Validation
 
+## Compatibility fixes on `d9167b7`
+
+Tested in Vita3K 4691 on Linux with llvmpipe, a software Vulkan driver, on 22 December 2026, and at `c178bab`
+on a Vita (last items below). The recordings were not replayed on a Vita. The base was replayed in the same setup, since llvmpipe gives other depths than the Windows runs below.
+
+| 1,166 framedumps | `fe2b59b` | With the fixes |
+|---|---:|---:|
+| Colour exact / close | 295 / 765 | 314 / 769 |
+| Wrong | 71 | 48 |
+| Refused / no reference / timed out | 5 / 28 / 2 | 5 / 28 / 2 |
+
+No colour verdict got worse and no depth buffer got further from its reference; 14 depth buffers got closer. Of the
+frames that passed before, three have more differing pixels: NBA Live 10 `6614 ULES01310_0004` (179 to 200) and two
+others by one and two.
+
+Of the 23 frames that now pass, 12 were drawn wrong by the renderer:
+
+| What the GE does | Frames |
+|---|---|
+| A texture decoded while its alpha did not count is read again once it does | Patlabor `16992`, `17061` (both exact) |
+| The low four bits of a buffer's address do nothing | Ultimate Ghosts'n Goblins `12981 _0002`, `20728` |
+| Generated texture coordinates add up in 24 bits | Colin McRae Dirt 2 `13012 _0002` |
+| Coordinates of a textured line are divided by q at every pixel | `16131 ULUS10094_0003` |
+| A sprite's first column is up to nine sixteenths past its left edge | Gran Turismo `14144`, `15802` (both exact) |
+| Coordinates too large for the shader's floats still draw | MLB `9308 _0001`, `_0002` |
+| A slope keeps the GE's whole depths where no alpha test can fail | The Force Unleashed `9572`, `20148` |
+
+Drawing past a buffer's right edge, which goes on one row below, made no wrong frame pass; it made Tokimeki
+Memorial 4 and Symphony of the Night exact. The other 11 say nothing about the renderer on a console:
+
+- Three were Vita3K's: it leaves out a tile whose first pixel is the region clip's end (Juiced 2 `7295 _0001`,
+  Initial D `8326 ULJM95001`, both frames). They fail again without that one change.
+- Four were the recording converter's: a texture recorded with too few bytes was filled up with zeros
+  (`16131 ULUS10581_0002`, Ridge Racer 2 `20839 _0002`, Need for Speed Carbon `21780`, MLB `9308 _0003`). They fail
+  again with the old converter.
+- Four change with the order of the replay: Rockman Dash (`11443 ULJM05037_0001`, `13910 ULJM05037_0001`) and Silent
+  Hill Origins (`ULES00869_0014`, `_0016`).
+
+- **Built-in suite:** 308/308. **PSP probes:** 105/107; `pixel-14` and `pixel-15` differ, as before.
+- **Host:** 88 GE tests and 10 Python tests pass.
+- **Front-end cost:** ARM instructions per frame, counted as [below](#instruction-counts),
+  against `d9167b7`: heavy -0.01%, fps60 +0.07%, grid16 -0.6%. A draw that passes a buffer's right edge is submitted
+  once more for every row it goes on; 241 of the recordings hold one.
+- `gecheck.vpk` SHA-256: `2ac2e46851eff0241c716beb4cc1e554c0516b16abd8058079d35ce7953a697e`.
+- **On a Vita:** the suite passes 308/308. Timed at 333 MHz CPU and 111 MHz GPU, two runs each, the fixes cost 2 to 3%
+  of the CPU submit time, which includes the front end. The GPU wait and the checksums are unchanged. The instruction
+  counts above did not show this cost, and its cause is not known.
+
+| CPU submit, ms per frame | `d9167b7` | `c178bab` | GPU wait with the fixes |
+|---|---:|---:|---:|
+| `heavy` | 29.49, 29.62 | 30.49, 30.55 | 38.7 to 38.8 |
+| `fps60` | 8.13, 8.19 | 8.41, 8.44 | 27.9 to 28.6 |
+| `grid16` | 9.21, 9.19 | 9.34, 9.50 | 90.3 to 90.5 |
+
 ## Latest full validation
 
 The depth-mirror sprite feedback renderer revision `1a4eb5228dc2de711142a0e7d5775002dbfe2727`
@@ -63,14 +117,35 @@ The two full-corpus Vita3K runs recorded summed guest render times of
 only, as sessions and host load were not controlled. The six smoke cases took
 61.52 → 61.15 s in those full runs. Neither measure is real-game FPS.
 
-## Front-end instruction counts (candidate on `fe2b59b`)
+## Front-end work per frame (`d9167b7` against `fe2b59b`)
 
-Not yet run on a Vita or in Vita3K. These are ARM instructions for one steady frame in `libgefront.a`, built for
+On a Vita, 2026-12-22, standalone timing at 333 MHz CPU and 111 MHz GPU, in ms per frame. Two runs of each, in the
+order `fe2b59b`, `d9167b7`, `d9167b7`, `fe2b59b` (two runs of another build in the middle). CPU submit includes the
+front end. Every run drew the expected colour and depth checksums.
+
+| Scene | Revision | Front end | CPU submit | GPU wait | Total |
+|---|---|---:|---:|---:|---:|
+| `heavy` | `fe2b59b` | 26.07, 25.95 | 41.53, 41.42 | 38.71, 38.62 | 80.37, 80.17 |
+| `heavy` | `d9167b7` | 14.76, 14.77 | 29.74, 29.74 | 38.66, 38.70 | 68.53, 68.57 |
+| `fps60` | `fe2b59b` | 7.57, 7.56 | 11.54, 11.52 | 28.68, 28.40 | 40.36, 40.05 |
+| `fps60` | `d9167b7` | 4.35, 4.36 | 8.21, 8.19 | 28.26, 28.57 | 36.61, 36.89 |
+
+The suite passed on that Vita (308 of 308, twice). 105 of 107 probes match the PSP; `pixel-14` and `pixel-15` do not,
+as before. All 107 probe CRCs equal those of `fe2b59b` in Vita3K. Live runs in Adrenaline showed no native frames with
+either revision, so they say nothing about games.
+
+In Vita3K 4691 the suite passed (308 of 308) and the 107 probe CRCs are those of `fe2b59b`. Over 1,166 recordings no
+colour or depth verdict changed; 1,159 of 1,161 pictures and all 1,137 depth buffers are identical. The other two,
+ThrillVille and Need for Speed Most Wanted, also vary between replays of `fe2b59b` itself.
+
+### Instruction counts
+
+These are ARM instructions for one steady frame in `libgefront.a`, built for
 `armv7-sony-vita-newlibeabihf` and run under `qemu-arm` 8.2.2 (Cortex-A9) with stub backend callbacks, memory
 tracking on and a full-screen clear first. They leave out GXM and the GPU, and are not times: vector instructions
 take longer than most others.
 
-| Scene | `fe2b59b` | Candidate | Change |
+| Scene | `fe2b59b` | `d9167b7` | Change |
 |---|---:|---:|---:|
 | ge-fast `heavy` | 8,322,992 | 3,987,473 | −52.1% |
 | ge-fast `fps60` | 2,460,561 | 1,121,947 | −54.4% |
