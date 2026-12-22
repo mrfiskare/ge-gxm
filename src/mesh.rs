@@ -325,8 +325,9 @@ pub fn describe(ge: &GeState, f: VertexFormat, layout: &VertexLayout, s: &Setup,
 }
 
 /// The corners of the pixels a mesh covers, for all that asks where a draw is.
+/// Nobody has looked at its texture coordinates: a q of 0 says so.
 pub fn corners(at: [f32; 4]) -> [Vertex; 2] {
-    let corner = |x, y| Vertex { x, y, w: 1.0, q: 1.0, ..Vertex::default() };
+    let corner = |x, y| Vertex { x, y, w: 1.0, q: 0.0, ..Vertex::default() };
     [corner(at[0], at[1]), corner(at[2], at[3])]
 }
 

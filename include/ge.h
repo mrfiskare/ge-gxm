@@ -97,7 +97,7 @@ typedef struct {
     float pixel[33][4];
     /* Set only for ge_quick(GE_QUICK | GE_MESHES): the indices then name this
      * one's vertices, and those of the draw are two corners of the pixels that
-     * it stays within. */
+     * it stays within, with a `q` of 0 as nobody knows its coordinates. */
     const GeMesh *mesh;
 } GeRaster;
 /* The most bytes of texels a kept texture has, its palette aside. */

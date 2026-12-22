@@ -956,6 +956,21 @@ fn frame_texture(ge: &GeState, vram: &Vram) -> Option<(usize,Surface,u32,u32,u32
     Some((index, buffer, row, column, w.min(buffer.stride-column), h.min(buffer.height-row)))
 }
 
+/// Whether a draw surely reads nothing but the buffer `frame_texture` found
+/// for its texture, wherever its coordinates are, and changes none of it.
+fn apart(ge: &GeState, &(_, buffer, row, column, w, h): &(usize,Surface,u32,u32,u32,u32)) -> bool {
+    let size = ge.used(0xb8);
+    if (w,h) != (1<<(size&15).min(9), 1<<(size>>8).min(9)) { return false }
+    let bytes = |format: u32| if format == 3 { 4 } else { 2 };
+    let (bpp, pitch) = (bytes(buffer.format), buffer.stride*bytes(buffer.format));
+    let first = (buffer.address & (vram::VRAM-1)) + row*pitch + column*bpp;
+    let end = first + (h-1)*pitch + w*bpp;
+    let rows = u32::from(ge.scissor().3) + 1;
+    let (depth, depth_stride) = ge.depth_buffer();
+    [(ge.framebuffer_address(), ge.framebuffer_stride()*bytes(ge.used(0xd2)&3)), (depth, depth_stride*2)].into_iter()
+        .all(|(at, pitch)| { let at = at & (vram::VRAM-1); at >= end || at + rows*pitch <= first })
+}
+
 /// Whether these vertices sample past what a buffer `held` texels wide and
 /// high has of a texture of this `size`.
 fn past_buffer<'a>(v: impl Iterator<Item=&'a Vertex> + Clone, size: (u32,u32), held: (u32,u32), wrap: u32) -> bool {
@@ -1808,9 +1823,11 @@ impl Visitor<'_> {
         let float24 = |r: u8| nativeres_core::ge_state::float24(ge.used(r));
         let (scale, centre) = ([0x42, 0x43, 0x44].map(float24), [0x45, 0x46, 0x47].map(float24));
         self.derived.transform(ge);
-        // A draw that samples a buffer the list drew into looks at its own
-        // coordinates; and the programs take plain numbers only.
-        let alone = ge.is_texture_enabled() && frame_texture(ge, self.vram).is_some()
+        // A draw looks at its own coordinates if its texture reaches past the
+        // end of a buffer the list drew into, and one that may change what
+        // it samples waits for no other; and the programs take plain numbers
+        // only.
+        let alone = ge.is_texture_enabled() && frame_texture(ge, self.vram).is_some_and(|found| !apart(ge, &found))
             || ge.used(0x1f) != 0 && !(float24(0xcd).is_finite() && float24(0xce).is_finite())
             || self.derived.unpacked.is_none() || gesimd::Viewport::of(scale, centre).is_none();
         if alone {

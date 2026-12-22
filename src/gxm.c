@@ -1584,8 +1584,9 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     unsigned mesh_vs = 0;
     if (mesh) {
         /* Its corners are all the backend sees of it, which is enough for the
-         * quick programs and the one that follows the GE. */
-        if (!g->quick || r->shader != 3 || r->source.address || !indices) return -5;
+         * quick programs and the one that follows the GE, but not to tell what
+         * a draw reads of the buffer it draws into. */
+        if (!g->quick || r->shader != 3 || !indices || (r->source.address && same_buffer(&r->source, &r->target))) return -5;
         int rc = mesh_program(g, mesh, &mesh_vs);
         if (rc) return rc;
     }
