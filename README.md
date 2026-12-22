@@ -150,14 +150,13 @@ was collected. The suite passed if the log has `INIT rc=0`, `failed=0` in its `S
 Measured results, conditions and reproduction commands are in [docs/validation.md](docs/validation.md).
 In summary:
 
-- **Vita3K (Vulkan):** the latest built-in suite passes 298/298 (149 fixtures at both resolutions)
-  in official build 4691 (`8041ef142`). The external PSP probe run matched 105 of 107 CRCs. The
-  latest complete run yielded 294 exact, 768 close, 71 wrong, 5 refused, 0 crashed and 28 without
-  colour references out of 1,166 dumps (depth: 1,002 exact, 9 within one step, 98 different, 57 not
-  compared; 954 pass both). See
+- **Vita3K 4691 (`8041ef142`):** the built-in suite passes 308/308 (154 fixtures at both resolutions) and the PSP
+  probes match 105 of 107 CRCs. Of 1,166 recorded frames, 314 are exact, 769 close, 48 wrong and 5 refused; 28 have
+  no colour reference and 2 timed out. This run used a software Vulkan driver, whose depths differ from a GPU's. The
+  last run on a GPU, before the newest fixes, had 1,002 exact depth buffers, 9 within one step and 98 different. See
   [docs/validation.md](docs/validation.md) for tested revisions and remaining differences.
-- **Host:** 72 GE tests and six Python tooling tests pass.
-- **Physical Vita:** the latest built-in suite passes 298/298; the PSP probe run matched 105/107.
+- **Host:** 88 GE tests and 10 Python tooling tests pass.
+- **Physical Vita:** not run with the newest fixes. Before them the built-in suite passed 298/298; the PSP probe run matched 105/107.
   Four of six targeted smoke captures passed colour; the six depth comparisons differed by 2–9 pixels. See
   [validation](docs/validation.md#latest-full-validation).
 

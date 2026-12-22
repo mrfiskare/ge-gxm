@@ -1,5 +1,40 @@
 # Validation
 
+## Compatibility fixes on `d9167b7`
+
+Tested in Vita3K 4691 on Linux with llvmpipe, a software Vulkan driver, on 22 December 2026. **Not run on a Vita.**
+The base was replayed in the same setup, since llvmpipe gives other depths than the Windows runs below.
+
+| 1,166 framedumps | `fe2b59b` | With the fixes |
+|---|---:|---:|
+| Colour exact / close | 295 / 765 | 314 / 769 |
+| Wrong | 71 | 48 |
+| Refused / no reference / timed out | 5 / 28 / 2 | 5 / 28 / 2 |
+
+No colour verdict got worse and no depth buffer got further from its reference; 14 depth buffers got closer. Of the
+frames that passed before, three have more differing pixels: NBA Live 10 `6614 ULES01310_0004` (179 to 200) and two
+others by one and two. Four of the 23 frames that now pass are not evidence of a fix: Rockman Dash (`11443
+ULJM05037_0001`, `13910 ULJM05037_0001`) and Silent Hill Origins (`ULES00869_0014`, `_0016`) also change with the
+order of the replay.
+
+| What the GE does | Frames that pass now |
+|---|---|
+| A texture decoded while its alpha did not count is read again once it does | Patlabor `16992`, `17061` (exact) |
+| The low four bits of a buffer's address do nothing | Ultimate Ghosts'n Goblins `12981`, `20728` |
+| Drawing past a buffer's right edge goes on one row below | Tokimeki Memorial 4 and Symphony of the Night (close to exact) |
+| Generated texture coordinates add up in 24 bits | Colin McRae Dirt 2 `13012 _0002` |
+| Coordinates of a textured line are divided by q at every pixel | `16131 ULUS10094_0003` |
+| A sprite's first column is up to nine sixteenths past its left edge | Gran Turismo fonts `14144`, `15802` (exact) |
+| Huge texture coordinates still draw | MLB `9308` |
+| A slope keeps the GE's whole depths where an alpha test cannot fail | The Force Unleashed `9572`, `20148` |
+
+- **Built-in suite:** 308/308. **PSP probes:** 105/107; `pixel-14` and `pixel-15` differ, as before.
+- **Host:** 88 GE tests and 10 Python tests pass.
+- **Front-end cost:** ARM instructions per frame, counted as [below](#front-end-instruction-counts-candidate-on-fe2b59b),
+  against `d9167b7`: heavy -0.01%, fps60 +0.07%, grid16 -0.6%. A draw that passes a buffer's right edge is submitted
+  once more for every row it goes on; 241 of the recordings hold one.
+- `gecheck.vpk` SHA-256: `2ac2e46851eff0241c716beb4cc1e554c0516b16abd8058079d35ce7953a697e`.
+
 ## Latest full validation
 
 The depth-mirror sprite feedback renderer revision `1a4eb5228dc2de711142a0e7d5775002dbfe2727`
