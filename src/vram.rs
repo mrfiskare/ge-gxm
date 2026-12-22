@@ -172,6 +172,26 @@ fn encode(format: u32, p: u32) -> u32 {
         _ => p,
     }
 }
+/// Copies pixels out of the backend's memory, which may be uncached: a console
+/// reads that 64 bytes at a time about five times as fast as by the word.
+///
+/// # Safety
+/// As `copy_from_nonoverlapping`.
+unsafe fn copy_out(from: *const u32, to: &mut [u32]) {
+    #[allow(unused_mut)]
+    let mut done = 0;
+    #[cfg(target_arch = "arm")]
+    while done+16 <= to.len() {
+        unsafe {
+            core::arch::asm!(".fpu neon", "vldmia {from}, {{d0-d7}}", "vstmia {to}, {{d0-d7}}",
+                from = in(reg) from.add(done), to = in(reg) to.as_mut_ptr().add(done),
+                out("d0") _, out("d1") _, out("d2") _, out("d3") _, out("d4") _, out("d5") _, out("d6") _, out("d7") _,
+                options(nostack, preserves_flags));
+        }
+        done += 16;
+    }
+    for (i, to) in to.iter_mut().enumerate().skip(done) { *to = unsafe { from.add(i).read() }; }
+}
 /// A run of pixels stored so.
 fn encode_run(format: u32, pixels: &[u32], out: &mut [u8]) {
     #[inline(always)]
@@ -391,7 +411,7 @@ impl Vram {
                 let (x, y) = pixel(at);
                 if y < held && x + VALUES as u32 <= across.min(s.depth_stride) {
                     let mut row = [0u32;VALUES];
-                    unsafe { row.as_mut_ptr().copy_from_nonoverlapping(values.add((y*across+x) as usize), VALUES); }
+                    unsafe { copy_out(values.add((y*across+x) as usize), &mut row); }
                     let out = unsafe { &mut *out.cast::<[[u8;2];VALUES]>() };
                     for (to, value) in out.iter_mut().zip(row) { *to = (value as u16).to_le_bytes(); }
                     self.sunk[run] = mine;
@@ -656,7 +676,7 @@ impl Vram {
                     let mut row = [0u32;(BLOCK/2) as usize];
                     let count = ((s.stride-x) as usize).min((out.len()-done)/bpp as usize);
                     let row = &mut row[..count];
-                    unsafe { row.as_mut_ptr().copy_from_nonoverlapping(pixels.add((y*across + x) as usize), count); }
+                    unsafe { copy_out(pixels.add((y*across + x) as usize), row); }
                     let next = done + count*bpp as usize;
                     encode_run(s.format, row, &mut out[done..next]);
                     done = next;
