@@ -54,13 +54,16 @@ In Vita3K 4691, on `c704535` with this mode:
 - **Off:** the suite passes 310/310, and the 107 probe CRCs are those of `c704535`.
 - **On, suite:** 33 of 310 cases differ from the exact picture. All 14 cases of palettes and kept textures pass.
 - **On, 1,166 recordings:** no crash, and the same 5 refused. Of 1,161 pictures 310 differ from the exact one in at
-  least one block of 16x16 pixels, 166 in more than 20 of 510 blocks and 89 in more than 100.
+  least one block of 16x16 pixels, 166 in more than 20 of 510 blocks and 89 in more than 100. With the sprite fix of
+  `157be14` and the correction for blurs below: 295, 143 and 73.
 
 Known differences:
 
 - Blur passes glow too much, on a Vita as in Vita3K. The GE rounds each half of a blend down and the GPU rounds to the
   nearest, which adds up over the passes. On the Vita the average is 31 of 255 levels too bright in God Eater, 26 in
-  Dante's Inferno and 5 in God of War.
+  Dante's Inferno and 5 in God of War. The colour is now taken down by a little less than half a level for that. In
+  Vita3K it leaves 8 of 36 levels in God Eater and 4 of 21 in Dante's Inferno, and turns God of War 1 to 2 too dark.
+  It is not enough for blur buffers of 16 bits (Fate/Extra, Shin Sangoku Musou), and Ridge Racer gets slightly worse.
 - SOCOM showed thin lines on a Vita at 480x272, where a point sample falls on the edge of a texel. Vita3K does not show
   them. `157be14` removes SOCOM's wrong colours at 960x544 in Vita3K (472 of 510 blocks differed, now none); the lines
   have not been looked at on a Vita since.
