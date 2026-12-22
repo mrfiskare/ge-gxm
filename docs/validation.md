@@ -35,6 +35,20 @@ sprite fix in `157be14`. The times are for replaying a whole recording, in ms, s
 
 No quick program was refused in 21 replays, and the exact pictures were those of Vita3K in all seven.
 
+Three later changes save front-end work without changing what is drawn: matrices and lights are kept between draws and
+looked at again only when the state counts a change, bones are applied in vector lanes, and all the rows a drawn buffer
+is known to hold are remembered. Instructions of the front end for the same recordings in quick mode, counted on x86
+with warm caches, against `157be14`. They are not times, and the changes have not run on a Vita:
+
+| God of War | God Eater | Jak and Daxter | SOCOM | ATV Offroad | GTA | Dante's Inferno |
+|---:|---:|---:|---:|---:|---:|---:|
+| -27.8% | -17.8% | -12.2% | -11.3% | -7.3% | -5.4% | +0.2% |
+
+In Vita3K 4691 the pictures, depths and draw counts of 21 replays are the same with and without them, quick on and off.
+The suite passes 310/310 with quick off and differs in the same 33 cases with it on; the 107 probe CRCs are unchanged.
+Those runs and counts had the pending glow correction on both sides. 12,000 random lists with overlapping buffers gave
+the same output too.
+
 In Vita3K 4691, on `c704535` with this mode:
 
 - **Off:** the suite passes 310/310, and the 107 probe CRCs are those of `c704535`.
