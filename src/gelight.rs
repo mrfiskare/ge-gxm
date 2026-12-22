@@ -449,7 +449,7 @@ impl Lights {
         Some(state)
     }
 
-    /// Fills in what the vertex programs read of the lights (mesh_v.cg, from
+    /// Fills in what the vertex programs read of the lights (mesh.cg, from
     /// uTurn0 on), `which` being those that shade mapping takes. Says which
     /// programs do: 1 for directional lights alone, 2 for any.
     pub fn describe(&self, out: &mut [[f32; 4]], which: [u32; 2]) -> u32 {

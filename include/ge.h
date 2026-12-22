@@ -27,7 +27,7 @@ typedef struct {
     uint32_t depth_stride;
 } GeSurface;
 /* Triangles whose vertices the backend's GPU moves, lights and textures
- * itself, with shaders/mesh_v.cg: `bytes` of them as the game has them, `stride`
+ * itself, with shaders/mesh.cg: `bytes` of them as the game has them, `stride`
  * apart, with each part at its offset (GE_NOWHERE for one the format has not).
  * `format` is the GE's VERTEX_TYPE. `lights`, `bones` and `texgen` say which
  * variant of the program, which reads `vectors` of `uniforms`. `cull` leaves
@@ -192,7 +192,11 @@ int ge_address_translation(Ge *, uint32_t translation);
 /* With `quick`, a draw at the display's resolution rather than the GE's: a
  * mesh comes whole, without the planes the GE walks its texture coordinates and
  * depths on (pixel[19..22] and pixel[25..28] are 0), where nothing else it
- * draws needs them. 0, as at first, is exact. */
+ * draws needs them. 0, as at first, is exact.
+ * With GE_MESHES as well, a mesh whose every triangle is on the screen comes as
+ * the game left it (`GeRaster.mesh`), many of the list's draws in one. */
+#define GE_QUICK 1
+#define GE_MESHES 2
 void ge_quick(Ge *, int quick);
 /* Copy synchronized guest bytes through any VRAM mirror, wrapping within the
  * mirror. The output must not overlap memory returned by read. Call ge_sync
@@ -201,7 +205,7 @@ int ge_vram_read(const Ge *, uint32_t address, uint8_t *dest, uint32_t bytes, Ge
 /* Fills 32768 words with the GE's reciprocals, for a backend that divides
  * texture coordinates the way it does (ge.rs). */
 void ge_reciprocals(uint32_t *table);
-/* Fills 256 floats with the 128 lines those lie on, for mesh_v.cg's uRecip. */
+/* Fills 256 floats with the 128 lines those lie on, for mesh.cg's uRecip. */
 void ge_reciprocal_lines(float *table);
 uint32_t ge_fault(const Ge *); /* failing command word or bad address */
 uint32_t ge_stage(const Ge *); /* diagnostic stage, not an implementation status */

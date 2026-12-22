@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Meshes the backend's GPU transforms, in the quick mode: which draws and
 //! which of their triangles it may take, and what its vertex programs need to
-//! know (shaders/mesh_v.cg).
+//! know (shaders/mesh.cg).
 //!
 //! The programs do the GE's own arithmetic for a vertex, but they see one
 //! vertex and never a triangle. A triangle the GE cuts at the near plane or
@@ -294,7 +294,7 @@ pub fn describe(ge: &GeState, f: VertexFormat, layout: &VertexLayout, s: &Setup,
     if s.lit || s.texgen != 0 {
         vectors = SHADED;
         out[PLAIN..SHADED].fill([0.0; 4]);
-        out[14] = if layout.normal_offset.is_some() { [0.0; 4] } else { three(s.normal, 0.0) };
+        out[14] = if layout.normal_offset.is_some() { [0.0; 4] } else { three(if s.normal.iter().all(|x| x.is_finite()) { s.normal } else { [0.0; 3] }, 1.0) };
         out[15] = [s.zero_normal; 4];
         if let Some(l) = s.lights { lights = l.describe(&mut out[16..SHADED], s.which); }
         if !s.lit { lights = 0; }
@@ -312,7 +312,8 @@ pub fn describe(ge: &GeState, f: VertexFormat, layout: &VertexLayout, s: &Setup,
         for i in 0..8 {
             for row in 0..3 {
                 let b = &bones[12*i..12*i + 12];
-                out[SHADED + 3*i + row] = if i < weights as usize { [b[row], b[3 + row], b[6 + row], b[9 + row]] } else { [0.0; 4] };
+                // One without a number in it is one no vertex goes by.
+                out[SHADED + 3*i + row] = if i < weights as usize && b.iter().all(|x| x.is_finite()) { [b[row], b[3 + row], b[6 + row], b[9 + row]] } else { [0.0; 4] };
             }
         }
     }

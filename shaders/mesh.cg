@@ -238,7 +238,9 @@ void main(
 	float4 whole = float4(model, 1.0f);
 	model = float3(dot(bone0, whole), dot(bone1, whole), dot(bone2, whole));
 #if LIGHTS || TEXGEN
-	normal = float3(dot(bone0.xyz, normal), dot(bone1.xyz, normal), dot(bone2.xyz, normal));
+	// Bones move no normal that is not there.
+	float3 moved = float3(dot(bone0.xyz, normal), dot(bone1.xyz, normal), dot(bone2.xyz, normal));
+	normal = uNormal.w > 0.5f ? normal : moved;
 #endif
 #endif
 #if LIGHTS || TEXGEN

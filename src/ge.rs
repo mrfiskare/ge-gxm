@@ -1641,12 +1641,13 @@ impl Visitor<'_> {
                 }
             }
             let mut view = patch::CurveMemory { inner:mem, vertices:&vertices,indices:&indices };
+            // (Not `primitive`: these vertices are only there while they are drawn.)
             if ge.used(0x37)==2 {
                 state.set_register(Command(0x12000000|(format & !0x1800)));
-                self.primitive(n as u32,&state,&mut view)?;
+                self.draw(n as u32,&state,&mut view,None)?;
             } else {
                 let kind=if ge.used(0x37)==1 {1} else {3};
-                self.primitive(kind<<16|elements as u32,&state,&mut view)?;
+                self.draw(kind<<16|elements as u32,&state,&mut view,None)?;
             }
         }
         self.generated_normals = false;
@@ -1862,12 +1863,9 @@ impl Visitor<'_> {
         let first = self.scratch.waiting == 0;
         // All that follow the first one have its state.
         if first {
-            let lit = ge.used(0x17) != 0;
-            let shaded = lit || ge.is_texture_enabled() && ge.used(0xc0) & 3 != 0;
             // A flat triangle has one corner's colour, which a vertex program
-            // does not know. Bones move no normal that is not there.
-            if f.0 & 0x180 == 0 || f.morph_count() != 1 || ge.used(0x50) == 0 && (lit || f.has_color())
-                || shaded && f.has_weights() && !f.has_normals()
+            // does not know.
+            if f.0 & 0x180 == 0 || f.morph_count() != 1 || ge.used(0x50) == 0 && (ge.used(0x17) != 0 || f.has_color())
                 || !check(Command((u32::from(op::VERTEX_TYPE) << 24) | f.0))
                 || u32::from(ge.scissor().2).min(ge.used(0x16) & 1023) >= ge.framebuffer_stride() { return false }
         }
@@ -1887,7 +1885,7 @@ impl Visitor<'_> {
             op::PRIM => self.scratch.waiting == mesh::Piece::MOST || !matches!(c.data() >> 16 & 7, 3..=5) || c.data() & 65535 < 3,
             // A load, a transfer or a matrix's next number does something
             // each time; any other register only if it changes.
-            0x07..=0x0f | 0x2a..=0x2b | 0x3a..=0x41 | 0xc4 | 0xcb | 0xea | 0xf0..=0xf9 => true,
+            op::BEZIER | op::SPLINE | 0x07..=0x0f | 0x2a..=0x2b | 0x3a..=0x41 | 0xc4 | 0xcb | 0xea | 0xf0..=0xf9 => true,
             opcode => ge.register(opcode) != c.data(),
         }
     }
