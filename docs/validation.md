@@ -38,7 +38,7 @@ No quick program was refused in 21 replays, and the exact pictures were those of
 Three later changes save front-end work without changing what is drawn: matrices and lights are kept between draws and
 looked at again only when the state counts a change, bones are applied in vector lanes, and all the rows a drawn buffer
 is known to hold are remembered. Instructions of the front end for the same recordings in quick mode, counted on x86
-with warm caches, against `157be14`. They are not times, and the changes have not run on a Vita:
+with warm caches, against `157be14`:
 
 | God of War | God Eater | Jak and Daxter | SOCOM | ATV Offroad | GTA | Dante's Inferno |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -48,6 +48,18 @@ In Vita3K 4691 the pictures, depths and draw counts of 21 replays are the same w
 The suite passes 310/310 with quick off and differs in the same 33 cases with it on; the 107 probe CRCs are unchanged.
 Those runs and counts had the pending glow correction on both sides. 12,000 random lists with overlapping buffers gave
 the same output too.
+
+On the Vita, at 333 MHz and 960x544, the 14 pictures are identical too. Second drawing of the same recording, in ms:
+
+| Recording | Front end | Change | Whole frame |
+|---|---:|---:|---:|
+| God of War | 1,379 to 1,092 | -20.8% | -9.7% |
+| God Eater | 347 to 284 | -18.2% | -13.8% |
+| Jak and Daxter | 2,855 to 2,464 | -13.7% | -10.6% |
+| ATV Offroad | 1,301 to 1,191 | -8.4% | -7.5% |
+| SOCOM | 1,023 to 943 | -7.9% | -4.7% |
+| GTA | 1,199 to 1,137 | -5.2% | -3.4% |
+| Dante's Inferno | 2,145 to 2,107 | -1.8% | -0.3% |
 
 In Vita3K 4691, on `c704535` with this mode:
 
@@ -66,10 +78,25 @@ Known differences:
   It is not enough for blur buffers of 16 bits (Fate/Extra, Shin Sangoku Musou), and Ridge Racer gets slightly worse.
 - SOCOM showed thin lines on a Vita at 480x272, where a point sample falls on the edge of a texel. Vita3K does not show
   them. `157be14` removes SOCOM's wrong colours at 960x544 in Vita3K (472 of 510 blocks differed, now none); the lines
-  have not been looked at on a Vita since.
+  are gone on the Vita as well.
 - Mip levels are GXM's choice: the ground of ATV Offroad is closer in two recordings and too blurred in two.
 - 16-bit buffers are not rounded or dithered, and what is blended many times adds up to another shade.
 - Levels that are not each half the size of the one before, and textures that are not kept, use the largest level.
+
+With the correction for blurs, on a Vita on 2026-12-22: 31 of 310 suite cases differ from the exact picture, all of them
+in Vita3K as well. Average brightness of the picture above the exact one, of 255 levels, before and with it:
+
+| Recording | 480x272 | 960x544 |
+|---|---:|---:|
+| God Eater | +30.9 to +11.3 | +29.6 to +10.4 |
+| Dante's Inferno | +26.1 to +9.2 | +18.0 to +2.6 |
+| God of War | +4.9 to +2.4 | +3.8 to +1.3 |
+| Jak and Daxter | +1.1 to +0.6 | +1.4 to +0.8 |
+| GTA | +1.5 to +0.8 | +1.7 to +1.0 |
+| SOCOM | +0.1 to -2.8 | +1.8 to -2.8 |
+| ATV Offroad | +5.8 to +5.5 | +10.1 to +9.7 |
+
+The times stay nearly the same, except for SOCOM, which takes 6 to 11% longer.
 
 ## Compatibility fixes on `d9167b7`
 
