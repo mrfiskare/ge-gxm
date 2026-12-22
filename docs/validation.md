@@ -2,7 +2,8 @@
 
 ## Quick mode
 
-Off by default (`ge_quick` and `ge_gxm_set_quick`; `APP_FLAGS=-DSUITE_QUICK=1` turns it on in the app, `=3` with `GE_MESHES`). GXM filters and
+Off by default (`ge_quick` and `ge_gxm_set_quick`; `APP_FLAGS=-DSUITE_QUICK=1` turns it on in the app, `=3` with `GE_MESHES`, which also draws 72 scenes of meshes both ways and
+compares them; for Vita3K build that with `FOR_VITA3K=1`, see `tools/shaders.py`). GXM filters and
 blends in place of the fragment programs, a texture is sampled at every pixel of the target instead of every PSP
 pixel, and a mesh is one draw. The picture is not the GE's exact one. The renderer needs 256 KiB of the shader
 patcher's fragment memory: with 64 KiB a Vita refused the quick programs (`0x805b0024`) and drew with much longer ones.

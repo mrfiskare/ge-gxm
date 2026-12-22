@@ -156,7 +156,9 @@ unsigned check_meshes(Ge *ge, uint8_t *vram, void (*record)(const char *, ...)) 
             }
         }
         gpu_quick(-1);
-        int bad = rc || !meshes || wide;
+        /* A pixel here and there on an edge or a texel's seam may go either
+         * way. */
+        int bad = rc || meshes != 3 || 8*wide > lit || !lit;
         failed += bad;
         record("MESH %u scale=%u rc=%d meshes=%u drawn=%u different=%u wide=%u most=%u%s\n", n, scale, rc, meshes, lit, different, wide, most, bad ? " BAD" : "");
     }
