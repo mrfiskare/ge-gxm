@@ -6,6 +6,7 @@
 //! part of the palette it can reach and a digest of its bytes. The texels are
 //! with the backend, under the decode's serial number.
 // SPDX-License-Identifier: GPL-3.0-or-later
+use core::simd::{cmp::SimdPartialEq, u32x4};
 use super::{free, malloc};
 
 /// Four sums of every fourth word each. No step loses anything, so bytes that
@@ -73,7 +74,17 @@ impl Kept {
     /// The first entry from `from` on for this key: where it is.
     pub(crate) fn next(&self, key: &Key, from: usize) -> Option<usize> {
         let short = key.short();
-        (from..COUNT).find(|&i| self.short[i] == short && unsafe { (*self.entries.add(i)).key == *key })
+        let mut at = from;
+        while at < COUNT {
+            // Sixteen in one look, once at a multiple of it.
+            if at%16 == 0 {
+                let some = |k: usize| u32x4::from_slice(&self.short[at+k..at+k+4]).simd_eq(u32x4::splat(short));
+                if !(some(0) | some(4) | some(8) | some(12)).any() { at += 16; continue }
+            }
+            if self.short[at] == short && unsafe { (*self.entries.add(at)).key == *key } { return Some(at) }
+            at += 1;
+        }
+        None
     }
     pub(crate) fn entry(&mut self, at: usize) -> &mut Entry {
         assert!(self.short[at] != 0);

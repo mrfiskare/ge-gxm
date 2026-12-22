@@ -374,9 +374,9 @@ impl Textures {
         let key = kept::Key { registers, palette: self.palette_digest(ge) };
         let now = (self.kept.now, vram.written());
         let mut bytes = None;
-        let mut at = self.kept.next(&key, 0);
-        while let Some(i) = at {
-            at = self.kept.next(&key, i+1);
+        let mut from = 0;
+        while let Some(i) = self.kept.next(&key, from) {
+            from = i+1;
             let entry = self.kept.entry(i);
             let (sources, count) = (entry.sources.0, entry.sources.1);
             let sources = &sources[..count];
@@ -700,6 +700,9 @@ struct Derived {
     light_count: Option<(u32, u32, bool, bool)>,
     /// The world, view and projection matrices these are of.
     matrices: Option<[u32; 40]>,
+    /// The view and the projection matrix taken apart, if they can be: a
+    /// scene keeps them while each thing in it has a world matrix of its own.
+    apart: [Option<gesimd::Matrix>; 2],
     combined: [f32; 16],
     unpacked: Option<gesimd::Matrix>,
     view_world: [f32; 16],
@@ -718,15 +721,19 @@ fn same<const N: usize>(a: &[u32; N], b: &[u32; N]) -> bool {
     a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b)) == 0
 }
 impl Derived {
-    const NONE: Self = Self { matrix_count: None, light_count: None, matrices: None, combined: [0.0; 16], unpacked: None, view_world: [0.0; 16], lit: None, lights: None };
+    const NONE: Self = Self { matrix_count: None, light_count: None, matrices: None, apart: [None; 2], combined: [0.0; 16], unpacked: None, view_world: [0.0; 16], lit: None, lights: None };
     fn transform(&mut self, ge: &GeState) {
         let (m, count) = (&ge.matrices, Some(ge.matrix_generation()));
         if self.matrix_count == count { return }
         self.matrix_count = count;
         let mut now = [0; 40];
         for (to, v) in now.iter_mut().zip(m.world.iter().chain(&m.view).chain(&m.projection)) { *to = v.to_bits(); }
-        if self.matrices.as_ref().is_some_and(|was| same(was, &now)) { return }
-        (self.combined, self.view_world) = transform_matrices(&m.world, &m.view, &m.projection);
+        let changed = |part: core::ops::Range<usize>| self.matrices.as_ref().is_none_or(|was| was[part.clone()] != now[part]);
+        let (view, projection) = (changed(12..24), changed(24..40));
+        if !view && !projection && !changed(0..12) { return }
+        if view { self.apart[0] = gesimd::Matrix::of(&affine(&m.view)); }
+        if projection { self.apart[1] = gesimd::Matrix::of(&m.projection); }
+        (self.combined, self.view_world) = transform_matrices(&m.world, &m.view, &m.projection, &self.apart);
         self.unpacked = gesimd::Matrix::of(&self.combined);
         self.matrices = Some(now);
     }
@@ -1119,7 +1126,7 @@ impl Kept {
 
 /// The bits of a register the GE has a use for (PPSSPP GPU/GPUState.h). Games
 /// leave others set, and they change nothing.
-fn used_bits(opcode: u8) -> u32 {
+const fn bits_in_use(opcode: u8) -> u32 {
     match opcode {
         0x17..=0x28 | 0x38 | 0x50 | 0x51 | 0x5e | 0x9b | 0xe7 | 0xea => 1,
         0x2a => 0x7f,
@@ -1145,6 +1152,14 @@ fn used_bits(opcode: u8) -> u32 {
         _ => 0xff_ffff,
     }
 }
+static USED_BITS: [u32;256] = {
+    let mut bits = [0;256];
+    let mut opcode = 0;
+    while opcode < 256 { bits[opcode] = bits_in_use(opcode as u8); opcode += 1; }
+    bits
+};
+#[inline(always)]
+fn used_bits(opcode: u8) -> u32 { USED_BITS[opcode as usize] }
 
 /// A register as the GE reads it: the bits it has a use for.
 pub(crate) trait UsedBits { fn used(&self, opcode: u8) -> u32; }
@@ -3378,13 +3393,13 @@ fn affine(a: &[f32; 12]) -> [f32; 16] {
     out
 }
 
-fn transform_matrices(world: &[f32; 12], view: &[f32; 12], projection: &[f32; 16]) -> ([f32; 16], [f32; 16]) {
+/// `apart`: the view and the projection as `gesimd::Matrix::of` has them.
+fn transform_matrices(world: &[f32; 12], view: &[f32; 12], projection: &[f32; 16], apart: &[Option<gesimd::Matrix>; 2]) -> ([f32; 16], [f32; 16]) {
     // GE multiplication truncates at every matrix product. A cached
     // view × projection changes results by regrouping the operands.
-    let view = affine(view);
-    let world_view = gesimd::Matrix::of(&view).and_then(|m| m.combined(&affine(world)))
-        .unwrap_or_else(|| combine_affine_fast(world, &view));
-    let combined = gesimd::Matrix::of(projection).and_then(|m| m.combined(&world_view))
+    let world_view = apart[0].as_ref().and_then(|m| m.combined(&affine(world)))
+        .unwrap_or_else(|| combine_affine_fast(world, &affine(view)));
+    let combined = apart[1].as_ref().and_then(|m| m.combined(&world_view))
         .unwrap_or_else(|| ge_math::combine(&world_view, projection));
     (combined, world_view)
 }
@@ -6756,7 +6771,8 @@ mod tests {
         view[9] = -65536.;
         let mut projection = affine(&world);
         projection[12] = 1.;
-        let (combined, world_view) = transform_matrices(&world, &view, &projection);
+        let apart = [gesimd::Matrix::of(&affine(&view)), gesimd::Matrix::of(&projection)];
+        let (combined, world_view) = transform_matrices(&world, &view, &projection, &apart);
         assert_eq!(world_view[12], 0.);
         assert_eq!(combined[12], 1.);
         assert_ne!(combine_affine_fast(&world, &combine_affine_fast(&view, &projection))[12], combined[12]);
