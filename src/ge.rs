@@ -3717,12 +3717,13 @@ fn on_planes(v:&Vertex,parts:&[[f32;4];6],through:bool,shift:[f32;2])->Vertex {
 /// quarters of one: then every pixel is as far past an edge as any other, and
 /// moves to the middle of its part of the texel that the GE reads.
 fn to_texel_centers(v:&[Vertex],parts:&[[f32;4];6],through:bool,tw:u32,th:u32)->[f32;2] {
+    let floor=|x:f64| { let whole=x as i64 as f64; if whole>x {whole-1.0} else {whole} };
     if parts[4][3]==0.0 || !through && [parts[4][1],parts[4][2],parts[5][1],parts[5][2]]!=[0.0;4] { return [0.0;2]; }
-    let q=if through {1.0} else {f64::from(parts[4][0]+(parts[5][0]/16384.0).floor())*f64::from(parts[4][3])};
+    let q=if through {1.0} else {f64::from(parts[4][0]+ge_math::floor(parts[5][0]/16384.0))*f64::from(parts[4][3])};
     if !(q>0.0) { return [0.0;2]; }
     let span=|of:fn(&Vertex)->f32,first:f32| {
         let (low,high)=v.iter().map(of).fold((f32::MAX,f32::MIN),|(a,b),c| (a.min(c),b.max(c)));
-        (((low+high)*0.5).floor()-first,high-low)
+        (ge_math::floor((low+high)*0.5)-first,high-low)
     };
     let (column,width)=span(|v| v.x,parts[1][3]);
     let (row,height)=span(|v| v.y,parts[3][3]);
@@ -3734,14 +3735,14 @@ fn to_texel_centers(v:&[Vertex],parts:&[[f32;4];6],through:bool,tw:u32,th:u32)->
         let (step,length)=if down==0.0 {(across,width)} else if across==0.0 {(down,height)} else {return 0.0};
         for n in 1..=4 {
             let part=1.0/f64::from(n);
-            let whole=(step*f64::from(n)).round();
+            let whole=floor(step*f64::from(n)+0.5);
             // Off by less than a quarter of a part over all of the sprite.
             if whole==0.0 || (step-whole*part).abs()*f64::from(length)>part*0.25 { continue; }
             let at=(f64::from(a[0]+a[1]*column+a[2]*row)
-                +f64::from(((b[0]+b[1]*column+b[2]*row)/16384.0).floor()))*scale;
+                +f64::from(ge_math::floor((b[0]+b[1]*column+b[2]*row)/16384.0)))*scale;
             // The GE cuts to a sixteenth towards 0 first (pixel_f.cg).
-            let read=if at<0.0 {(at*16.0).trunc()/16.0} else {at};
-            let to=((read/part).floor()+0.5)*part;
+            let read=if at<0.0 {-floor(at* -16.0)/16.0} else {at};
+            let to=(floor(read/part)+0.5)*part;
             return ((to-at)/f64::from(size)) as f32;
         }
         0.0
