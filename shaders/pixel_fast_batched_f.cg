@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Batched fast exact opaque textured fragment path. Per-triangle plane
+// coefficients are indexed from BUFFER[2] via fog.x (vFog.x from pixel_v.cg).
+// Math matches pixel_fast_f.cg bit-for-bit when is_fast_opaque() holds.
+// shacc: precise
+// shacc: exact-math
+
+uniform float4 uPlanes[2048] : BUFFER[2];
+
+float2 wrapped(float2 uv, float4 part, float2 held, float2 size) {
+    float2 at=lerp(uv-floor(uv),uv,held)*part.xy;
+    float2 edge=part.xy*0.5/size;
+    return part.w>0 ? clamp(at,edge,1-edge) : at;
+}
+float4 sampleLevel(sampler2D tex, float2 uv, float2 size, float filt, float4 part, float2 held) {
+    if (filt==0) {
+        float2 st=uv*size*16;
+        float2 texel=floor(sign(st)*floor(abs(st))*(1.0/16));
+        return floor(tex2D<float4>(tex,wrapped((texel+0.5)/size,part,held,size))*255+0.03125);
+    }
+    float2 st=uv*size*16;
+    float2 grid=(sign(st)*floor(abs(st))-8)*(1.0/16);
+    float2 lo=(floor(grid)+0.5)/size;
+    float2 hi=lo+1.0/size;
+    float2 w=frac(grid);
+    lo=wrapped(lo,part,held,size);
+    hi=wrapped(hi,part,held,size);
+    float4 a=tex2D<float4>(tex,lo);
+    float4 b=tex2D<float4>(tex,float2(hi.x,lo.y));
+    float4 c=tex2D<float4>(tex,float2(lo.x,hi.y));
+    float4 d=tex2D<float4>(tex,hi);
+    float4 top=floor(lerp(a,b,w.x)*255+0.03125);
+    float4 bottom=floor(lerp(c,d,w.x)*255+0.03125);
+    return floor(lerp(top,bottom,w.y));
+}
+
+#define PLANE_AT(p0, p1, px) ((p0).x + (p0).y*(px).x + (p0).z*(px).y \
+    + floor(((p1).x + (p1).y*(px).x + (p1).z*(px).y)*(1.0/16384)))
+
+__regformat unsigned char4 main(
+    float4 pos:WPOS,
+    float2 uv:TEXCOORD0, float4 color:TEXCOORD1, float3 fog:TEXCOORD2,
+    float2 pixelPos:TEXCOORD3,
+    uniform sampler2D tex:TEXUNIT0, uniform sampler2D reciprocals:TEXUNIT1,
+    uniform float4 sizeInfo, uniform float4 texMode,
+    uniform float4 uvLod
+#ifdef WRITE_DEPTH
+    , out float depth:DEPTH
+#endif
+    ) : COLOR {
+    int base=int(floor(fog.x+0.5))*8;
+    float4 uvS0=uPlanes[base+0];
+    float4 uvS1=uPlanes[base+1];
+    float4 uvT0=uPlanes[base+2];
+    float4 uvT1=uPlanes[base+3];
+    float4 uvQ0=uPlanes[base+4];
+    float4 uvQ1=uPlanes[base+5];
+#ifdef WRITE_DEPTH
+    float4 depth0=uPlanes[base+6];
+    float4 depth1=uPlanes[base+7];
+#endif
+
+    float2 px=floor(pixelPos);
+#ifdef WRITE_DEPTH
+    float2 dfrom=px-float2(depth0.w,depth1.w);
+    float deep=clamp(depth0.x+depth0.y*dfrom.x+depth0.z*dfrom.y+floor((depth1.x+depth1.y*dfrom.x+depth1.z*dfrom.y)*(1.0/16384)),0,65535);
+    depth=(deep+1)*(1.0/131072);
+#endif
+    float4 src=floor(color*255+0.01);
+    float over=fog.y;
+    float q=1;
+    float2 st=over>1e-30 ? uv/over : float2(0.999984741,0.999984741);
+    if (texMode.w>0) {
+        float2 first=float2(uvS1.w,uvT1.w);
+        float2 from=px-first;
+        float sp=PLANE_AT(uvS0,uvS1,from);
+        float tp=PLANE_AT(uvT0,uvT1,from);
+        if (texMode.w>1.5 && texMode.w<2.5) {
+            st=float2(sp*uvS0.w,tp*uvT0.w);
+        } else {
+            q=PLANE_AT(uvQ0,uvQ1,from);
+            st=float2(sp,tp);
+            float both=max(q,0.00001);
+            float exponent=floor(log2(both));
+            float up=exp2(15-exponent);
+            float high=step(65536.0,both*up);
+            float low=step(both*up,32767.5);
+            exponent+=high-low;
+            up*=1-high*0.5+low;
+            both*=up;
+            float upper=floor(both*(1.0/256));
+            float4 r=floor(tex2D<float4>(reciprocals,float2((both-upper*256+0.5)*(1.0/256),(upper-127.5)*(1.0/128)))*255+0.5);
+            float2 sz=abs(st);
+            float2 whole=sz*(256+r.y+r.z*256)+floor(sz*r.x*(1.0/256));
+            st=q>0.5 ? sign(st)*whole*(1.0/16777216)*(float2(uvS0.w,uvT0.w)*up) : float2(0.999984741,0.999984741);
+        }
+    }
+    float code=sizeInfo.z;
+    float2 held;
+    held.y=floor(code*0.25); code-=held.y*4;
+    held.x=floor(code*0.5);
+    float4 t=sampleLevel(tex,st,sizeInfo.xy,sizeInfo.w,uvLod,max(held,1-uvLod.w));
+    float3 rgb=texMode.x<0.5 ? (src.rgb+1)*t.rgb : t.rgb*256;
+    rgb=min(float3(255,255,255),floor(rgb*texMode.z*(1.0/256)));
+    return unsigned char4((unsigned char3)rgb,(unsigned char)255);
+}

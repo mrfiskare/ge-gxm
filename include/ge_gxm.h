@@ -69,6 +69,8 @@ typedef struct {
     /* Copies for the CPU, and how often and how long it waited for the GPU. */
     uint32_t readbacks, waits, wait_us;
     uint32_t vertex_bytes, texture_bytes;
+    /* Draws sent to the GPU: several of `draws` may share one. */
+    uint32_t submits;
 } GeGxmWork;
 void ge_gxm_work(const GeGxm *, GeGxmWork *);
 /* A clock in microseconds for wait_us, which stays 0 without one. */

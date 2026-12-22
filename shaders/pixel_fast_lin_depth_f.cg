@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Zero-branch float3 fast opaque 3D linear-filtered modulate path with exact
-// GE integer depth output. Matches pixel_depth_f.cg bit-for-bit when
-// is_fast_lin_depth() holds (texMode.x == 0, texMode.w == 1, filt == 1,
-// uvLod == (1, 1, 0, 0), full non-feedback texture, 8888, tile-aligned).
+// GE integer depth output. Packs all per-draw uniforms into a single uTri[9]
+// array for 1-call CPU upload, shares `from` for depth & UV, and takes
+// precomputed invSize and texScale.
+// Matches pixel_depth_f.cg bit-for-bit when is_fast_lin_depth() holds.
 // shacc: precise
 // shacc: exact-math
 
@@ -14,19 +15,24 @@ __regformat unsigned char4 main(
     float4 color:TEXCOORD1,
     float2 pixelPos:TEXCOORD3,
     uniform sampler2D tex:TEXUNIT0, uniform sampler2D reciprocals:TEXUNIT1,
-    uniform float4 sizeInfo, uniform float4 texMode,
-    uniform float4 uvS0, uniform float4 uvS1,
-    uniform float4 uvT0, uniform float4 uvT1,
-    uniform float4 uvQ0, uniform float4 uvQ1,
-    uniform float4 depth0, uniform float4 depth1,
+    uniform float4 uTri[9],
     out float depth:DEPTH
     ) : COLOR {
+    float4 sizeInfo=uTri[0];
+    float4 texMode=uTri[1];
+    float4 uvS0=uTri[2];
+    float4 uvS1=uTri[3];
+    float4 uvT0=uTri[4];
+    float4 uvT1=uTri[5];
+    float4 uvQ0=uTri[6];
+    float4 uvQ1=uTri[7];
+    float4 d01=uTri[8];
+
     float2 px=floor(pixelPos);
-    float2 dfrom=px-float2(depth0.w,depth1.w);
-    float deep=clamp(depth0.x+depth0.y*dfrom.x+depth0.z*dfrom.y+floor((depth1.x+depth1.y*dfrom.x+depth1.z*dfrom.y)*(1.0/16384)),0,65535);
+    float2 from=px-float2(uvS1.w,uvT1.w);
+    float deep=clamp(uvQ0.w+uvQ1.w*from.x+d01.x*from.y+floor((d01.y+d01.z*from.x+d01.w*from.y)*(1.0/16384)),0,65535);
     depth=(deep+1)*(1.0/131072);
 
-    float2 from=px-float2(uvS1.w,uvT1.w);
     float2 st=float2(PLANE_AT(uvS0,uvS1,from),PLANE_AT(uvT0,uvT1,from));
     float q=PLANE_AT(uvQ0,uvQ1,from);
     float both=max(q,0.00001);
@@ -43,7 +49,7 @@ __regformat unsigned char4 main(
     st=q>0.5 ? sign(st)*whole*(1.0/16777216)*(float2(uvS0.w,uvT0.w)*up) : float2(0.999984741,0.999984741);
 
     float2 size=sizeInfo.xy;
-    float2 inv=1.0/size;
+    float2 inv=texMode.xy;
     float2 st16=st*size*16;
     float2 grid=(sign(st16)*floor(abs(st16))-8)*(1.0/16);
     float2 lo=(floor(grid)+0.5)*inv;
@@ -58,6 +64,6 @@ __regformat unsigned char4 main(
     float3 t=floor(lerp(top,bottom,w.y));
 
     float3 src=floor(color.rgb*255+0.01);
-    float3 rgb=min(float3(255,255,255),floor((src+1)*t*texMode.z*(1.0/256)));
+    float3 rgb=min(float3(255,255,255),floor((src+1)*t*texMode.z));
     return unsigned char4((unsigned char3)rgb,(unsigned char)255);
 }

@@ -5,13 +5,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { INDEX_COUNT = 192, INDEX_BYTES = INDEX_COUNT * sizeof(uint16_t), LIMIT_BYTES = 16,
+enum { BATCH_MAX_TRIS = 256, INDEX_COUNT = BATCH_MAX_TRIS * 3, INDEX_BYTES = INDEX_COUNT * sizeof(uint16_t), LIMIT_BYTES = 16,
     /* The GE's reciprocals, a texture of 256 by 128, on pages of their own so
      * that an emulator does not look at them again with every draw. */
     TABLE = 4096, TABLE_BYTES = 32768 * sizeof(uint32_t),
     /* The parts of a pixel program's uniforms ge.rs fills. */
     PIXEL = 34,
     MAX_ARENA_SEGMENTS = 16 };
+#ifndef ENABLE_LIN_BATCH
+#define ENABLE_LIN_BATCH 0
+#endif
+typedef struct { float x, y, z, w, u, v; uint32_t color; float fog, q; uint32_t specular; } Shaded;
+_Static_assert(sizeof(Shaded) == sizeof(GeVertex), "vertex stride");
 static inline int fence_done(uint32_t done, uint32_t target) {
     return (int32_t)(done - target) >= 0;
 }
@@ -22,17 +27,18 @@ static const struct { const char *name; float value[4]; } blend_state[] = {
     {"uWrite", {1,1,1,0}}, {"uStencilTest", {-1,256,1,0}}, {"uStencilWrite", {0}},
 };
 static const unsigned fast_pixel_index[11] = {0, 1, 19, 20, 21, 22, 23, 27, 28, 25, 26};
-static const unsigned fast_lin_index[10] = {0, 1, 19, 20, 21, 22, 27, 28, 25, 26};
 struct GeGxm {
     SceGxmContext *ctx;
     SceGxmShaderPatcher *patch;
-    SceGxmShaderPatcherId ids[19];
+    SceGxmShaderPatcherId ids[22];
     SceGxmVertexProgram *vs[4];
-    SceGxmFragmentProgram *fs[17];
+    SceGxmFragmentProgram *fs[20];
     /* General and fixed LOD fragment programs, with and without depth. */
     const SceGxmProgramParameter *pixel_params[4][PIXEL];
     const SceGxmProgramParameter *fast_params[2][11];
-    const SceGxmProgramParameter *fast_lin_params[10];
+    const SceGxmProgramParameter *fast_lin_u_tri;
+    const SceGxmProgramParameter *fast_batched_params[2][3];
+    const SceGxmProgramParameter *fast_lin_batched_params[2];
     const SceGxmProgramParameter *planes[5];
     unsigned scale;
     const SceGxmProgramParameter *wvp[4], *tint, *fog_scale[2], *tex_size[2], *fix[2], *alpha;
@@ -46,6 +52,7 @@ struct GeGxm {
     /* Which decoded texture the arena copy above holds. */
     const uint8_t *last_texture;
     uint32_t last_serial;
+    float last_size_w, last_size_h, inv_size_w, inv_size_h;
     Surfaces surfaces;
     /* What pixels leave through: they are drawn into this surface, which
      * nothing samples, and then copied to memory the CPU reads. Copying a
@@ -79,7 +86,7 @@ struct GeGxm {
      * pixel uniforms are only skipped while the draws keep asking for the
      * same ones. */
     struct {
-        unsigned held, pixels, vertex_buffer;
+        unsigned held, pixels, vertex_buffer, wvp_set, batch_uniforms, batch_uniform_frag;
         /* The texture the context has bound, which a draw asking for the
          * same arena texels, size and wrapping keeps. A buffer read back as
          * a texture is never kept: it is bound to live pixels. */
@@ -88,8 +95,25 @@ struct GeGxm {
         uint32_t scissor[4];
         unsigned depth_func, depth_write, vs, fragment;
         float pixel[PIXEL][4];
+        float batch_size[4], batch_mode[4], batch_lod[4];
     } state;
+    /* Cross-PRIM batch buffer for compatible fast opaque triangles carrying
+     * exact per-triangle plane coefficients in BUFFER[2]. */
+    struct {
+        uint32_t count;
+        unsigned fragment;
+        unsigned plane_vecs;
+        unsigned depth_func, depth_write;
+        uint32_t scissor[4];
+        const void *texels;
+        unsigned texture_width, texture_height, texture_wrap;
+        float size_info[4], tex_mode[4], uv_lod[4];
+        Shaded verts[BATCH_MAX_TRIS * 3];
+        float planes[BATCH_MAX_TRIS * 8][4];
+    } batch;
 };
+
+static int flush_batch(GeGxm *g);
 
 static void recycle(GeGxm *g) {
     g->used = g->table_end;
@@ -141,12 +165,39 @@ static int arena_wait_fence(GeGxm *g, uint32_t fence) {
     return rc;
 }
 
+/* Pure check: returns 1 if `size` bytes aligned to `align` fit in the arena
+ * right now without waiting on any fence or splitting the open scene. */
+static int arena_can_fit(const GeGxm *g, uint32_t size, uint32_t align) {
+    if (size == 0) size = 1;
+    int empty = (g->seg_count == 0) && (!g->open || g->used == g->scene_start);
+    if (empty) {
+        uint32_t at = (g->table_end + align - 1u) & ~(align - 1u);
+        return at <= g->bytes && size <= g->bytes - at;
+    }
+    uint32_t tail = (g->seg_count > 0) ? g->seg_tail : g->scene_start;
+    uint32_t at = (g->used + align - 1u) & ~(align - 1u);
+    if (g->used >= tail) {
+        if (at <= g->bytes && size <= g->bytes - at) return 1;
+        uint32_t wrap_at = (g->table_end + align - 1u) & ~(align - 1u);
+        return wrap_at < tail && size < tail - wrap_at;
+    }
+    return at < tail && size < tail - at;
+}
+
 /* Reserves `size` bytes aligned to `align` (power of 2) from the arena ring.
  * Reclaims finished segments and waits on the oldest unfinished segment only
  * if needed; returns 0 with `*offset_out`, 1 if the current open scene alone
  * fills the arena (caller should split the scene), or negative on error. */
-static int arena_alloc(GeGxm *g, uint32_t size, uint32_t align, uint32_t *offset_out) {
+static inline int arena_alloc(GeGxm *g, uint32_t size, uint32_t align, uint32_t *offset_out) {
     if (size == 0) size = 1;
+    if (!g->seg_count && g->open && g->used >= g->scene_start) {
+        uint32_t at = (g->used + align - 1u) & ~(align - 1u);
+        if (at <= g->bytes && size <= g->bytes - at) {
+            g->used = at + size;
+            *offset_out = at;
+            return 0;
+        }
+    }
     if (g->completion) arena_release(g, *g->completion);
     for (;;) {
         int empty = (g->seg_count == 0) && (!g->open || g->used == g->scene_start);
@@ -218,7 +269,9 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         (const SceGxmProgram *)pixel_fixed_f, (const SceGxmProgram *)pixel_fixed_depth_f,
         (const SceGxmProgram *)depth_load_f,
         (const SceGxmProgram *)pixel_fast_f, (const SceGxmProgram *)pixel_fast_depth_f,
-        (const SceGxmProgram *)pixel_fast_lin_depth_f};
+        (const SceGxmProgram *)pixel_fast_lin_depth_f,
+        (const SceGxmProgram *)pixel_fast_batched_f, (const SceGxmProgram *)pixel_fast_depth_batched_f,
+        (const SceGxmProgram *)pixel_fast_lin_depth_batched_f};
     int rc;
     /* A scene's notification has to lie in the region GXM sets aside for
      * them: a console refuses to end the scene with any other address. */
@@ -310,14 +363,18 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         g->fast_params[j][i]=sceGxmProgramFindParameterByName(programs[16+j],fast_names[i]);
         if (!g->fast_params[j][i]) { rc=-5; goto fail; }
     }
-    static const char *const fast_lin_names[10] = {
-        "sizeInfo","texMode","uvS0","uvS1","uvT0","uvT1","uvQ0","uvQ1","depth0","depth1"
-    };
-    for (unsigned i=0;i<10;i++) {
-        g->fast_lin_params[i]=sceGxmProgramFindParameterByName(programs[18],fast_lin_names[i]);
-        if (!g->fast_lin_params[i]) { rc=-5; goto fail; }
+    g->fast_lin_u_tri = sceGxmProgramFindParameterByName(programs[18], "uTri");
+    if (!g->fast_lin_u_tri) { rc = -5; goto fail; }
+    static const char *const fast_batched_names[3] = {"sizeInfo", "texMode", "uvLod"};
+    for (unsigned j=0;j<2;j++) for (unsigned i=0;i<3;i++) {
+        g->fast_batched_params[j][i]=sceGxmProgramFindParameterByName(programs[19+j],fast_batched_names[i]);
+        if (!g->fast_batched_params[j][i]) { rc=-5; goto fail; }
     }
-    static const unsigned fragment_id[] = {1, 1, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 15, 3, 16, 17, 18};
+    for (unsigned i=0;i<2;i++) {
+        g->fast_lin_batched_params[i]=sceGxmProgramFindParameterByName(programs[21],fast_batched_names[i]);
+        if (!g->fast_lin_batched_params[i]) { rc=-5; goto fail; }
+    }
+    static const unsigned fragment_id[] = {1, 1, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 15, 3, 16, 17, 18, 19, 20, 21};
     for (unsigned i = 0; i < sizeof(fragment_id)/sizeof(fragment_id[0]); ++i) {
         SceGxmBlendInfo blend = {.colorMask = i && i != 12 ? SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B : 0,
             .colorFunc = SCE_GXM_BLEND_FUNC_NONE, .alphaFunc = SCE_GXM_BLEND_FUNC_NONE};
@@ -368,6 +425,9 @@ static void context(GeGxm *g, unsigned s) {
     g->state.held = 0;
     g->state.pixels = 0;
     g->state.vertex_buffer = 0;
+    g->state.wvp_set = 0;
+    g->state.batch_uniforms = 0;
+    g->state.batch_uniform_frag = 0;
     SceGxmContext *ctx = g->ctx;
     /* A power-of-two viewport: screen = scale x (coordinate/512 - 1) + scale
      * is exact in float for every 1/16 subpixel the GE produces, so a pixel
@@ -382,11 +442,123 @@ static void context(GeGxm *g, unsigned s) {
 }
 
 static int end(GeGxm *g);
+static int flush_batch(GeGxm *g) {
+    uint32_t count = g->batch.count;
+    if (!count) return 0;
+    g->batch.count = 0;
+    if (!g->open) return 0;
+    uint32_t vbytes = (count * 3u * (uint32_t)sizeof(Shaded) + 15u) & ~15u;
+    uint32_t pbytes = count * g->batch.plane_vecs * 16u;
+    uint32_t off = 0;
+    int a_rc = arena_alloc(g, vbytes + pbytes, 16, &off);
+    if (a_rc != 0) return a_rc > 0 ? -6 : a_rc;
+    void *vptr = g->arena + off;
+    void *pptr = g->arena + off + vbytes;
+    memcpy(vptr, g->batch.verts, count * 3u * sizeof(Shaded));
+    g->work.vertex_bytes += vbytes + pbytes;
+    ++g->work.submits;
+    memcpy(pptr, g->batch.planes, pbytes);
+
+    SceGxmContext *ctx = g->ctx;
+    unsigned held = g->state.held;
+    if (!held || memcmp(g->state.scissor, g->batch.scissor, sizeof g->state.scissor)) {
+        sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE,
+            g->batch.scissor[0]*g->scale, g->batch.scissor[1]*g->scale,
+            (g->batch.scissor[2]+1)*g->scale - 1, (g->batch.scissor[3]+1)*g->scale - 1);
+        memcpy(g->state.scissor, g->batch.scissor, sizeof g->state.scissor);
+    }
+    if (!held || g->state.depth_func != g->batch.depth_func) {
+        sceGxmSetFrontDepthFunc(ctx, g->batch.depth_func);
+        g->state.depth_func = g->batch.depth_func;
+    }
+    if (!held || g->state.depth_write != g->batch.depth_write) {
+        sceGxmSetFrontDepthWriteEnable(ctx, g->batch.depth_write);
+        g->state.depth_write = g->batch.depth_write;
+    }
+    unsigned frag = g->batch.fragment;
+    if (!held || g->state.vs != 3) {
+        sceGxmSetVertexProgram(ctx, g->vs[3]);
+        g->state.vs = 3;
+        g->state.wvp_set = 0;
+    }
+    if (!held || g->state.fragment != frag) {
+        sceGxmSetFragmentProgram(ctx, g->fs[frag]);
+        g->state.fragment = frag;
+        g->state.pixels = 0;
+        g->state.batch_uniforms = 0;
+    }
+    g->state.held = 1;
+    int rc = 0;
+    if (!g->state.vertex_buffer) {
+        rc = sceGxmSetVertexUniformBuffer(ctx, 1, g->arena + INDEX_BYTES);
+        if (!rc) g->state.vertex_buffer = 1;
+    }
+    if (!rc && (!held || g->state.texels != g->batch.texels
+        || g->state.texture_width != g->batch.texture_width
+        || g->state.texture_height != g->batch.texture_height
+        || g->state.texture_wrap != g->batch.texture_wrap)) {
+        SceGxmTexture t;
+        uint32_t wrap = g->batch.texture_wrap;
+        rc = sceGxmTextureInitLinear(&t, (void *)g->batch.texels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+            g->batch.texture_width, g->batch.texture_height, 1);
+        if (!rc) rc = sceGxmTextureSetMinFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
+        if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
+        if (!rc) rc = sceGxmTextureSetUAddrMode(&t, wrap & 1 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
+        if (!rc) rc = sceGxmTextureSetVAddrMode(&t, wrap & 0x100 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
+        if (!rc) rc = sceGxmSetFragmentTexture(ctx, 0, &t);
+        if (!rc) {
+            g->state.texels = g->batch.texels;
+            g->state.texture_width = g->batch.texture_width;
+            g->state.texture_height = g->batch.texture_height;
+            g->state.texture_wrap = g->batch.texture_wrap;
+        }
+    }
+    if (!rc && !g->state.wvp_set) {
+        void *uniform;
+        rc = sceGxmReserveVertexDefaultUniformBuffer(ctx, &uniform);
+        if (!rc) rc = sceGxmSetUniformDataF(uniform, g->wvp[3], 0, 16, projection);
+        if (!rc) g->state.wvp_set = 1;
+    }
+    int same_u = g->state.batch_uniforms && g->state.batch_uniform_frag == frag
+        && memcmp(g->state.batch_size, g->batch.size_info, sizeof g->batch.size_info) == 0
+        && memcmp(g->state.batch_mode, g->batch.tex_mode, sizeof g->batch.tex_mode) == 0
+        && (frag == 19 || memcmp(g->state.batch_lod, g->batch.uv_lod, sizeof g->batch.uv_lod) == 0);
+    if (!rc && !same_u) {
+        void *f = NULL;
+        rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
+        if (!rc) {
+            if (frag == 19) {
+                rc = sceGxmSetUniformDataF(f, g->fast_lin_batched_params[0], 0, 4, g->batch.size_info);
+                if (!rc) rc = sceGxmSetUniformDataF(f, g->fast_lin_batched_params[1], 0, 4, g->batch.tex_mode);
+            } else {
+                unsigned wd = frag == 18;
+                rc = sceGxmSetUniformDataF(f, g->fast_batched_params[wd][0], 0, 4, g->batch.size_info);
+                if (!rc) rc = sceGxmSetUniformDataF(f, g->fast_batched_params[wd][1], 0, 4, g->batch.tex_mode);
+                if (!rc) rc = sceGxmSetUniformDataF(f, g->fast_batched_params[wd][2], 0, 4, g->batch.uv_lod);
+            }
+        }
+        if (!rc) {
+            memcpy(g->state.batch_size, g->batch.size_info, sizeof g->batch.size_info);
+            memcpy(g->state.batch_mode, g->batch.tex_mode, sizeof g->batch.tex_mode);
+            memcpy(g->state.batch_lod, g->batch.uv_lod, sizeof g->batch.uv_lod);
+            g->state.batch_uniform_frag = frag;
+            g->state.batch_uniforms = 1;
+            g->state.pixels = 0;
+        }
+    }
+    if (!rc) rc = sceGxmSetFragmentUniformBuffer(ctx, 2, pptr);
+    if (!rc) rc = sceGxmSetVertexStream(ctx, 0, vptr);
+    if (!rc) rc = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g->arena, count * 3u);
+    return rc;
+}
+
 static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     if (!g->open) {
         if (fence_out) *fence_out = g->sequence;
         return 0;
     }
+    int frc = flush_batch(g);
+    if (frc) return frc;
     if (g->seg_count == MAX_ARENA_SEGMENTS) {
         int wr = arena_wait_fence(g, g->segments[0].seq);
         if (wr) return wr;
@@ -425,10 +597,15 @@ static int end(GeGxm *g) {
     int waits = g->open || g->async_dirty || g->seg_count > 0;
     uint32_t from = waits && g->clock ? g->clock() : 0;
     if (g->open) {
+        rc = flush_batch(g);
         g->open = 0;
         SceGxmNotification notify = {.address = g->completion, .value = ++g->sequence};
-        rc = sceGxmEndScene(g->ctx, NULL, &notify);
-        if (!rc) rc = sceGxmNotificationWait(&notify);
+        int erc = sceGxmEndScene(g->ctx, NULL, &notify);
+        if (!rc) rc = erc;
+        if (!erc) {
+            int wrc = sceGxmNotificationWait(&notify);
+            if (!rc) rc = wrc;
+        }
         sceGxmFinish(g->ctx);
         *g->completion = g->sequence;
         recycle(g);
@@ -865,6 +1042,7 @@ static void forget(void *p, const GeSurface *what) {
     /* A scene still drawing into it would be drawing into another's pixels. */
     if (g->open && g->target.address == what->address && g->target.stride == what->stride
         && g->target.format == what->format) split(g);
+    else if (g->batch.count && g->open) flush_batch(g);
     if (same_buffer(&g->aside.of, what)) { g->aside.valid = 0; g->aside.full = 0; g->aside.cached_flush = 0; g->aside.cached_bands = 0; }
     surfaces_forget(&g->surfaces, what);
 }
@@ -1029,6 +1207,141 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         covered(vertices, count, r, part);
         join(g->aside.now, part);
     }
+    /* Try safe cross-PRIM batching for fast opaque non-feedback 3-vertex
+     * triangles. Checked before arena_alloc so flushing a previous batch never
+     * invalidates a newly allocated texture or drains mid-draw. */
+    unsigned fast_opaque_cached = 0;
+    unsigned fast_writes_depth = 0;
+    if (count == 3 && r->shader == 3 && !r->depth_fail && !r->source.address && r->texture
+        && !(g->aside.valid && same_buffer(&g->aside.of, &r->target))) {
+        fast_opaque_cached = is_fast_opaque(vertices, count, r) ? 2u : 1u;
+    }
+    if (fast_opaque_cached == 2u) {
+        fast_writes_depth = slopes(vertices, count, r);
+        unsigned writes_depth = fast_writes_depth;
+        unsigned is_lin = writes_depth && r->pixel[1][0] == 0.0f && r->pixel[1][3] == 1.0f
+            && r->pixel[0][3] != 0.0f && r->pixel[23][0] == 1.0f && r->pixel[23][1] == 1.0f && r->pixel[23][3] == 0.0f;
+#if !ENABLE_LIN_BATCH
+        if (!is_lin)
+#endif
+        {
+        unsigned bfrag = is_lin ? 19u : (writes_depth ? 18u : 17u);
+        unsigned bpvecs = is_lin ? 7u : 8u;
+        unsigned bdepth_func = r->depth_test ? depth[r->depth_func] : SCE_GXM_DEPTH_FUNC_ALWAYS;
+        unsigned bdepth_write = r->depth_write ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
+        unsigned btw = r->texture_width, bth = r->texture_height;
+        unsigned bnarrow = btw < 8;
+        uint32_t btex_size = (bnarrow ? 8 : btw) * bth * 4u;
+        unsigned btex_known = r->texture == g->last_texture
+            && r->texture_serial && r->texture_serial == g->last_serial && btex_size == g->texture_bytes;
+        unsigned btex_upload = !btex_known && (bnarrow || btex_size != g->texture_bytes
+            || memcmp(g->arena + g->texture_offset, r->texture, btex_size) != 0);
+        float bsize_w = r->texture_levels == 1 ? r->pixel[0][0] : (float)btw;
+        float bsize_h = r->texture_levels == 1 ? r->pixel[0][1] : (float)bth;
+        float bsize_info[4] = {bsize_w, bsize_h, r->pixel[0][2], r->pixel[0][3]};
+        float btex_mode[4];
+        if (is_lin) {
+            btex_mode[0] = 1.0f / bsize_w;
+            btex_mode[1] = 1.0f / bsize_h;
+            btex_mode[2] = r->pixel[1][2] * (1.0f / 256.0f);
+            btex_mode[3] = 0.0f;
+        } else {
+            memcpy(btex_mode, r->pixel[1], sizeof btex_mode);
+        }
+        const void *btexels = g->arena + g->texture_offset;
+
+        int can_append = g->batch.count > 0 && g->batch.count < BATCH_MAX_TRIS && !btex_upload
+            && g->batch.fragment == bfrag
+            && g->batch.depth_func == bdepth_func
+            && g->batch.depth_write == bdepth_write
+            && memcmp(g->batch.scissor, r->scissor, sizeof r->scissor) == 0
+            && g->batch.texels == btexels
+            && g->batch.texture_width == btw
+            && g->batch.texture_height == bth
+            && g->batch.texture_wrap == r->texture_wrap
+            && memcmp(g->batch.size_info, bsize_info, sizeof bsize_info) == 0
+            && memcmp(g->batch.tex_mode, btex_mode, sizeof btex_mode) == 0
+            && (bfrag == 19u || memcmp(g->batch.uv_lod, r->pixel[23], sizeof bsize_info) == 0);
+        if (can_append) {
+            uint32_t nc = g->batch.count + 1u;
+            uint32_t need = ((nc * 3u * (uint32_t)sizeof(Shaded) + 15u) & ~15u) + nc * bpvecs * 16u;
+            if (!arena_can_fit(g, need, 16)) {
+                int frc = flush_batch(g);
+                if (frc) return frc;
+                can_append = 0;
+            }
+        }
+        if (!can_append) {
+            int frc = flush_batch(g);
+            if (frc) return frc;
+            if (btex_upload) {
+                uint32_t toff = 0;
+                uint32_t tneed = (btex_size + 15u) & ~15u;
+                int a_rc = arena_alloc(g, tneed, 16, &toff);
+                if (a_rc > 0) {
+                    int brc = begin(g, &r->target);
+                    if (brc) return brc;
+                    a_rc = arena_alloc(g, tneed, 16, &toff);
+                }
+                if (a_rc != 0) return a_rc > 0 ? -6 : a_rc;
+                if (bnarrow) for (unsigned y = 0; y < bth; ++y)
+                    memcpy(g->arena + toff + y*32, (const uint32_t *)r->texture + y*btw, btw*4);
+                else memcpy(g->arena + toff, r->texture, btex_size);
+                g->texture_offset = toff;
+                g->texture_bytes = btex_size;
+                g->work.texture_bytes += btex_size;
+                btexels = g->arena + toff;
+            }
+            g->last_texture = r->texture;
+            g->last_serial = r->texture_serial;
+            uint32_t need1 = ((3u * (uint32_t)sizeof(Shaded) + 15u) & ~15u) + bpvecs * 16u;
+            if (arena_can_fit(g, need1, 16)) {
+                g->batch.fragment = bfrag;
+                g->batch.plane_vecs = bpvecs;
+                g->batch.depth_func = bdepth_func;
+                g->batch.depth_write = bdepth_write;
+                memcpy(g->batch.scissor, r->scissor, sizeof r->scissor);
+                g->batch.texels = btexels;
+                g->batch.texture_width = btw;
+                g->batch.texture_height = bth;
+                g->batch.texture_wrap = r->texture_wrap;
+                memcpy(g->batch.size_info, bsize_info, sizeof bsize_info);
+                memcpy(g->batch.tex_mode, btex_mode, sizeof btex_mode);
+                memcpy(g->batch.uv_lod, r->pixel[23], sizeof bsize_info);
+                can_append = 1;
+            }
+        }
+        if (can_append) {
+            uint32_t idx = g->batch.count++;
+            float fidx = is_lin ? (float)(idx * 7u) : (float)idx;
+            Shaded *dst = &g->batch.verts[idx * 3u];
+            for (unsigned i = 0; i < 3; ++i) {
+                const GeVertex *v = vertices + i;
+                dst[i] = (Shaded){v->x, v->y, v->z, v->w, v->u, v->v, v->rgba, fidx, v->q, v->specular};
+            }
+            float (*pl)[4] = &g->batch.planes[idx * bpvecs];
+            memcpy(pl[0], r->pixel[19], 16);
+            memcpy(pl[1], r->pixel[20], 16);
+            memcpy(pl[2], r->pixel[21], 16);
+            memcpy(pl[3], r->pixel[22], 16);
+            if (is_lin) {
+                pl[4][0] = r->pixel[27][0]; pl[4][1] = r->pixel[27][1]; pl[4][2] = r->pixel[27][2]; pl[4][3] = r->pixel[25][0];
+                pl[5][0] = r->pixel[28][0]; pl[5][1] = r->pixel[28][1]; pl[5][2] = r->pixel[28][2]; pl[5][3] = r->pixel[25][1];
+                pl[6][0] = r->pixel[25][2]; pl[6][1] = r->pixel[26][0]; pl[6][2] = r->pixel[26][1]; pl[6][3] = r->pixel[26][2];
+            } else {
+                memcpy(pl[4], r->pixel[27], 16);
+                memcpy(pl[5], r->pixel[28], 16);
+                memcpy(pl[6], r->pixel[25], 16);
+                memcpy(pl[7], r->pixel[26], 16);
+            }
+            return 0;
+        }
+        }
+    }
+    if (g->batch.count) {
+        int frc = flush_batch(g);
+        if (frc) return frc;
+    }
     /* Reserve vertices and (if needed) texture atomically AFTER any copy_aside
      * scene break so splitting the scene on arena overflow cannot invalidate
      * voff or leave the draw half-committed. */
@@ -1065,9 +1378,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
      * fragment program measures its texels with. Texture coordinates reach
      * it already divided by the texture's size, so they do not change. */
     unsigned feedback = r->source.address ? g->scale : 0;
-    if (advanced || planes) {
-        typedef struct { float x,y,z,w,u,v; uint32_t color; float fog, q; uint32_t specular; } Shaded;
-        _Static_assert(sizeof(Shaded)==sizeof(GeVertex),"vertex stride");
+    if (advanced || (planes && r->shader != 3)) {
         for (unsigned i=0;i<count;i++) {
             const GeVertex *v=vertices+i;
             uint32_t color=r->shader!=3 && (r->texture_func&7)==3 ? 0xffffffffu : v->rgba;
@@ -1079,8 +1390,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (planes) fragment=6;
     unsigned fast_opaque = 0;
     if (r->shader==3) {
-        unsigned writes_depth=slopes(vertices, count, r);
-        fast_opaque = is_fast_opaque(vertices, count, r);
+        unsigned writes_depth = (fast_opaque_cached == 2u) ? fast_writes_depth : (unsigned)slopes(vertices, count, r);
+        fast_opaque = fast_opaque_cached ? (fast_opaque_cached == 2u) : is_fast_opaque(vertices, count, r);
         if (fast_opaque) {
             if (writes_depth && !r->source.address && r->pixel[1][0] == 0.0f && r->pixel[1][3] == 1.0f
                 && r->pixel[0][3] != 0.0f && r->pixel[23][0] == 1.0f && r->pixel[23][1] == 1.0f && r->pixel[23][3] == 0.0f) {
@@ -1115,6 +1426,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (!held || g->state.vs != vs) {
         sceGxmSetVertexProgram(ctx, g->vs[vs]);
         g->state.vs = vs;
+        g->state.wvp_set = 0;
     }
     if (!held || g->state.fragment != fragment) {
         sceGxmSetFragmentProgram(ctx, g->fs[fragment]);
@@ -1122,6 +1434,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         /* The uniforms reserved for a program go with it: a console refuses
          * the next draw that counts on them, which Vita3K does not. */
         g->state.pixels = 0;
+        g->state.batch_uniforms = 0;
     }
     g->state.held = 1;
     if (fragment==6) {
@@ -1246,10 +1559,14 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         } else if (!rc && !depth_load) rc = sceGxmSetUniformDataF(f, g->tint, 0, 4, white);
         if (rc) return rc;
     }
-    void *uniform;
-    int rc = sceGxmReserveVertexDefaultUniformBuffer(ctx, &uniform);
-    if (!rc) rc = sceGxmSetUniformDataF(uniform, g->wvp[vs], 0, 16, projection);
-    if (rc) return rc;
+    int rc = 0;
+    if (!g->state.wvp_set) {
+        void *uniform;
+        rc = sceGxmReserveVertexDefaultUniformBuffer(ctx, &uniform);
+        if (!rc) rc = sceGxmSetUniformDataF(uniform, g->wvp[vs], 0, 16, projection);
+        if (!rc) g->state.wvp_set = 1;
+        if (rc) return rc;
+    }
     if (generic) {
         unsigned factor = feedback ? feedback : 1;
         float size_w = (feedback || (textured && r->texture_levels == 1) ? r->pixel[0][0] : textured ? r->texture_width : 8) * factor;
@@ -1258,8 +1575,21 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             float size_info[4] = {size_w, size_h, r->pixel[0][2], r->pixel[0][3]};
             int rc = f ? 0 : sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
             if (fragment == 16) {
-                for (unsigned i = 0; i < 10 && !rc; ++i)
-                    rc = sceGxmSetUniformDataF(f, g->fast_lin_params[i], 0, 4, i == 0 ? size_info : r->pixel[fast_lin_index[i]]);
+                if (size_w != g->last_size_w || size_h != g->last_size_h) {
+                    g->last_size_w = size_w; g->last_size_h = size_h;
+                    g->inv_size_w = 1.0f / size_w; g->inv_size_h = 1.0f / size_h;
+                }
+                float u_tri[9][4];
+                u_tri[0][0] = size_w; u_tri[0][1] = size_h; u_tri[0][2] = r->pixel[0][2]; u_tri[0][3] = r->pixel[0][3];
+                u_tri[1][0] = g->inv_size_w; u_tri[1][1] = g->inv_size_h; u_tri[1][2] = r->pixel[1][2] * (1.0f / 256.0f); u_tri[1][3] = 0.0f;
+                memcpy(u_tri[2], r->pixel[19], 16);
+                memcpy(u_tri[3], r->pixel[20], 16);
+                memcpy(u_tri[4], r->pixel[21], 16);
+                memcpy(u_tri[5], r->pixel[22], 16);
+                u_tri[6][0] = r->pixel[27][0]; u_tri[6][1] = r->pixel[27][1]; u_tri[6][2] = r->pixel[27][2]; u_tri[6][3] = r->pixel[25][0];
+                u_tri[7][0] = r->pixel[28][0]; u_tri[7][1] = r->pixel[28][1]; u_tri[7][2] = r->pixel[28][2]; u_tri[7][3] = r->pixel[25][1];
+                u_tri[8][0] = r->pixel[25][2]; u_tri[8][1] = r->pixel[26][0]; u_tri[8][2] = r->pixel[26][1]; u_tri[8][3] = r->pixel[26][2];
+                if (!rc) rc = sceGxmSetUniformDataF(f, g->fast_lin_u_tri, 0, 36, &u_tri[0][0]);
             } else {
                 unsigned wd = fragment == 15;
                 unsigned n = wd ? 11u : 9u;
@@ -1295,6 +1625,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     }
     rc = sceGxmSetVertexStream(ctx, 0, start);
     if (rc) return rc;
+    ++g->work.submits;
     return sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g->arena, count);
 }
 

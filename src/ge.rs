@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg_attr(target_os = "vita", no_std)]
+#![feature(portable_simd)]
 
 mod geclip;
 mod gelight;
+mod gesimd;
 mod vram;
 mod list;
 
@@ -102,6 +104,10 @@ struct Textures {
     raw: *mut u8,
     raw_capacity: usize,
     cache: [TextureCacheLine;64],
+    /// Which address each line holds, or `NO_LINE`, and when it was last
+    /// used: apart from the bytes, as every read searches them.
+    lines: [u32;64],
+    used: [u32;64],
     tick: u32,
     /// Counts decodes, so a backend can tell new texels at one address from
     /// the same ones it already holds.
@@ -129,21 +135,23 @@ impl Decoded {
     }
 }
 #[derive(Clone,Copy)]
-struct TextureCacheLine { address:u32, stamp:u32, valid:u128, bytes:[u8;128] }
-impl TextureCacheLine { const EMPTY:Self=Self{address:u32::MAX,stamp:0,valid:0,bytes:[0;128]}; }
+struct TextureCacheLine { valid:u128, bytes:[u8;128] }
+impl TextureCacheLine { const EMPTY:Self=Self{valid:0,bytes:[0;128]}; }
+/// No address: a line that holds nothing.
+const NO_LINE:u32=u32::MAX;
 impl Textures {
     const fn new() -> Self { Self { primitive: 0, flush: 1, palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
-        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],tick:0,serial:0,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0) } }
+        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],lines:[NO_LINE;64],used:[0;64],tick:0,serial:0,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0) } }
 
-    fn flush(&mut self) { self.cache.fill(TextureCacheLine::EMPTY); self.tick=0; self.last=None; self.flush=self.flush.wrapping_add(1).max(1); }
+    fn flush(&mut self) { self.lines.fill(NO_LINE); self.used.fill(0); self.tick=0; self.last=None; self.flush=self.flush.wrapping_add(1).max(1); }
     /// Drops cached texture lines overlapping physical VRAM `[lo, hi)` so a
     /// self-aliasing draw re-decodes freshly written target bytes.
     fn invalidate_range(&mut self, lo: u32, hi: u32) {
         self.last = None;
-        for line in &mut self.cache {
-            if line.address != u32::MAX && line.address & 0x3f80_0000 == 0x0400_0000 {
-                let off = line.address & (vram::VRAM - 1);
-                if off < hi && off + 128 > lo { *line = TextureCacheLine::EMPTY; }
+        for (line, used) in self.lines.iter_mut().zip(&mut self.used) {
+            if *line != NO_LINE && *line & 0x3f80_0000 == 0x0400_0000 {
+                let off = *line & (vram::VRAM - 1);
+                if off < hi && off + 128 > lo { (*line, *used) = (NO_LINE, 0); }
             }
         }
     }
@@ -158,14 +166,19 @@ impl Textures {
             let n=(128-from).min(bytes.len()-i);
             // The line for this address, or else the one unused for longest;
             // an empty one has never been used.
-            let slot=self.cache.iter().position(|line|line.address==base).unwrap_or_else(|| {
-                let slot=self.cache.iter().enumerate().min_by_key(|(_,line)|(line.address!=u32::MAX,line.stamp)).map_or(0,|(i,_)|i);
-                let line=&mut self.cache[slot];
-                *line=TextureCacheLine::EMPTY; line.address=base;
+            let slot=self.lines.iter().position(|&line|line==base).unwrap_or_else(|| {
+                let slot=self.lines.iter().position(|&line|line==NO_LINE).unwrap_or_else(|| {
+                    let mut oldest=0;
+                    for i in 1..64 { if self.used[i]<self.used[oldest] { oldest=i; } }
+                    oldest
+                });
+                self.lines[slot]=base;
+                self.cache[slot].valid=0;
                 slot
             });
             self.tick=self.tick.wrapping_add(1);
-            let line=&mut self.cache[slot]; line.stamp=self.tick;
+            self.used[slot]=self.tick;
+            let line=&mut self.cache[slot];
             let wanted=(!0u128>>(128-n))<<from;
             let held=line.valid&wanted;
             if held==0 { line.bytes[from..from+n].copy_from_slice(&bytes[i..i+n]); }
@@ -187,7 +200,16 @@ impl Textures {
 
     /// Reads the guest texture, with every mip level the GE could select, laid
     /// out as GXM wants them. Returns its size, the level count and the pixels.
-    fn decode(&mut self, ge: &GeState, vram: &mut Vram, host: &Host) -> Result<(u32,u32,u32,*const u8),i32> {
+    fn decode(&mut self, ge: &GeState, vram: &mut Vram, host: &Host, texture_dirty: bool) -> Result<(u32,u32,u32,*const u8),i32> {
+        if !texture_dirty {
+            if let Some(last) = &self.last {
+                let (sources, count) = &last.sources;
+                if last.primitive == self.primitive || !sources[..*count].iter().any(|&(at,len)| vram.newer(at,len)) {
+                    (self.declared,self.sizes) = (last.declared,last.sizes);
+                    return Ok(last.result);
+                }
+            }
+        }
         let registers = Decoded::registers(ge);
         if let Some(last) = &self.last {
             let (sources, count) = &last.sources;
@@ -374,7 +396,55 @@ impl Textures {
 impl Drop for Textures {
     fn drop(&mut self) { unsafe { free(self.pixels.cast()); free(self.raw.cast()); } }
 }
+const ZERO_VERTEX: Vertex = Vertex { x: 0.0, y: 0.0, z: 0.0, rgba: 0, u: 0.0, v: 0.0, w: 0.0, fog: 0.0, q: 0.0, specular: 0 };
+const ZERO_CORNER: geclip::Corner = geclip::Corner {
+    v: ClipVertex { x: 0.0, y: 0.0, z: 0.0, w: 0.0, u: 0.0, v: 0.0, color: 0, fog: 0.0 },
+    q: 0.0,
+    specular: 0,
+};
+
+/// A vertex as a primitive uses it: on the screen, before the viewport, the
+/// GE's reciprocal of its w, the planes it is past (`Corner::outside`) and
+/// whether it is in the GE's screen range.
+#[derive(Clone, Copy)]
+struct Node { v: Vertex, c: geclip::Corner, r: f32, outside: u32, in_range: bool }
+impl Node { const ZERO: Self = Self { v: ZERO_VERTEX, c: ZERO_CORNER, r: 0.0, outside: 0, in_range: false }; }
+
+/// The first words of a vertex.
+#[inline(always)]
+fn words<const N: usize>(s: &[u8]) -> Option<[u32; N]> {
+    s.as_chunks::<4>().0.first_chunk::<N>().map(|words| words.map(u32::from_le_bytes))
+}
+
+/// Whether two vertices hold the same bytes.
+#[inline(always)]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let (a, a_rest) = a.as_chunks::<4>();
+    let (b, b_rest) = b.as_chunks::<4>();
+    a.iter().zip(b).all(|(a, b)| u32::from_ne_bytes(*a) == u32::from_ne_bytes(*b)) && a_rest.iter().eq(b_rest)
+}
+
+struct Scratch {
+    batch: [Vertex; 192],
+    batch_r: [f32; 192],
+    vcache_keys: [u32; 64],
+    vcache_vals: [Node; 64],
+    nodes: [Node; 6],
+}
+impl Scratch {
+    const fn new() -> Self {
+        Self {
+            batch: [ZERO_VERTEX; 192],
+            batch_r: [0.0; 192],
+            vcache_keys: [u32::MAX; 64],
+            vcache_vals: [Node::ZERO; 64],
+            nodes: [Node::ZERO; 6],
+        }
+    }
+}
+
 pub struct Ge { state: GeState, list: List, active: bool, fault: u32, stage: u32, textures: Textures, kept: Kept, vram: Vram, carried: Carried,
+    scratch: Scratch,
     /// Whether the last bounding box was on the screen, which a jump asks.
     on_screen: bool,
     /// States put aside (`ge_save_state`).
@@ -393,7 +463,7 @@ pub extern "C" fn ge_create() -> *mut Ge {
 }
 impl Ge {
     const fn new() -> Self {
-        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, on_screen: false, saved: [const { GeState::new() };SAVED] }
+        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, scratch: Scratch::new(), on_screen: false, saved: [const { GeState::new() };SAVED] }
     }
 }
 #[no_mangle]
@@ -605,9 +675,13 @@ impl Side {
 
 struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, host: Host, vram: &'a mut Vram, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
     kept: &'a mut Kept, carried: &'a mut Carried,
+    scratch: &'a mut Scratch,
     /// Whether the normals drawn now are a patch's own.
     generated_normals: bool,
-    on_screen: bool }
+    on_screen: bool,
+    /// Cached `view * projection` (invalidated on opcodes 0x3c..=0x3f).
+    /// Whether any texture/CLUT/transfer register changed since last decode.
+    texture_dirty: bool }
 
 /// What one draw of a list leaves for a later one, which a stall or a spent
 /// budget between them must not lose.
@@ -817,10 +891,12 @@ impl Visitor<'_> {
     /// primitive, with the state its first command asked for (ppsspp-ref
     /// GPUCommon::FlushImm).
     fn flush_immediate(&mut self, ge: &GeState, mem: &mut impl PspMemory) -> Result<(),i32> {
-        let (held, count, kind, flags) = self.kept.immediate;
+        let (_, count, kind, flags) = self.kept.immediate;
         self.kept.immediate.1 = 0;
         self.kept.immediate.2 = 8;
+        // Every primitive comes here, and nearly none has vertices waiting.
         if count == 0 || kind >= 8 { return Ok(()) }
+        let held = self.kept.immediate.0;
         let needed = (flags & 0x0020_0000 != 0) == ge.is_texture_enabled()
             && (flags & 0x0004_0000 != 0) == (ge.used(0x50) != 0)
             && (flags & 0x0008_0000 != 0) == (ge.used(0x1d) != 0)
@@ -846,24 +922,26 @@ impl Visitor<'_> {
     /// What a command does beside setting its register.
     fn command(&mut self, c: Command, ge: &GeState, mem: &mut impl PspMemory) {
         self.stage.set(0);
-        self.error = if !check(c) { -2 } else if c.opcode() == op::PRIM {
+        let opcode = c.opcode();
+        if matches!(opcode, 0xa0..=0xc8 | 0xcb | 0xea) { self.texture_dirty = true; }
+        self.error = if !check(c) { -2 } else if opcode == op::PRIM {
             self.primitive(c.data(), ge, mem).unwrap_or_else(|e| e)
-        } else if matches!(c.opcode(),op::BEZIER|op::SPLINE) {
+        } else if matches!(opcode,op::BEZIER|op::SPLINE) {
             self.curve(c,ge,mem).err().unwrap_or(0)
-        } else if c.opcode() == 0xc4 {
+        } else if opcode == 0xc4 {
             let blocks = if c.data()&127==64 {64} else {c.data()&63};
             self.vram.clean(&self.host,ge.clut_address(),blocks*32).err()
                 .unwrap_or_else(|| self.textures.load(ge,c.data(),mem))
-        } else if c.opcode()==0xf7 {
+        } else if opcode==0xf7 {
             self.vertex_register(c.0, ge, mem).err().unwrap_or(0)
-        } else if c.opcode()==0xcb {
+        } else if opcode==0xcb {
             self.textures.flush(); 0
-        } else if c.opcode() == op::TRANSFER_START {
+        } else if opcode == op::TRANSFER_START {
             self.transfer(c.data(), ge).err().unwrap_or(0)
-        } else if c.opcode() == 0x07 {
+        } else if opcode == 0x07 {
             self.on_screen = self.bounding_box(c.data() & 0xffff, ge, mem);
             0
-        } else if c.opcode() == op::FINISH {
+        } else if opcode == op::FINISH {
             self.flush_immediate(ge, mem).err().unwrap_or(0)
         } else { 0 };
         if self.error != 0 { self.fault = c.0; }
@@ -1384,9 +1462,7 @@ impl Visitor<'_> {
         }
         let channel = |shift: u32| if (mask >> shift) & 255 == 0 { 1.0 } else { 0.0 };
         let lighting = if !through { gelight::Lights::of(ge, f.has_color(), texgen==2) } else { None };
-        let transform = if through { None } else {
-            Some(nativeres_core::transform::Transform::new(ge, f))
-        };
+        let transformed = !through;
         // A second colour of LIGHTMODE 1, which the native-color shader adds
         // once the texture has been applied. A clear has none.
         let second = !clear && ge.used(0x17)!=0 && lighting.as_ref().is_some_and(|l| l.separate_specular);
@@ -1405,34 +1481,61 @@ impl Visitor<'_> {
         let depth_range = !through && (minz > 0 || maxz < 65535);
         let generic = generic || second || cut || (3..=5).contains(&prim) && ((!clear && deep) || depth_range);
         let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
-        let matrix=transform.as_ref().map(|_| {
-            let m=&ge.matrices;
-            let rows=|a:&[f32;12]| core::array::from_fn(|r| core::array::from_fn(|c|a[c*3+r]));
-            let projection=core::array::from_fn(|r|core::array::from_fn(|c|m.projection[c*4+r]));
-            let combined=ge_math::combined(&rows(&m.world),&rows(&m.view),&projection);
-            let view_z=if fog {
-                let identity=core::array::from_fn(|r| core::array::from_fn(|c| if r==c {1.0} else {0.0}));
-                Some(ge_math::combined(&rows(&m.world),&rows(&m.view),&identity))
-            } else {None};
-            (combined,view_z)
-        });
+        let matrix = if transformed {
+            let m = &ge.matrices;
+            let (combined, view_world) = transform_matrices(&m.world, &m.view, &m.projection);
+            let unpacked_combined = gesimd::Matrix::of(&combined);
+            let view_z = if fog {
+                Some(view_world)
+            } else { None };
+            Some((combined, unpacked_combined, view_z))
+        } else { None };
         let vp_scale = [0u8, 1, 2].map(|a| nativeres_core::ge_state::float24(ge.used(0x42 + a)));
         let vp_center = [0u8, 1, 2].map(|a| nativeres_core::ge_state::float24(ge.used(0x45 + a)));
         let vp_off = [ge.used(0x4c) as f32, ge.used(0x4d) as f32];
+        let vp_lanes = gesimd::Viewport::of(vp_scale, vp_center);
         let depth_clip_off = ge.used(0x1c) == 0;
         let uv_scale = [0u8, 1].map(|a| nativeres_core::ge_state::float24(ge.used(0x48 + a)));
         let uv_off = [0u8, 1].map(|a| nativeres_core::ge_state::float24(ge.used(0x4a + a)));
         let uv_identity = uv_scale[0] == 1.0 && uv_scale[1] == 1.0 && uv_off[0] == 0.0 && uv_off[1] == 0.0;
-        let screen=|c:&ClipVertex| -> Vertex {
-            let component=|coord,axis:usize| ge_math::viewport(coord,c.w,vp_scale[axis],vp_center[axis]).filter(|v| v.is_finite());
-            let xy=|coord,axis:usize| component(coord,axis).map(|v| (ge_math::floor(v*16.0)-vp_off[axis])/16.0);
-            // Where the viewport gives no number the vertex is on no screen.
-            let (Some(x),Some(y),Some(z))=(xy(c.x,0),xy(c.y,1),component(c.z,2)) else {
-                return Vertex { z:-1.0, ..Vertex::default() };
+        let lit_enabled = ge.used(0x17) != 0;
+        let clip_enabled = ge.used(0x1c) != 0;
+        let cull_enabled = !clear && ge.used(0x1d) != 0;
+        let cull_ccw = ge.used(0x9b) != 0;
+        let shade_smooth = ge.used(0x50) != 0;
+        let mat_color = ge.material_color();
+        let fog_end = if fog { nativeres_core::ge_state::float24(ge.used(0xcd)) } else { 0.0 };
+        let fog_slope = if fog { nativeres_core::ge_state::float24(ge.used(0xce)) } else { 0.0 };
+        let texgen_src = (ge.used(0xc0) >> 8) & 3;
+        let texgen_which = ge.used(0xc1);
+        let tex_filter_mip = (ge.used(0xc6) & 2 != 0) as u32 as f32;
+        let tex_wrap_reg = ge.used(0xc7);
+        let dither_enabled = ge.used(0x20) != 0;
+        let screen_r = |c: &ClipVertex| -> (Vertex, f32) {
+            let w24 = ge_math::truncate24(c.w);
+            if !w24.is_finite() || w24.abs() < f32::MIN_POSITIVE || ((w24.to_bits() >> 23) & 0xff) >= 253 {
+                return (Vertex { z: -1.0, ..Vertex::default() }, 0.0);
+            }
+            let r = recip_fast(w24);
+            let component = |coord: f32, axis: usize| {
+                if !coord.is_finite() { return None; }
+                let ndc = product_to_f24_fast(ge_math::truncate24(coord), r);
+                let v = ge_math::add(product_to_f24_fast(ndc, vp_scale[axis]), vp_center[axis]);
+                v.is_finite().then_some(v)
             };
-            Vertex {x,y,z:if depth_clip_off && !(0.0..65536.0).contains(&z) {-1.0} else {z.clamp(0.0,65535.0) as u32 as f32/DEPTHS},
-                rgba:c.color,u:c.u,v:c.v,w:c.w,fog:c.fog,q:1.0,specular:0}
+            let lanes = vp_lanes.as_ref().and_then(|viewport| viewport.screen([c.x, c.y, c.z], r));
+            let [vx, vy, vz] = if let Some(at) = lanes { at } else {
+                let (Some(vx), Some(vy), Some(vz)) = (component(c.x, 0), component(c.y, 1), component(c.z, 2)) else {
+                    return (Vertex { z: -1.0, ..Vertex::default() }, 0.0);
+                };
+                [vx, vy, vz]
+            };
+            let x = (ge_math::floor(vx * 16.0) - vp_off[0]) / 16.0;
+            let y = (ge_math::floor(vy * 16.0) - vp_off[1]) / 16.0;
+            let z = if depth_clip_off && !(0.0..65536.0).contains(&vz) { -1.0 } else { vz.clamp(0.0, 65535.0) as u32 as f32 / DEPTHS };
+            (Vertex { x, y, z, rgba: c.color, u: c.u, v: c.v, w: c.w, fog: c.fog, q: 1.0, specular: 0 }, r)
         };
+        let screen = |c: &ClipVertex| -> Vertex { screen_r(c).0 };
         // The buffer this draw samples, if it samples one the list has drawn
         // into; its size is what the buffer holds rather than what the
         // texture declares, so the coordinates below are normalized by it.
@@ -1507,9 +1610,11 @@ impl Visitor<'_> {
             raster.pixel[7] = packed(mask);
             raster.pixel[7][3]=if write_alpha {0.0} else {255.0};
             if shader_stencil.is_some() || partial_clear { raster.pixel[7][3]=alpha_mask as f32; }
-            for row in 0..4 {
-                let v=ge.used(0xe2+row as u8);
-                raster.pixel[8+row] = core::array::from_fn(|i| ((((v>>(4*i))&15) as i32 ^ 8)-8) as f32);
+            if dither_enabled {
+                for row in 0..4 {
+                    let v=ge.used(0xe2+row as u8);
+                    raster.pixel[8+row] = core::array::from_fn(|i| ((((v>>(4*i))&15) as i32 ^ 8)-8) as f32);
+                }
             }
             let logic=if !clear && ge.used(0x28)!=0 {ge.used(0xe6) as i32} else {-1};
             raster.pixel[12] = [(ge.used(0x20)!=0) as u32 as f32,0.5,logic as f32,
@@ -1565,11 +1670,13 @@ impl Visitor<'_> {
                 } else { None }
             } else { None }
         } else { None };
+        let texture_dirty = core::cell::Cell::new(self.texture_dirty);
         let invalidate_next = core::cell::Cell::new(None::<(u32, u32)>);
         let (vram, host, textures) = (&mut *self.vram, self.host, &mut *self.textures);
-        let mut submit = |v: &[Vertex], sprite: Option<([[f32;4];6],f32)>| -> Result<(), i32> {
+        let mut submit = |v: &[Vertex], rs: &[f32], sprite: Option<([[f32;4];6],f32)>| -> Result<(), i32> {
             if let Some((lo, hi)) = invalidate_next.take() {
                 textures.invalidate_range(lo, hi);
+                texture_dirty.set(true);
             }
             let mut reach = [f32::MAX,f32::MAX,f32::MIN,f32::MIN];
             for v in v {
@@ -1581,7 +1688,7 @@ impl Visitor<'_> {
             // Past the buffer's last row or column the texture goes on with
             // whatever memory holds there, another buffer included.
             let frame_source = frame_source.filter(|&(_,_,_,w,h)| {
-                let wrap = ge.used(0xc7);
+                let wrap = tex_wrap_reg;
                 let past = |size: u32, held: u32, clamped: bool, of: &dyn Fn(&Vertex)->f32| held < size && {
                     let (low,high) = v.iter().map(of).fold((f32::MAX,f32::MIN),|(l,h),t| (l.min(t),h.max(t)));
                     high*size as f32 > held as f32 || !clamped && low < 0.0
@@ -1609,7 +1716,8 @@ impl Visitor<'_> {
                         raster.source=Surface::default();
                         raster.texture_flush=0;
                         (raster.texture_width,raster.texture_height,levels,raster.texture) =
-                            textures.decode(ge,vram,&host)?;
+                            textures.decode(ge,vram,&host,texture_dirty.get())?;
+                        texture_dirty.set(false);
                         raster.texture_levels=levels;
                         raster.texture_serial=textures.serial;
                         raster.pixel[29]=textures.sizes;
@@ -1676,7 +1784,7 @@ impl Visitor<'_> {
                         _ => return (whole,if level_offset>0 {f32::MAX} else {0.0}),
                     };
                     if levels<=1 || parts[4][3]==0.0 { return (whole,minified_below(base)); }
-                    ([base as f32,th as f32,((levels-1)*16) as f32,(ge.used(0xc6)&2!=0) as u32 as f32],0.0)
+                    ([base as f32,th as f32,((levels-1)*16) as f32,tex_filter_mip],0.0)
                 };
                 raster.pixel[30..33].copy_from_slice(&NO_EDGES);
                 if let Some((parts,gradient))=sprite {
@@ -1691,25 +1799,41 @@ impl Visitor<'_> {
                 }
                 stage.set(5);
                 let skip_edges = through || (raster.texture_levels <= 1 && (raster.filter & 1) == ((raster.filter >> 8) & 1));
-                for tri in v.chunks_exact(3) {
+                let need_lod = !(raster.texture_levels <= 1 && (raster.filter & 1) == ((raster.filter >> 8) & 1));
+                let need_gradient = need_lod && level_mode == 0;
+                let write_edges = !skip_edges && level_mode != 1 && level_mode != 3;
+                for (ti, tri) in v.chunks_exact(3).enumerate() {
                     let setup = TriSetup::of(tri);
-                    let (mut parts,gradient)=tri_uv_planes_with(&setup,tri,tw,th,through).unwrap_or(([[0.0;4];6],0.0));
+                    let tri_r = if rs.len() >= (ti + 1) * 3 { Some([rs[ti * 3], rs[ti * 3 + 1], rs[ti * 3 + 2]]) } else { None };
+                    let (mut parts,gradient)=tri_uv_planes_with_r(&setup,tri,tri_r,tw,th,through,need_gradient).unwrap_or(([[0.0;4];6],0.0));
                     if skip_edges { parts[5][3] = 0.0; }
-                    let (parts,scale)=over_q(parts,through);
+                    let (parts, lod_val, min_below) = if !need_lod {
+                        let mut p = parts;
+                        if !through && p[4][3] != 0.0 {
+                            p[0][3] /= p[4][3];
+                            p[2][3] /= p[4][3];
+                        }
+                        (p, whole, 0.0)
+                    } else {
+                        let (p, scale) = over_q(parts, through);
+                        let (lv, mb) = lod(&p, gradient, scale);
+                        (p, lv, mb)
+                    };
                     raster.pixel[1][3]=flag(&parts);
                     raster.pixel[19..23].copy_from_slice(&parts[..4]);
                     raster.pixel[27..29].copy_from_slice(&parts[4..]);
-                    (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient,scale);
+                    (raster.pixel[23],raster.pixel[2][3])=(lod_val,min_below);
                     [raster.pixel[25],raster.pixel[26]]=depth_plane_with(&setup,tri);
                     // Only a level that follows q asks which pixel it is of.
-                    let edges=if skip_edges || level_mode==1 || level_mode==3 {NO_EDGES} else {edge_functions(tri)};
-                    raster.pixel[30..33].copy_from_slice(&edges);
+                    if write_edges {
+                        raster.pixel[30..33].copy_from_slice(&edge_functions(tri));
+                    }
                     let code=(self.draw)(self.user,tri.as_ptr(),3,&raster);
                     if code!=0 { return Err(if code<0 {code} else {-5}); }
                 }
                 return Ok(());
             }
-            if !generic && !textured && !read && prim>=3 && prim<=5 && (fog || ge.used(0x50)==1) {
+            if !generic && !textured && !read && prim>=3 && prim<=5 && (fog || shade_smooth) {
                 for tri in v.chunks_exact(3) {
                     if !fog && tri[0].rgba==tri[1].rgba && tri[0].rgba==tri[2].rgba {
                         raster.shader=0;
@@ -1740,219 +1864,332 @@ impl Visitor<'_> {
             Ok(())
         };
         stage.set(2);
+        // Fast bulk vertex buffer pointer when unmorphed, non-indexed/bounded
+        // and word-aligned, avoiding per-vertex FFI read_words calls.
+        let v_layout = ge.vertex_layout();
+        let v_stride = v_layout.size as usize;
+        let bulk_vbuf: Option<&[u8]> = if given.is_none()
+            && f.morph_count() == 1
+            && f.index_format() == IndexFormat::None
+            && !f.has_weights()
+            && v_stride > 0
+            && ge.vertex_address & 3 == 0
+        {
+            let total = (count as usize).checked_mul(v_stride).unwrap_or(0);
+            let phys = physical(ge.vertex_address);
+            if total > 0 && (phys as usize).checked_add(total).is_some_and(|e| e <= 0x1000_0000) {
+                let p = (self.read)(self.user, phys, total as u32);
+                if !p.is_null() { Some(unsafe { slice::from_raw_parts(p, total) }) } else { None }
+            } else { None }
+        } else { None };
+        let fast_vtype = if given.is_none() && f.morph_count() == 1 && !f.has_weights() { f.0 & 0x00ff_e7ff } else { u32::MAX };
+        let v_pos_scale = f.position_scale();
+        let v_uv_scale = f.texcoord_scale();
+        let has_tc = f.has_texcoords();
+        let has_col = f.has_color();
+        let has_nor = f.has_normals();
         let carried = *self.carried;
         let latest = core::cell::Cell::new(carried);
         let generated_normals = self.generated_normals;
-        let get = |mem: &mut _, i: u32| -> Result<(Vertex,geclip::Corner), i32> {
+        let viewport = near_cut::Viewport {
+            centre: [vp_center[0], vp_center[1]],
+            scale: [vp_scale[0], vp_scale[1]],
+        };
+        let get_into = |mem: &mut _, i: u32, out: &mut Node| -> Result<(), i32> {
             if let Some(vertices) = given {
                 let v = *vertices.get(i as usize).ok_or(-3)?;
-                return Ok((Vertex {
+                *out = Node { v: Vertex {
                     u: if textured { v.u/tw as f32 } else { v.u },
-                    v: if textured { v.v/th as f32 } else { v.v }, q:1.0, ..v }, geclip::Corner::default()));
+                    v: if textured { v.v/th as f32 } else { v.v }, q:1.0, ..v }, r: 1.0, ..Node::ZERO };
+                return Ok(());
             }
-            let raw = fetch(ge, mem, f, i, &morph_weights, weight_count)?;
-            let color = raw.color.unwrap_or(ge.material_color());
+            let raw = if let Some(buf) = bulk_vbuf {
+                let off = (i as usize) * v_stride;
+                let s = &buf[off..off + v_stride];
+                match fast_vtype {
+                    // TEX_32F | COL_8888 | POS_32F (3D, 24 bytes) — used by cubes & many 3D meshes.
+                    0x0000_019f => {
+                        let [u, v, color, x, y, z] = words(s).ok_or(-3)?;
+                        Fetched { texcoord: [u, v].map(f32::from_bits), color: Some(color),
+                            position: [x, y, z].map(f32::from_bits), normal: None }
+                    }
+                    // TEX_32F | COL_8888 | NOR_32F | POS_32F (3D, 36 bytes).
+                    0x0000_01ff => {
+                        let [u, v, color, nx, ny, nz, x, y, z] = words(s).ok_or(-3)?;
+                        Fetched { texcoord: [u, v].map(f32::from_bits), color: Some(color),
+                            normal: Some([nx, ny, nz].map(f32::from_bits)), position: [x, y, z].map(f32::from_bits) }
+                    }
+                    // COL_8888 | POS_32F (3D, 16 bytes).
+                    0x0000_019c => {
+                        let [color, x, y, z] = words(s).ok_or(-3)?;
+                        Fetched { color: Some(color), position: [x, y, z].map(f32::from_bits), texcoord: [0.0; 2], normal: None }
+                    }
+                    // TEX_32F | POS_32F (3D, 20 bytes).
+                    0x0000_0183 => {
+                        let [u, v, x, y, z] = words(s).ok_or(-3)?;
+                        Fetched { texcoord: [u, v].map(f32::from_bits), position: [x, y, z].map(f32::from_bits), color: None, normal: None }
+                    }
+                    _ => match fetch_from_bytes(f, &v_layout, s, v_pos_scale, v_uv_scale, through) {
+                        Some(fetched) => fetched,
+                        None => fetch(ge, mem, f, i, &morph_weights, weight_count)?,
+                    },
+                }
+            } else {
+                fetch(ge, mem, f, i, &morph_weights, weight_count)?
+            };
+            let color = raw.color.unwrap_or(mat_color);
             // A format without texture coordinates or a normal takes the last
             // ones any draw read (ppsspp-ref TransformUnit::ReadVertex).
-            let texcoord = if f.has_texcoords() { raw.texcoord } else { carried.texcoord };
+            let texcoord = if has_tc { raw.texcoord } else { carried.texcoord };
             let normal = raw.normal.unwrap_or(carried.normal);
             latest.set(Carried { texcoord, normal, ..carried });
             let mut clip = ClipVertex::default();
             let mut texgen_q = 1.0f32;
-            if let Some((matrix,view_z)) = &matrix {
+            if let Some((matrix, unpacked_matrix, view_z)) = &matrix {
                 let model = raw.position;
                 // A zero normal is no direction: the GE lights it as one
                 // along all three axes. Those a patch generates stay zero.
                 let normal = if normal==[0.0;3] && !generated_normals { [carried.zero_normal;3] } else { normal };
-                let (color, specular) = if ge.used(0x17)!=0 {
+                let (color, specular) = if lit_enabled {
                     let light = lighting.as_ref().ok_or(-2)?;
-                    light.color(raw.color,model,normal)
+                    light.color(if has_col { raw.color } else { None }, model, normal)
                 } else { (color, 0) };
                 clip.color = color;
                 clip.fog = 1.0;
-                [clip.u,clip.v] = texcoord;
+                [clip.u, clip.v] = texcoord;
                 // The GE scales and offsets coordinates in its own 24-bit
                 // arithmetic, and only the ones it reads.
-                if textured && texgen==0 {
+                if textured && texgen == 0 {
                     if uv_identity {
                         let norm = |v: f32| { let t = ge_math::truncate24(v); if t == 0.0 { 0.0 } else { t } };
-                        [clip.u,clip.v] = [norm(texcoord[0]),norm(texcoord[1])];
+                        [clip.u, clip.v] = [norm(texcoord[0]), norm(texcoord[1])];
                     } else {
                         let scaled = |v: f32, axis: usize| ge_math::truncate24(ge_math::add(
-                            ge_math::product_to_f24(ge_math::truncate24(v) as f64*uv_scale[axis] as f64),
+                            product_to_f24_fast(ge_math::truncate24(v), uv_scale[axis]),
                             uv_off[axis]));
-                        [clip.u,clip.v] = [scaled(texcoord[0],0),scaled(texcoord[1],1)];
+                        [clip.u, clip.v] = [scaled(texcoord[0], 0), scaled(texcoord[1], 1)];
                     }
                 }
-                if texgen!=0 {
+                if texgen != 0 {
                     // The generated coordinates replace the ones the format
                     // carries, and the texture scale and offset do not apply
                     // to them.
-                    let generated = if texgen==1 {
+                    let generated = if texgen == 1 {
                         let m = &ge.matrices.texgen;
-                        let source = match (ge.used(0xc0)>>8)&3 {
+                        let source = match texgen_src {
                             0 => model,
-                            1 => [texcoord[0],texcoord[1],0.0],
+                            1 => [texcoord[0], texcoord[1], 0.0],
                             2 => gelight::normalized(normal),
                             _ => normal,
                         };
-                        let row=|i:usize| source[0]*m[i]+source[1]*m[3+i]+source[2]*m[6+i]+m[9+i];
+                        let row = |k: usize| source[0]*m[k] + source[1]*m[3+k] + source[2]*m[6+k] + m[9+k];
                         // The third row is the q the raster divides by.
                         texgen_q = if projective { row(2) } else { 1.0 };
-                        [row(0),row(1)]
+                        [row(0), row(1)]
                     } else {
-                        let which=ge.used(0xc1);
-                        lighting.as_ref().ok_or(-2)?.shade_map([which&3,(which>>8)&3],model,normal)
+                        lighting.as_ref().ok_or(-2)?.shade_map([texgen_which & 3, (texgen_which >> 8) & 3], model, normal)
                     };
-                    [clip.u,clip.v]=generated;
+                    [clip.u, clip.v] = generated;
                 }
-                [clip.x,clip.y,clip.z,clip.w]=[0,1,2,3].map(|i| ge_math::clip_component(model,matrix,i));
-                if let Some(view_z)=view_z {
-                    let end=nativeres_core::ge_state::float24(ge.used(0xcd));
-                    let slope=nativeres_core::ge_state::float24(ge.used(0xce));
-                    let z=ge_math::clip_component(model,view_z,2);
-                    clip.fog=fog_factor(z,end,slope);
+                [clip.x, clip.y, clip.z, clip.w] = match unpacked_matrix.as_ref().and_then(|m| m.clip(model)) {
+                    Some(clip) => clip,
+                    None => core::array::from_fn(|c| clip_component_fast(model, matrix, c)),
+                };
+                if let Some(view_z) = view_z {
+                    let z = clip_component_fast(model, view_z, 2);
+                    clip.fog = fog_factor(z, fog_end, fog_slope);
                 }
-                let corner = geclip::Corner { v: clip, q: texgen_q, specular };
-                if clip.w>0.0 { return Ok((Vertex{q:texgen_q,specular,..screen(&clip)},corner)); }
-                return Ok((Vertex{rgba:color,..Vertex::default()},corner));
+                out.c = geclip::Corner { v: clip, q: texgen_q, specular };
+                out.outside = out.c.outside();
+                out.in_range = viewport.in_range(&clip);
+                if clip.w > 0.0 {
+                    (out.v, out.r) = screen_r(&clip);
+                    out.v.q = texgen_q;
+                    out.v.specular = specular;
+                } else {
+                    (out.v, out.r) = (Vertex { rgba: color, ..Vertex::default() }, 0.0);
+                }
+                return Ok(());
             }
-            let [x,y,z] = raw.position;
+            let [x, y, z] = raw.position;
             // A position that is no number is on no screen, and a depth below
             // zero says so.
             if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                return Ok((Vertex { z: -1.0, ..Vertex::default() }, geclip::Corner::default()));
+                *out = Node { v: Vertex { z: -1.0, ..Vertex::default() }, r: 1.0, ..Node::ZERO };
+                return Ok(());
             }
-            let [u,v] = texcoord.map(|a| if a.is_finite() { a } else { 0.0 });
+            let [u, v] = texcoord.map(|a| if a.is_finite() { a } else { 0.0 });
             // Through mode: the GE keeps 1/16 of a pixel, truncated toward
             // zero (PPSSPP TransformUnit::ReadVertex without a transform).
-            let subpixel = |value: f32| ((value*16.0) as i32) as f32/16.0;
+            let subpixel = |value: f32| ((value * 16.0) as i32) as f32 / 16.0;
             // A through-mode depth is the low sixteen bits of the number
             // the vertex holds, which is what the GE keeps of it
             // (ppsspp-ref TransformUnit::ReadVertex, (u16)pos[2]).
-            Ok((Vertex { x: subpixel(x), y: subpixel(y),
+            *out = Node { v: Vertex { x: subpixel(x), y: subpixel(y),
                 z: ((z as i64 as u32) & 0xffff) as f32 / DEPTHS,
-                        rgba: color, w:1.0,fog:1.0,q:1.0,specular:0,
-                        u: if textured { u/tw as f32 } else { u },
-                        v: if textured { v/th as f32 } else { v } },
-                        geclip::Corner { v: clip, q: 1.0, specular: 0 }))
+                rgba: color, w: 1.0, fog: 1.0, q: 1.0, specular: 0,
+                u: if textured { u / tw as f32 } else { u },
+                v: if textured { v / th as f32 } else { v } }, r: 1.0, ..Node::ZERO };
+            Ok(())
+        };
+        let get = |mem: &mut _, i: u32| -> Result<(Vertex, geclip::Corner), i32> {
+            let mut node = Node::ZERO;
+            get_into(mem, i, &mut node)?;
+            Ok((node.v, node.c))
         };
         // What the next draw carries is this one's last vertex's.
-        if given.is_none() && (f.has_texcoords() || f.has_normals()) {
-            get(mem, count-1)?;
+        if given.is_none() && (has_tc || has_nor) {
+            get_into(mem, count - 1, &mut self.scratch.nodes[0])?;
             *self.carried = latest.get();
         }
         if hidden { return Ok(0); }
-        let mut batch = [Vertex::default(); 192];
+        // Reusable 64-entry direct-mapped vertex transform cache for indexed draws.
+        let idx_fmt = f.index_format();
+        let use_vcache = given.is_none() && idx_fmt != IndexFormat::None && (3..=5).contains(&prim);
+        let batch = &mut self.scratch.batch;
+        let batch_r = &mut self.scratch.batch_r;
+        let vcache_keys = &mut self.scratch.vcache_keys;
+        let vcache_vals = &mut self.scratch.vcache_vals;
+        if use_vcache {
+            vcache_keys.fill(u32::MAX);
+        }
+        let nodes = &mut self.scratch.nodes;
+        // Which vertex each node is: its index, or its place in a list that
+        // has none.
+        let mut keys = [0u32; 6];
+        let mut get_cached = |mem: &mut _, i: u32, idx: u32, out: &mut Node| -> Result<(), i32> {
+            if !use_vcache { return get_into(mem, i, out); }
+            let slot = (idx as usize) & 63;
+            if vcache_keys[slot] != idx {
+                vcache_keys[slot] = u32::MAX;
+                get_into(mem, i, &mut vcache_vals[slot])?;
+                vcache_keys[slot] = idx;
+            }
+            *out = vcache_vals[slot];
+            Ok(())
+        };
+        let index = |mem: &mut _, i: u32| -> Result<u32, i32> {
+            if !use_vcache { return Ok(i); }
+            Ok(match idx_fmt {
+                IndexFormat::U8 => u32::from(PspMemory::read_u8(mem, ge.index_address + i).ok_or(-3)?),
+                IndexFormat::U16 => u32::from(PspMemory::read_u16(mem, ge.index_address + 2 * i).ok_or(-3)?),
+                _ => u32::from(PspMemory::read_u16(mem, ge.index_address + 4 * i).ok_or(-3)?)
+                    | u32::from(PspMemory::read_u16(mem, ge.index_address + 4 * i + 2).ok_or(-3)?) << 16,
+            })
+        };
         let mut n = 0;
-        let z_range=|z:f32| {
-            let depth=(z*DEPTHS) as u32;
-            through || (ge.used(0xd6)..=ge.used(0xd7)).contains(&depth)
+        let z_range = |z: f32| {
+            let depth = (z * DEPTHS) as u32;
+            through || (minz..=maxz).contains(&depth)
         };
-        let viewport = near_cut::Viewport {
-            centre:[0x45,0x46].map(|op| nativeres_core::ge_state::float24(ge.used(op))),
-            scale:[0x42,0x43].map(|op| nativeres_core::ge_state::float24(ge.used(op))),
-        };
-        if prim<3 {
-            let sc=(left as i32,top as i32,right as i32,bottom as i32);
-            let mut result=Ok(());
-            let mut quad=|x:i32,y:i32,r:i32,b:i32,v:Vertex| {
+        if prim < 3 {
+            let sc = (left as i32, top as i32, right as i32, bottom as i32);
+            let mut result = Ok(());
+            let mut quad = |x: i32, y: i32, r: i32, b: i32, v: Vertex| {
                 if result.is_err() || !z_range(v.z) { return; }
-                let at=|x:i32,y:i32| Vertex{x:x as f32,y:y as f32,..v};
-                batch[n..n+6].copy_from_slice(&[at(x,y),at(r,y),at(x,b),at(r,y),at(r,b),at(x,b)]);
-                n+=6;
-                if n==batch.len() { result=submit(&batch,None); n=0; }
+                let at = |x: i32, y: i32| Vertex { x: x as f32, y: y as f32, ..v };
+                batch[n..n+6].copy_from_slice(&[at(x,y), at(r,y), at(x,b), at(r,y), at(r,b), at(x,b)]);
+                n += 6;
+                if n == batch.len() { result = submit(&batch[..], &[], None); n = 0; }
             };
-            let clip=transform.is_some() && ge.used(0x1c)!=0;
-            let drawn=|v:&Vertex,c:&geclip::Corner| v.z>=0.0 &&
-                (transform.is_none() || c.v.w>0.0 && viewport.in_range(&c.v));
-            for i in 0..if prim==2 { count-1 } else { groups } {
-                let (a,ca)=get(mem,i*step)?;
-                if prim==0 {
-                    if transform.is_some() && ca.outside()!=0 || !drawn(&a,&ca) { continue; }
-                    let (x,y)=(line::subpixel(a.x),line::subpixel(a.y));
-                    let (px,py)=line::point_pixel(x,y);
-                    if px>=sc.0 && px<=sc.2 && py>=sc.1 && py<=sc.3 { quad(px,py,px+1,py+1,a); }
+            let clip = transformed && clip_enabled;
+            let drawn = |v: &Vertex, c: &geclip::Corner| v.z >= 0.0 &&
+                (!transformed || c.v.w > 0.0 && viewport.in_range(&c.v));
+            for i in 0..if prim == 2 { count - 1 } else { groups } {
+                let (a, ca) = get(mem, i * step)?;
+                if prim == 0 {
+                    if transformed && ca.outside() != 0 || !drawn(&a, &ca) { continue; }
+                    let (x, y) = (line::subpixel(a.x), line::subpixel(a.y));
+                    let (px, py) = line::point_pixel(x, y);
+                    if px >= sc.0 && px <= sc.2 && py >= sc.1 && py <= sc.3 { quad(px, py, px+1, py+1, a); }
                 } else {
-                    let (b,cb)=get(mem,i*step+1)?;
-                    if transform.is_some() && ca.outside()&cb.outside()!=0 { continue; }
+                    let (b, cb) = get(mem, i * step + 1)?;
+                    if transformed && ca.outside() & cb.outside() != 0 { continue; }
                     // With depth clip on, the part past the near plane is cut
                     // off before anything else is asked of the ends.
-                    let (a,b)=if clip && !(ca.v.visible() && cb.v.visible()) {
-                        let Some((p,q))=geclip::cut_line(&ca,&cb) else { continue };
-                        let end=|c:&geclip::Corner| Vertex{q:c.q,specular:c.specular,..screen(&c.v)};
-                        let ends=(end(&p),end(&q));
-                        if !drawn(&ends.0,&p) || !drawn(&ends.1,&q) { continue; }
+                    let (a, b) = if clip && !(ca.v.visible() && cb.v.visible()) {
+                        let Some((p, q)) = geclip::cut_line(&ca, &cb) else { continue };
+                        let end = |c: &geclip::Corner| Vertex { q: c.q, specular: c.specular, ..screen(&c.v) };
+                        let ends = (end(&p), end(&q));
+                        if !drawn(&ends.0, &p) || !drawn(&ends.1, &q) { continue; }
                         ends
                     } else {
-                        if !drawn(&a,&ca) || !drawn(&b,&cb) { continue; }
-                        (a,b)
+                        if !drawn(&a, &ca) || !drawn(&b, &cb) { continue; }
+                        (a, b)
                     };
-                    let (x,y)=(line::subpixel(a.x),line::subpixel(a.y));
-                    let (u,v)=(line::subpixel(b.x),line::subpixel(b.y));
-                    let smooth=ge.used(0x50)!=0 && a.rgba!=b.rgba;
-                    let aa=ge.used(0x25)!=0;
-                    let walks = textured && (a.u!=b.u || a.v!=b.v);
-                    if !smooth && a.z==b.z && !aa && !walks {
-                        line::line_runs(x,y,u,v,sc,&mut |run| {
-                            let (l,t,r,d)=run.rect(); quad(l,t,r,d,b);
+                    let (x, y) = (line::subpixel(a.x), line::subpixel(a.y));
+                    let (u, v) = (line::subpixel(b.x), line::subpixel(b.y));
+                    let smooth = shade_smooth && a.rgba != b.rgba;
+                    let aa = ge.used(0x25) != 0;
+                    let walks = textured && (a.u != b.u || a.v != b.v);
+                    if !smooth && a.z == b.z && !aa && !walks {
+                        line::line_runs(x, y, u, v, sc, &mut |run| {
+                            let (l, t, r, d) = run.rect(); quad(l, t, r, d, b);
                         });
                     } else {
                         // PPSSPP Rasterizer.cpp LineFixedAt and GEMath.cpp
                         // GELineCoverageAlpha: shared 14-bit fixed gradient.
-                        let xm=(u-x).abs()>(v-y).abs();
-                        let (start,end,minor,delta)=if xm {(x,u,y,v-y)} else {(y,v,x,u-x)};
-                        if start==end { continue; }
-                        let (q,e)=ge_math::setup_recip((end-start).unsigned_abs());
-                        let slope=|d:i64| (d*q)>>(e+2);
-                        line::line_pixels(x,y,u,v,sc,&mut |px,py,_| {
-                            let (major,cross)=if xm {(px,py)} else {(py,px)};
-                            let walk=(major as i64*16+8-start)*(end-start).signum();
-                            let mix=|a:i64,b:i64| a+((slope(b-a)*walk)>>14);
-                            let mut rgba=if smooth { u32::from_le_bytes(core::array::from_fn(|j| mix(a.rgba.to_le_bytes()[j] as i64,b.rgba.to_le_bytes()[j] as i64).clamp(0,255) as u8)) } else { b.rgba };
-                            let distance=16*(cross as i64*16+8-minor)+((slope(-16*delta)*walk)>>14);
+                        let xm = (u - x).abs() > (v - y).abs();
+                        let (start, end, minor, delta) = if xm { (x, u, y, v - y) } else { (y, v, x, u - x) };
+                        if start == end { continue; }
+                        let (q, e) = ge_math::setup_recip((end - start).unsigned_abs());
+                        let slope = |d: i64| (d * q) >> (e + 2);
+                        line::line_pixels(x, y, u, v, sc, &mut |px, py, _| {
+                            let (major, cross) = if xm { (px, py) } else { (py, px) };
+                            let walk = (major as i64 * 16 + 8 - start) * (end - start).signum();
+                            let mix = |a: i64, b: i64| a + ((slope(b - a) * walk) >> 14);
+                            let mut rgba = if smooth { u32::from_le_bytes(core::array::from_fn(|j| mix(a.rgba.to_le_bytes()[j] as i64, b.rgba.to_le_bytes()[j] as i64).clamp(0, 255) as u8)) } else { b.rgba };
+                            let distance = 16 * (cross as i64 * 16 + 8 - minor) + ((slope(-16 * delta) * walk) >> 14);
                             if aa {
-                                rgba=(rgba&0xffffff)|(((128-distance.abs()).max(0) as u32)<<24);
+                                rgba = (rgba & 0xffffff) | (((128 - distance.abs()).max(0) as u32) << 24);
                             }
-                            let z=mix((a.z*DEPTHS) as i64,(b.z*DEPTHS) as i64).clamp(0,65535) as f32/DEPTHS;
+                            let z = mix((a.z * DEPTHS) as i64, (b.z * DEPTHS) as i64).clamp(0, 65535) as f32 / DEPTHS;
                             // A texture coordinate walks the line with the
                             // same gradient the colour and the depth do: the
                             // fraction of the way along, as that gradient
                             // quantizes it.
-                            let fraction=((slope(1<<14)*walk)>>14) as f32/16384.0;
-                            let lerp=|p:f32,q:f32| p+(q-p)*fraction;
-                            let (u,v,q)=if aa && textured {
-                                let step=if distance<0 { 1.0 } else { -1.0 };
-                                let (sx,sy)=if xm { (px as f32+0.5,py as f32+0.5+step) } else { (px as f32+0.5+step,py as f32+0.5) };
-                                let (col,row)=frame_source.map_or((0.0,0.0),|(_,r,c,_,_)| (c as f32,r as f32));
-                                ((sx-col)/tw as f32,(sy-row)/th as f32,1.0)
+                            let fraction = ((slope(1 << 14) * walk) >> 14) as f32 / 16384.0;
+                            let lerp = |p: f32, q: f32| p + (q - p) * fraction;
+                            let (u, v, q) = if aa && textured {
+                                let step = if distance < 0 { 1.0 } else { -1.0 };
+                                let (sx, sy) = if xm { (px as f32 + 0.5, py as f32 + 0.5 + step) } else { (px as f32 + 0.5 + step, py as f32 + 0.5) };
+                                let (col, row) = frame_source.map_or((0.0, 0.0), |(_, r, c, _, _)| (c as f32, r as f32));
+                                ((sx - col) / tw as f32, (sy - row) / th as f32, 1.0)
                             } else {
-                                let (u,v)=if walks {(lerp(a.u,b.u),lerp(a.v,b.v))} else {(b.u,b.v)};
-                                (u,v,b.q)
+                                let (u, v) = if walks { (lerp(a.u, b.u), lerp(a.v, b.v)) } else { (b.u, b.v) };
+                                (u, v, b.q)
                             };
-                            quad(px,py,px+1,py+1,Vertex{rgba,z,u,v,q,..b});
+                            quad(px, py, px+1, py+1, Vertex { rgba, z, u, v, q, ..b });
                         });
                     }
                 }
             }
             result?;
-            if n!=0 { submit(&batch[..n],None)?; }
+            if n != 0 { submit(&batch[..n], &[], None)?; }
+            drop(submit);
+            self.texture_dirty = texture_dirty.get();
             return Ok(0);
         }
         let mut wrote_target = false;
+        let flat = !shade_smooth || clear;
+        let clip = transformed && clip_enabled;
+        // The nodes the last triangle's corners are in. A strip and a fan go on
+        // from two of them; a list that repeats a corner of the triangle before,
+        // as one of quads does, finds it there.
+        let mut at = [0usize, 1, 2];
+        let mut follow = [0usize, 1];
         for i in 0..groups {
-            let odd = prim==4 && i%2==1;
-            let (a,ca) = get(mem, if prim==5 {0} else {i*step+odd as u32})?;
-            let (b,cb) = get(mem, i*step+(!odd) as u32)?;
             if prim == 6 {
+                let (a, ca) = get(mem, i * step)?;
+                let (b, cb) = get(mem, i * step + 1)?;
                 if !z_range(b.z) { continue; }
-                if a.z<0.0 || b.z<0.0 || transform.is_some() && (ca.v.w<=0.0 || cb.v.w<=0.0 ||
+                if a.z<0.0 || b.z<0.0 || transformed && (ca.v.w<=0.0 || cb.v.w<=0.0 ||
                     ca.outside()&cb.outside()!=0 ||
                     !viewport.in_range(&ca.v) || !viewport.in_range(&cb.v)) { continue; }
                 // Where its corners differ in fog a sprite is two halves,
                 // and each has the fog of the corner farther from it
                 // (ppsspp-ref Clipper.cpp ProcessRect).
-                let split = transform.is_some() && (a.fog-b.fog).abs()>0.5/255.0;
+                let split = transformed && (a.fog-b.fog).abs()>0.5/255.0;
                 let halves = if split {
                     let (from,to)=(line::subpixel(a.x),line::subpixel(b.x));
                     let x=(from+(to-from)/2) as f32/16.0;
@@ -1971,7 +2208,7 @@ impl Visitor<'_> {
                     let q=Vertex{x:b.x,y:b.y,u:q.u,v:q.v,q:q.q,..b};
                     let low=Vertex{x:a.x,y:b.y,u:a.u,v:b.v,q:a.q,..b};
                     let high=Vertex{x:b.x,y:a.y,u:b.u,v:a.v,q:b.q,..b};
-                    submit(&[p,high,low,high,q,low],None)?;
+                    submit(&[p,high,low,high,q,low],&[],None)?;
                     continue;
                 }
                 let x0 = a.x.min(b.x).max(f32::from(left));
@@ -1989,7 +2226,7 @@ impl Visitor<'_> {
                 if textured {
                     let parts = sprite_uv_planes(&a, &b, through, tw, th);
                     let sprite_planes = Some(parts.unwrap_or(([[0.0; 4]; 6], 0.0)));
-                    if n != 0 { submit(&batch[..n], None)?; n = 0; }
+                    if n != 0 { submit(&batch[..n], &batch_r[..n], None)?; n = 0; }
                     // Case A: Direct cache-sized (<= 8 KiB) self-sampled
                     // sprite. On real PSP hardware, each 8-row texture cache
                     // band fills lazily on first read, so a top-to-bottom draw
@@ -2028,14 +2265,14 @@ impl Visitor<'_> {
                                     let p1 = Vertex { x: x1, y: py, u: u1, v: pv, ..b };
                                     let p2 = Vertex { x: x0, y: cy, u: u0, v: cv, ..b };
                                     let p3 = Vertex { x: x1, y: cy, u: u1, v: cv, ..b };
-                                    submit(&[p0, p1, p2, p1, p3, p2], sprite_planes)?;
+                                    submit(&[p0, p1, p2, p1, p3, p2], &[], sprite_planes)?;
                                     (py, pv) = (cy, cv);
                                 }
                                 let p0 = Vertex { x: x0, y: py, u: u0, v: pv, ..b };
                                 let p1 = Vertex { x: x1, y: py, u: u1, v: pv, ..b };
                                 let p2 = Vertex { x: x0, y: y1, u: u0, v: v1, ..b };
                                 let p3 = Vertex { x: x1, y: y1, u: u1, v: v1, ..b };
-                                submit(&[p0, p1, p2, p1, p3, p2], sprite_planes)?;
+                                submit(&[p0, p1, p2, p1, p3, p2], &[], sprite_planes)?;
                                 wrote_target = true;
                                 continue;
                             }
@@ -2081,7 +2318,7 @@ impl Visitor<'_> {
                                         let p1 = Vertex { x: x1, y: run_y0, u: u1, v: rv0, ..b };
                                         let p2 = Vertex { x: x0, y: ry1, u: u0, v: rv1, ..b };
                                         let p3 = Vertex { x: x1, y: ry1, u: u1, v: rv1, ..b };
-                                        submit(&[p0, p1, p2, p1, p3, p2], sprite_planes)?;
+                                        submit(&[p0, p1, p2, p1, p3, p2], &[], sprite_planes)?;
                                         wrote_target = true;
                                         run_y0 = ry1;
                                     }
@@ -2098,89 +2335,134 @@ impl Visitor<'_> {
                                     let p1 = Vertex { x: x1, y: run_y0, u: u1, v: rv0, ..b };
                                     let p2 = Vertex { x: x0, y: y1, u: u0, v: v1, ..b };
                                     let p3 = Vertex { x: x1, y: y1, u: u1, v: v1, ..b };
-                                    submit(&[p0, p1, p2, p1, p3, p2], sprite_planes)?;
+                                    submit(&[p0, p1, p2, p1, p3, p2], &[], sprite_planes)?;
                                     wrote_target = true;
                                 }
                                 continue;
                             }
                         }
                     }
-                    submit(&[tl, tr, bl, tr, br, bl], sprite_planes)?;
+                    submit(&[tl, tr, bl, tr, br, bl], &[], sprite_planes)?;
                     wrote_target = true;
                     continue;
                 }
                 batch[n..n+6].copy_from_slice(&[tl, tr, bl, tr, br, bl]);
                 n += 6;
-                if n == batch.len() { submit(&batch,None)?; n = 0; }
+                if n == batch.len() { submit(&batch[..], &batch_r[..], None)?; n = 0; }
                 }
             } else {
-                let (c,cc) = get(mem, i*step+2)?;
-                let flat = ge.used(0x50) == 0 || clear;
-                let mut pieces=[a,b,c,a,b,c];
-                let mut used=3;
-                // (One past the near plane may be cut off below.)
-                let clip=transform.is_some() && ge.used(0x1c)!=0;
-                if [(&a,&ca),(&b,&cb),(&c,&cc)].iter().any(|(v,c)| v.z<0.0 && !(clip && !c.v.visible())) { continue; }
-                if transform.is_some() {
-                    let corners=[ca,cb,cc];
-                    if corners.iter().fold(63,|mask,c| mask & c.outside())!=0 { continue; }
-                    if clip {
-                        if !corners.iter().all(|c| c.v.z >= -c.v.w && viewport.in_range(&c.v)) {
-                            let mut cut=[ca;6];
-                            used=geclip::cut(&corners,&viewport,&mut cut);
-                            for k in 0..used {
-                                pieces[k]=Vertex{q:cut[k].q,specular:cut[k].specular,..screen(&cut[k].v)};
+                if prim != 3 && i > 0 {
+                    let new = (!(1u32 << follow[0] | 1 << follow[1])).trailing_zeros() as usize;
+                    let idx = index(mem, i + 2)?;
+                    get_cached(mem, i + 2, idx, &mut nodes[new])?;
+                    at = if prim == 4 && i & 1 == 1 { [follow[1], follow[0], new] } else { [follow[0], follow[1], new] };
+                    follow = if prim == 4 { [follow[1], new] } else { [follow[0], new] };
+                } else {
+                    let before = at;
+                    let mut taken = if i > 0 { 1u32 << at[0] | 1 << at[1] | 1 << at[2] } else { 0 };
+                    for k in 0..3 {
+                        let vertex = i * step + k as u32;
+                        let idx = index(mem, vertex)?;
+                        let same = |&&slot: &&usize| if let Some(buf) = bulk_vbuf {
+                            let bytes = |i: u32| &buf[i as usize * v_stride..][..v_stride];
+                            same_bytes(bytes(keys[slot]), bytes(vertex))
+                        } else { use_vcache && keys[slot] == idx };
+                        at[k] = match if i > 0 { before.iter().find(same) } else { None } {
+                            Some(&slot) => slot,
+                            None => {
+                                let slot = (!taken).trailing_zeros() as usize;
+                                get_cached(mem, vertex, idx, &mut nodes[slot])?;
+                                keys[slot] = idx;
+                                slot
                             }
-                        }
-                    } else if corners.iter().any(|c|c.v.w<=0.0 || !viewport.in_range(&c.v)) { continue; }
-                }
-                for tri in pieces[..used].chunks_exact(3) {
-                if tri.iter().any(|v| v.z<0.0) { continue; }
-                // MINZ/MAXZ are tested per fragment against the GE's fixed-point
-                // depth plane in pixel_f.cg; only cull triangles wholly outside
-                // the range here so perspective UVs and subpixel edges stay intact.
-                if depth_range {
-                    if minz > maxz { continue; }
-                    let zs = [0, 1, 2].map(|k| (tri[k].z * DEPTHS) as u32);
-                    let (z_lo, z_hi) = (*zs.iter().min().unwrap(), *zs.iter().max().unwrap());
-                    if z_hi.saturating_add(1) < minz || z_lo > maxz.saturating_add(1) { continue; }
-                    if z_lo == z_hi && (z_lo < minz || z_lo > maxz) { continue; }
-                }
-                let (a,b,last)=(tri[0],tri[1],tri[2]);
-                if !clear && ge.used(0x1d)!=0 {
-                    let area = (b.x-a.x)*(last.y-a.y)-(b.y-a.y)*(last.x-a.x);
-                    if area==0.0 || (area>0.0)!=(ge.used(0x9b)!=0) { continue; }
-                }
-                // Very tall, flat triangles use one or two integer runs per
-                // visible row. This is the exceptional GE edge rule, not a
-                // general CPU rasterizer; ordinary triangles still go to GXM.
-                if !textured && !fog && !second && a.z==b.z && a.z==last.z &&
-                    (flat || a.rgba==b.rgba && a.rgba==last.rgba) {
-                    if let Some(tall) = TallEdges::of([a,b,last]) {
-                        for y in top..=bottom {
-                            for (x0,x1) in tall.runs(y.into(),left.into(),right.into()) {
-                                if x0>=x1 { continue; }
-                                let at=|x:i64,y:u16| Vertex {x:x as f32,y:y as f32,rgba:if flat {c.rgba} else {a.rgba},..a};
-                                let (p,q,r,s)=(at(x0,y),at(x1,y),at(x0,y+1),at(x1,y+1));
-                                if n+6>batch.len() { submit(&batch[..n],None)?; n=0; }
-                                batch[n..n+6].copy_from_slice(&[p,q,r,q,s,r]);
-                                n+=6;
-                            }
-                        }
-                        continue;
+                        };
+                        taken |= 1 << at[k];
                     }
+                    follow = if prim == 4 { [at[1], at[2]] } else { [at[0], at[2]] };
                 }
-                for (to,v) in batch[n..n+3].iter_mut().zip([a,b,last]) {
-                    *to = if flat { Vertex { rgba:c.rgba, specular:c.specular, ..v } } else { v };
-                }
-                n+=3;
-                if n==batch.len() { submit(&batch,None)?; n=0; }
+                let [a, b, c] = at.map(|slot| &nodes[slot]);
+                let mut emit_tri = |tri: [&Vertex; 3], tr: [f32; 3]| -> Result<(), i32> {
+                    if tri[0].z < 0.0 || tri[1].z < 0.0 || tri[2].z < 0.0 { return Ok(()); }
+                    // MINZ/MAXZ are tested per fragment against the GE's fixed-point
+                    // depth plane in pixel_f.cg; only cull triangles wholly outside
+                    // the range here so perspective UVs and subpixel edges stay intact.
+                    if depth_range {
+                        if minz > maxz { return Ok(()); }
+                        let zs = [(tri[0].z * DEPTHS) as u32, (tri[1].z * DEPTHS) as u32, (tri[2].z * DEPTHS) as u32];
+                        let (z_lo, z_hi) = (zs[0].min(zs[1]).min(zs[2]), zs[0].max(zs[1]).max(zs[2]));
+                        if z_hi.saturating_add(1) < minz || z_lo > maxz.saturating_add(1) { return Ok(()); }
+                        if z_lo == z_hi && (z_lo < minz || z_lo > maxz) { return Ok(()); }
+                    }
+                    let [a, b, last] = tri;
+                    if cull_enabled {
+                        let area = (b.x - a.x) * (last.y - a.y) - (b.y - a.y) * (last.x - a.x);
+                        if area == 0.0 || (area > 0.0) != cull_ccw { return Ok(()); }
+                    }
+                    // Very tall, flat triangles use one or two integer runs per
+                    // visible row. This is the exceptional GE edge rule, not a
+                    // general CPU rasterizer; ordinary triangles still go to GXM.
+                    if !textured && !fog && !second && a.z == b.z && a.z == last.z &&
+                        (flat || a.rgba == b.rgba && a.rgba == last.rgba) {
+                        if let Some(tall) = TallEdges::of([*a, *b, *last]) {
+                            for y in top..=bottom {
+                                for (x0, x1) in tall.runs(y.into(), left.into(), right.into()) {
+                                    if x0 >= x1 { continue; }
+                                    let at = |x: i64, y: u16| Vertex { x: x as f32, y: y as f32, rgba: if flat { c.v.rgba } else { a.rgba }, ..*a };
+                                    let (p, q, r, s) = (at(x0, y), at(x1, y), at(x0, y+1), at(x1, y+1));
+                                    if n + 6 > batch.len() { submit(&batch[..n], &batch_r[..n], None)?; n = 0; }
+                                    batch[n..n+6].copy_from_slice(&[p, q, r, q, s, r]);
+                                    n += 6;
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
+                    for k in 0..3 {
+                        batch[n + k] = *tri[k];
+                        batch_r[n + k] = tr[k];
+                        if flat { (batch[n + k].rgba, batch[n + k].specular) = (c.v.rgba, c.v.specular); }
+                    }
+                    n += 3;
+                    if n == batch.len() { submit(&batch[..], &batch_r[..], None)?; n = 0; }
+                    Ok(())
+                };
+                // (One past the near plane may be cut off below.)
+                if [a, b, c].iter().any(|n| n.v.z < 0.0 && !(clip && !n.c.v.visible())) { continue; }
+                let whole = ([&a.v, &b.v, &c.v], [a.r, b.r, c.r]);
+                if !transformed {
+                    emit_tri(whole.0, whole.1)?;
+                } else {
+                    if a.outside & b.outside & c.outside != 0 { continue; }
+                    let all_in_range = a.in_range && b.in_range && c.in_range;
+                    if clip {
+                        if all_in_range && [a, b, c].iter().all(|n| n.c.v.visible()) {
+                            emit_tri(whole.0, whole.1)?;
+                        } else {
+                            let corners = [a.c, b.c, c.c];
+                            let mut cut = [a.c; 6];
+                            let used = geclip::cut(&corners, &viewport, &mut cut);
+                            let mut pieces = [a.v; 6];
+                            let mut piece_r = [0.0f32; 6];
+                            for k in 0..used {
+                                let (vx, rk) = screen_r(&cut[k].v);
+                                pieces[k] = Vertex { q: cut[k].q, specular: cut[k].specular, ..vx };
+                                piece_r[k] = rk;
+                            }
+                            for ti in (0..used).step_by(3) {
+                                emit_tri([&pieces[ti], &pieces[ti + 1], &pieces[ti + 2]], [piece_r[ti], piece_r[ti + 1], piece_r[ti + 2]])?;
+                            }
+                        }
+                    } else if all_in_range && [a, b, c].iter().all(|n| n.c.v.w > 0.0) {
+                        emit_tri(whole.0, whole.1)?;
+                    }
                 }
             }
         }
         if n != 0 {
-            submit(&batch[..n],None)?;
+            submit(&batch[..n], &batch_r[..n], None)?;
         }
+        drop(submit);
+        self.texture_dirty = texture_dirty.get();
         Ok(0)
     }
 }
@@ -2260,41 +2542,538 @@ fn fog_factor(z:f32,end:f32,slope:f32) -> f32 {
 // 2^24 over a 480x272 frame. It starts at the triangle's first pixel
 // (`first_pixel`), since one seen from its edge is far too steep for numbers
 // that fit the whole frame. `post` is an extra power-of-two scale.
+/// `f * 2^e` using exponent bit manipulation on normal floats.
+#[inline(always)]
+fn scale_pow2_f32(f: f32, e: i32) -> f32 {
+    let bits = f.to_bits();
+    let field = ((bits >> 23) & 0xff) as i32;
+    if field == 0 || field == 255 || field + e < 1 || field + e > 254 {
+        return (f as f64 * ge_math::pow2(e.clamp(-1022, 1023))) as f32;
+    }
+    f32::from_bits(bits.wrapping_add((e as u32) << 23))
+}
+
+/// Bit-exact `ge_math::recip` without `f64` math on normal inputs.
+#[inline(always)]
+fn recip_fast(w: f32) -> f32 {
+    let bits = w.to_bits();
+    let i = (bits >> 8) & 0x7fff;
+    let e = ((bits >> 23) & 0xff) as i32 - 127;
+    let (b, m) = ge_math::RECIP[(i >> 8) as usize];
+    let q = (64 * b + 63 + m * (i & 255) as i32) >> 7;
+    let r = scale_pow2_f32(q as f32, -16 - e);
+    if bits & 0x8000_0000 != 0 { -r } else { r }
+}
+
+/// Bit-exact `ge_math::product_to_f24(f64::from(a) * f64::from(b))` without `f64`
+/// on normal inputs.
+#[inline(always)]
+fn product_to_f24_fast(a: f32, b: f32) -> f32 {
+    let (ba, bb) = (a.to_bits(), b.to_bits());
+    let (ea, eb) = (((ba >> 23) & 0xff) as i32, ((bb >> 23) & 0xff) as i32);
+    if ea == 0 || eb == 0 || ea == 255 || eb == 255 {
+        return ge_math::product_to_f24(f64::from(a) * f64::from(b));
+    }
+    let ma = u64::from((ba & 0x007f_ffff) | 0x0080_0000);
+    let mb = u64::from((bb & 0x007f_ffff) | 0x0080_0000);
+    let prod = ma * mb;
+    let shift = (prod >> 47) as i32;
+    let exp = ea + eb - 127 + shift;
+    if exp <= 0 || exp >= 255 {
+        return ge_math::product_to_f24(f64::from(a) * f64::from(b));
+    }
+    let m15 = ((prod >> (31 + shift)) as u32) & 0x7fff;
+    f32::from_bits(((ba ^ bb) & 0x8000_0000) | ((exp as u32) << 23) | (m15 << 8))
+}
+
+/// Bit-exact `line::subpixel` using `i32` arithmetic (avoids `__aeabi_f2lz` on 32-bit ARM).
+#[inline(always)]
+fn subpixel_i32(pixels: f32) -> i32 {
+    floor_16(pixels.clamp(-1_048_576.0, 1_048_576.0))
+}
+/// The same for coordinates that are not far off the screen.
+#[inline(always)]
+fn floor_16(pixels: f32) -> i32 {
+    let scaled = pixels * 16.0;
+    let truncated = scaled as i32;
+    if (truncated as f32) > scaled { truncated.saturating_sub(1) } else { truncated }
+}
+
+fn affine(a: &[f32; 12]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for c in 0..3 { for k in 0..4 { out[k * 4 + c] = a[k * 3 + c]; } }
+    out[15] = 1.0;
+    out
+}
+
+fn transform_matrices(world: &[f32; 12], view: &[f32; 12], projection: &[f32; 16]) -> ([f32; 16], [f32; 16]) {
+    // GE multiplication truncates at every matrix product. A cached
+    // view × projection changes results by regrouping the operands.
+    let view = affine(view);
+    let world_view = gesimd::Matrix::of(&view).and_then(|m| m.combined(&affine(world)))
+        .unwrap_or_else(|| combine_affine_fast(world, &view));
+    let combined = gesimd::Matrix::of(projection).and_then(|m| m.combined(&world_view))
+        .unwrap_or_else(|| ge_math::combine(&world_view, projection));
+    (combined, world_view)
+}
+
+/// Bit-exact `ge_math::combine(&affine(a), b)` using 32-bit integer row sums
+/// on float24 inputs (falls back to `ge_math::combine` on non-f24/extreme values).
+#[inline]
+fn combine_affine_fast(a: &[f32; 12], b: &[f32; 16]) -> [f32; 16] {
+    #[inline(always)]
+    fn row_sum_f24(t: &[(i32, i32)], count: usize) -> Option<f32> {
+        let mut top = i32::MIN;
+        for &(mant, lsb) in &t[..count] {
+            if lsb == i32::MAX { return None; }
+            if mant != 0 { top = top.max(lsb); }
+        }
+        if top == i32::MIN { return Some(0.0); }
+        let mut sum = 0i32;
+        for &(mant, lsb) in &t[..count] {
+            if mant == 0 { continue; }
+            let shift = top - lsb;
+            if shift < 32 {
+                sum += if mant < 0 { -((-mant) >> shift) } else { mant >> shift };
+            }
+        }
+        if sum == 0 { return Some(0.0); }
+        let mag = sum.unsigned_abs();
+        let len = (32 - mag.leading_zeros() as i32).clamp(1, 24);
+        let exp = top + len - 1 + 127;
+        if exp <= 0 || exp >= 255 { return None; }
+        let m16 = if len > 16 { mag >> (len - 16) } else { mag << (16 - len) };
+        let sign = if sum < 0 { 0x8000_0000u32 } else { 0 };
+        Some(f32::from_bits(sign | ((exp as u32) << 23) | ((m16 & 0x7fff) << 8)))
+    }
+    #[inline(always)]
+    fn prod_f24(x: f32, y: f32) -> (i32, i32) {
+        let (bx, by) = (x.to_bits(), y.to_bits());
+        if ((bx | by) & 0xff) != 0 { return (0, i32::MAX); }
+        let (ex, ey) = (((bx >> 23) & 0xff) as i32, ((by >> 23) & 0xff) as i32);
+        if ex == 0 || ey == 0 { return (0, i32::MIN); }
+        if ex == 255 || ey == 255 { return (0, i32::MAX); }
+        let (fx, fy) = (((bx >> 8) & 0x7fff) as i32, ((by >> 8) & 0x7fff) as i32);
+        let mant = 32768 + fx + fy + ((fx * fy) >> 15);
+        (if ((bx ^ by) & 0x8000_0000) != 0 { -mant } else { mant }, ex + ey - 269)
+    }
+    let mut out = [0.0f32; 16];
+    let mut ok = true;
+    for r in 0..3 {
+        let (a0, a1, a2) = (a[r * 3], a[r * 3 + 1], a[r * 3 + 2]);
+        for c in 0..4 {
+            let t = [
+                prod_f24(a0, b[c]),
+                prod_f24(a1, b[4 + c]),
+                prod_f24(a2, b[8 + c]),
+            ];
+            match row_sum_f24(&t, 3) {
+                Some(v) => out[r * 4 + c] = v,
+                None => { ok = false; break; }
+            }
+        }
+        if !ok { break; }
+    }
+    if ok {
+        let (a0, a1, a2) = (a[9], a[10], a[11]);
+        for c in 0..4 {
+            let t = [
+                prod_f24(a0, b[c]),
+                prod_f24(a1, b[4 + c]),
+                prod_f24(a2, b[8 + c]),
+                prod_f24(1.0, b[12 + c]),
+            ];
+            match row_sum_f24(&t, 4) {
+                Some(v) => out[12 + c] = v,
+                None => { ok = false; break; }
+            }
+        }
+    }
+    if ok {
+        out
+    } else {
+        ge_math::combine(&affine(a), b)
+    }
+}
+
+/// Bit-exact `ge_math::clip_component(v, m, c)` using 32-bit integer row sums
+/// (matching `ge_math::integer`'s algorithm, zero `f64` math).
+#[inline(always)]
+fn clip_component_fast(v: [f32; 3], m: &[f32; 16], c: usize) -> f32 {
+    #[inline(always)]
+    fn prod_term(a: f32, b: f32) -> (i32, i32) {
+        let (ba, bb) = (a.to_bits() as i32, b.to_bits() as i32);
+        let (ea, eb) = ((ba >> 23) & 255, (bb >> 23) & 255);
+        if ea == 0 || eb == 0 {
+            return (0, i32::MIN);
+        }
+        if ea == 255 || eb == 255 {
+            return (0, i32::MAX);
+        }
+        let (fa, fb) = ((ba >> 8) & 32767, (bb >> 8) & 32767);
+        let mant = 32768 + fa + fb + ((fa * fb) >> 15);
+        (if (ba ^ bb) < 0 { -mant } else { mant }, ea + eb - 269)
+    }
+    let t = [
+        prod_term(ge_math::truncate24(v[0]), m[c]),
+        prod_term(ge_math::truncate24(v[1]), m[4 + c]),
+        prod_term(ge_math::truncate24(v[2]), m[8 + c]),
+        prod_term(1.0, m[12 + c]),
+    ];
+    let top = t[0].1.max(t[1].1).max(t[2].1.max(t[3].1));
+    if top == i32::MIN {
+        return 0.0;
+    }
+    if top == i32::MAX {
+        return ge_math::clip_component(v, m, c);
+    }
+    let mut sum = 0i32;
+    for &(mant, lsb) in &t {
+        if mant == 0 { continue; }
+        let shift = top - lsb;
+        if shift < 32 {
+            sum += if mant < 0 { -((-mant) >> shift) } else { mant >> shift };
+        }
+    }
+    if sum == 0 {
+        return 0.0;
+    }
+    let a = sum.unsigned_abs();
+    let length = (32 - a.leading_zeros() as i32).clamp(1, 24);
+    let exp = top + length - 1 + 127;
+    if exp <= 0 || exp >= 255 {
+        return ge_math::clip_component(v, m, c);
+    }
+    let m16 = if length > 16 { a >> (length - 16) } else { a << (16 - length) };
+    let sign = if sum < 0 { 0x8000_0000u32 } else { 0 };
+    f32::from_bits(sign | ((exp as u32) << 23) | ((m16 & 0x7fff) << 8))
+}
+
+/// Fast direct byte-slice decoder for unmorphed, unskinned vertices.
+#[inline]
+fn fetch_from_bytes(
+    f: nativeres_core::vertex::VertexFormat,
+    layout: &nativeres_core::vertex::VertexLayout,
+    s: &[u8],
+    pos_scale: f32,
+    uv_scale: f32,
+    through: bool,
+) -> Option<Fetched> {
+    let rd_u8 = |o: usize| s[o];
+    let rd_u16 = |o: usize| u16::from_le_bytes([s[o], s[o + 1]]);
+    let rd_u32 = |o: usize| u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]);
+    let p = layout.position_offset as usize;
+    let mut position = match (f.0 >> 7) & 3 {
+        0 | 1 => [
+            rd_u8(p) as i8 as f32,
+            rd_u8(p + 1) as i8 as f32,
+            if through { rd_u8(p + 2) as f32 } else { rd_u8(p + 2) as i8 as f32 },
+        ],
+        2 => [
+            rd_u16(p) as i16 as f32,
+            rd_u16(p + 2) as i16 as f32,
+            if through { rd_u16(p + 4) as f32 } else { rd_u16(p + 4) as i16 as f32 },
+        ],
+        _ => {
+            if p & 3 != 0 { return None; }
+            [f32::from_bits(rd_u32(p)), f32::from_bits(rd_u32(p + 4)), f32::from_bits(rd_u32(p + 8))]
+        }
+    };
+    let mut texcoord = match layout.texcoord_offset {
+        None => [0.0; 2],
+        Some(o) => {
+            let o = o as usize;
+            match f.0 & 3 {
+                1 => [rd_u8(o) as f32, rd_u8(o + 1) as f32],
+                2 => [rd_u16(o) as f32, rd_u16(o + 2) as f32],
+                _ => {
+                    if o & 3 != 0 { return None; }
+                    [f32::from_bits(rd_u32(o)), f32::from_bits(rd_u32(o + 4))]
+                }
+            }
+        }
+    };
+    let color = match layout.color_offset {
+        None => None,
+        Some(o) => {
+            let o = o as usize;
+            Some(match (f.0 >> 2) & 7 {
+                4 => {
+                    let v = rd_u16(o);
+                    let r = ((v & 31) << 3) | ((v & 31) >> 2);
+                    let g = (((v >> 5) & 63) << 2) | (((v >> 5) & 63) >> 4);
+                    let b = (((v >> 11) & 31) << 3) | (((v >> 11) & 31) >> 2);
+                    0xff00_0000 | u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
+                }
+                5 => {
+                    let v = rd_u16(o);
+                    let r = ((v & 31) << 3) | ((v & 31) >> 2);
+                    let g = (((v >> 5) & 31) << 3) | (((v >> 5) & 31) >> 2);
+                    let b = (((v >> 10) & 31) << 3) | (((v >> 10) & 31) >> 2);
+                    let a = if v & 0x8000 != 0 { 0xff00_0000 } else { 0 };
+                    a | u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
+                }
+                6 => {
+                    let v = rd_u16(o);
+                    let r = (v & 15) * 17;
+                    let g = ((v >> 4) & 15) * 17;
+                    let b = ((v >> 8) & 15) * 17;
+                    let a = ((v >> 12) & 15) * 17;
+                    u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16) | (u32::from(a) << 24)
+                }
+                _ => {
+                    if o & 3 != 0 { return None; }
+                    rd_u32(o)
+                }
+            })
+        }
+    };
+    let normal = match layout.normal_offset {
+        None => None,
+        Some(o) => {
+            let o = o as usize;
+            let ns = f.normal_scale();
+            Some(match (f.0 >> 5) & 3 {
+                1 => [rd_u8(o) as i8 as f32 * ns, rd_u8(o + 1) as i8 as f32 * ns, rd_u8(o + 2) as i8 as f32 * ns],
+                2 => [rd_u16(o) as i16 as f32 * ns, rd_u16(o + 2) as i16 as f32 * ns, rd_u16(o + 4) as i16 as f32 * ns],
+                _ => {
+                    if o & 3 != 0 { return None; }
+                    [f32::from_bits(rd_u32(o)), f32::from_bits(rd_u32(o + 4)), f32::from_bits(rd_u32(o + 8))]
+                }
+            })
+        }
+    };
+    if through {
+        position[2] = if position[2] > 0.0 { position[2].min(65535.0) } else { 0.0 };
+        if (f.0 >> 7) & 3 == 1 { position = [0.0; 3]; }
+    } else {
+        position = [position[0] * pos_scale, position[1] * pos_scale, position[2] * pos_scale];
+        texcoord = [texcoord[0] * uv_scale, texcoord[1] * uv_scale];
+    }
+    Some(Fetched { position, normal, color, texcoord })
+}
+
 struct TriSetup {
-    x: [i64; 3],
-    y: [i64; 3],
+    x: [i32; 3],
+    y: [i32; 3],
+    dx1: i32,
+    dx2: i32,
+    dy1: i32,
+    dy2: i32,
     det: i64,
+    sign: i64,
     q: i64,
     e: i32,
     anchor: usize,
-    column: i64,
-    row: i64,
+    column: i32,
+    row: i32,
+    ox: i32,
+    oy: i32,
+    reach_x: u32,
+    reach_y: u32,
     right: bool,
+    fit_i64: bool,
 }
 impl TriSetup {
+    #[inline]
     fn of(tri: &[Vertex]) -> Self {
-        let x: [i64; 3] = core::array::from_fn(|i| line::subpixel(tri[i].x));
-        let y: [i64; 3] = core::array::from_fn(|i| line::subpixel(tri[i].y));
-        Self::from_xy(x, y)
+        let x: [i32; 3] = [floor_16(tri[0].x), floor_16(tri[1].x), floor_16(tri[2].x)];
+        let y: [i32; 3] = [floor_16(tri[0].y), floor_16(tri[1].y), floor_16(tri[2].y)];
+        if let Some(near) = Self::near(x, y) { return near }
+        Self::from_xy_i32([0, 1, 2].map(|i| subpixel_i32(tri[i].x)), [0, 1, 2].map(|i| subpixel_i32(tri[i].y)))
     }
-    fn from_xy(x: [i64; 3], y: [i64; 3]) -> Self {
-        let det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
-        let (q, e) = if det != 0 { ge_math::setup_recip(det.unsigned_abs()) } else { (0, 0) };
-        let mut order = [0usize, 1, 2];
-        order.sort_unstable_by_key(|&i| (y[i], x[i]));
-        let [t, m, b] = order;
+    /// `from_xy_i32` for corners within 1024 pixels, in shorter numbers.
+    #[inline]
+    fn near(x: [i32; 3], y: [i32; 3]) -> Option<Self> {
+        let within = |v: i32| (v.wrapping_add(0x3fff) as u32) < 0x7fff;
+        if !(within(x[0]) & within(x[1]) & within(x[2]) & within(y[0]) & within(y[1]) & within(y[2])) { return None }
+        let (dx1, dx2, dy1, dy2) = (x[1] - x[0], x[2] - x[0], y[1] - y[0], y[2] - y[0]);
+        // Twice the triangle's area, which its box of at most 2^15 a side holds.
+        let det = dx1 * dy2 - dx2 * dy1;
+        if det == 0 { return None }
+        let (q, e) = ge_math::setup_recip(u64::from(det.unsigned_abs()));
+        // Topmost first, then leftmost: both in one number.
+        let down = |i: usize| (y[i] << 16) + x[i];
+        let (mut t, mut m, mut b) = (0usize, 1usize, 2usize);
+        if down(m) < down(t) { core::mem::swap(&mut t, &mut m); }
+        if down(b) < down(m) { core::mem::swap(&mut m, &mut b); }
+        if down(m) < down(t) { core::mem::swap(&mut t, &mut m); }
         let right = y[t] != y[m] && y[m] != y[b] && (x[b] - x[t]) * (y[m] - y[t]) > (y[b] - y[t]) * (x[m] - x[t]);
-        let mut anchor = order[0];
+        let across = |i: usize| ((if right { -x[i] } else { x[i] }) << 16) + y[i];
+        let mut anchor = t;
+        for i in [m, b] { if across(i) < across(anchor) { anchor = i; } }
+        let column = (x[0].min(x[1]).min(x[2]) >> 4).max(0);
+        let row = (y[t] >> 4).max(0);
+        Some(Self { x, y, dx1, dx2, dy1, dy2, det: i64::from(det), sign: if det < 0 { -1 } else { 1 }, q, e, anchor, column, row,
+            ox: 16 * column + 8 - x[anchor], oy: 16 * row + 8 - y[anchor],
+            reach_x: ((x[0].max(x[1]).max(x[2]) >> 4).min(1023) - column + 4).max(0) as u32,
+            reach_y: ((y[b] >> 4).min(1023) - row + 4).max(0) as u32,
+            right, fit_i64: true })
+    }
+    /// How a plane through these heights steps, in 1/16384 for each 1/16
+    /// pixel, and where it is at the first pixel, if the steps are short
+    /// numbers. The corners must be ones that `fit_i64` allows.
+    #[inline(always)]
+    fn plane(&self, z: [i32; 3]) -> Option<(i32, i32, i64)> {
+        let (dz1, dz2) = (z[1] - z[0], z[2] - z[0]);
+        // `by` is 2 or more; only an enormous triangle's is past 31.
+        let by = (self.e + 2) as u32;
+        if by > 31 { return None }
+        let step = |a: i32, b: i32, c: i32, d: i32| -> Option<i32> {
+            let n = i64::from(a) * i64::from(b) - i64::from(c) * i64::from(d);
+            let n = (if self.sign < 0 { -n } else { n }) * self.q;
+            // `n >> by`, a word at a time, if it is one word.
+            let high = (n >> 32) as i32;
+            let low = ((n as u32) >> by | (high as u32) << (32 - by)) as i32;
+            (high >> by == low >> 31).then_some(low)
+        };
+        let (kx, ky) = (step(dz1, self.dy2, dz2, self.dy1)?, step(dz2, self.dx1, dz1, self.dx2)?);
+        let base = (i64::from(z[self.anchor]) << 14) + i64::from(kx) * i64::from(self.ox) + i64::from(ky) * i64::from(self.oy);
+        Some((kx, ky, base))
+    }
+    #[inline]
+    fn from_xy_i32(x: [i32; 3], y: [i32; 3]) -> Self {
+        let dx1 = x[1] - x[0];
+        let dx2 = x[2] - x[0];
+        let dy1 = y[1] - y[0];
+        let dy2 = y[2] - y[0];
+        let det = i64::from(dx1) * i64::from(dy2) - i64::from(dx2) * i64::from(dy1);
+        let (q, e, sign) = if det != 0 {
+            let (q, e) = ge_math::setup_recip(det.unsigned_abs());
+            (q, e, if det < 0 { -1i64 } else { 1i64 })
+        } else {
+            (0, 0, 1)
+        };
+        // Explicit 3-element sorting network (avoids generic slice sort overhead).
+        let (mut t, mut m, mut b) = (0usize, 1usize, 2usize);
+        if (y[m], x[m]) < (y[t], x[t]) { core::mem::swap(&mut t, &mut m); }
+        if (y[b], x[b]) < (y[m], x[m]) { core::mem::swap(&mut m, &mut b); }
+        if (y[m], x[m]) < (y[t], x[t]) { core::mem::swap(&mut t, &mut m); }
+        let right = y[t] != y[m] && y[m] != y[b]
+            && i64::from(x[b] - x[t]) * i64::from(y[m] - y[t]) > i64::from(y[b] - y[t]) * i64::from(x[m] - x[t]);
+        let mut anchor = t;
         if det != 0 {
-            for i in order {
+            for i in [m, b] {
                 if (if right { -x[i] } else { x[i] }, y[i]) < (if right { -x[anchor] } else { x[anchor] }, y[anchor]) {
                     anchor = i;
                 }
             }
         }
-        let (column, row) = first_pixel(&x, &y);
-        Self { x, y, det, q, e, anchor, column, row, right }
+        let column = (x[0].min(x[1]).min(x[2]) >> 4).max(0);
+        let row = (y[0].min(y[1]).min(y[2]) >> 4).max(0);
+        let ox = 16 * column + 8 - x[anchor];
+        let oy = 16 * row + 8 - y[anchor];
+        let reach_x = ((x[0].max(x[1]).max(x[2]) >> 4).min(1023) - column + 4).max(0) as u32;
+        let reach_y = ((y[0].max(y[1]).max(y[2]) >> 4).min(1023) - row + 4).max(0) as u32;
+        let fit_i64 = q.unsigned_abs() < (1u64 << 20)
+            && dx1.unsigned_abs() <= (1u32 << 15)
+            && dx2.unsigned_abs() <= (1u32 << 15)
+            && dy1.unsigned_abs() <= (1u32 << 15)
+            && dy2.unsigned_abs() <= (1u32 << 15)
+            && x[anchor].unsigned_abs() < (1u32 << 16)
+            && y[anchor].unsigned_abs() < (1u32 << 16)
+            && (16 * column + 8).unsigned_abs() < (1u32 << 16)
+            && (16 * row + 8).unsigned_abs() < (1u32 << 16);
+        Self { x, y, dx1, dx2, dy1, dy2, det, sign, q, e, anchor, column, row, ox, oy, reach_x, reach_y, right, fit_i64 }
     }
+}
+
+/// Bit-exact `fixed_plane_with` specialized for `f32` inputs using `i32`/`i64`
+/// arithmetic (zero `f64`, zero `i128` on the common path). Falls back to
+/// `fixed_plane_with` for extreme exponents, non-finite values, or wide coords.
+#[inline]
+fn fixed_plane_f32_fast(setup: &TriSetup, value: &[f32; 3], post: f32, through: bool, need_gradient: bool) -> Option<([[f32; 4]; 2], f64)> {
+    if !setup.fit_i64 {
+        return fixed_plane_with(setup, &[f64::from(value[0]), f64::from(value[1]), f64::from(value[2])], f64::from(post), through, true);
+    }
+    if !through && post == 1.0 && setup.det != 0 {
+        // Values with an ordinary exponent, or zero.
+        let bits = value.map(f32::to_bits);
+        let field = |b: u32| (b >> 23 & 255) as i32;
+        let top = field(bits[0]).max(field(bits[1])).max(field(bits[2]));
+        let whole = |b: u32| {
+            let e = field(b);
+            if e == 0 { return if b << 1 == 0 { Some(0) } else { None } }
+            let z = ((b & 0x7f_ffff | 0x80_0000) >> (9 + top - e).min(31)) as i32;
+            Some(if b >> 31 != 0 { -z } else { z })
+        };
+        if (16..=250).contains(&top) {
+            if let (Some(z0), Some(z1), Some(z2)) = (whole(bits[0]), whole(bits[1]), whole(bits[2])) {
+                if let Some((kx, ky, base)) = setup.plane([z0, z1, z2]) {
+                    // A step is 16 times k over 16384.
+                    let (step_x, step_y, at) = (kx >> 10, ky >> 10, base >> 14);
+                    let reach = u64::from(setup.reach_x) * u64::from(step_x.unsigned_abs())
+                        + u64::from(setup.reach_y) * u64::from(step_y.unsigned_abs());
+                    if at.unsigned_abs() + reach >= 1 << 24 { return None; }
+                    let down = f32::from_bits((top as u32 - 14) << 23);
+                    let gradient = if need_gradient { f64::from(kx.unsigned_abs().max(ky.unsigned_abs())) * (16.0 / 16384.0) * f64::from(down) } else { 0.0 };
+                    return Some(([[at as i32 as f32, step_x as f32, step_y as f32, down],
+                        [(base as i32 & 16383) as f32, ((kx & 1023) << 4) as f32, ((ky & 1023) << 4) as f32, 0.0]], gradient));
+                }
+            }
+        }
+    }
+    let mut top = i32::MIN;
+    let b0 = value[0].to_bits();
+    let b1 = value[1].to_bits();
+    let b2 = value[2].to_bits();
+    let e0 = ((b0 >> 23) & 0xff) as i32;
+    let e1 = ((b1 >> 23) & 0xff) as i32;
+    let e2 = ((b2 >> 23) & 0xff) as i32;
+    if e0 == 255 || e1 == 255 || e2 == 255 || (e0 == 0 && (b0 & 0x7fff_ffff) != 0)
+        || (e1 == 0 && (b1 & 0x7fff_ffff) != 0) || (e2 == 0 && (b2 & 0x7fff_ffff) != 0) {
+        return fixed_plane_with(setup, &[f64::from(value[0]), f64::from(value[1]), f64::from(value[2])], f64::from(post), through, true);
+    }
+    if e0 != 0 { top = top.max(e0 - 127); }
+    if e1 != 0 { top = top.max(e1 - 127); }
+    if e2 != 0 { top = top.max(e2 - 127); }
+    let shift = if top == i32::MIN { 0 } else { 14 - top };
+    if !(-126..=126).contains(&shift) || !(-126..=126).contains(&-shift) {
+        return fixed_plane_with(setup, &[f64::from(value[0]), f64::from(value[1]), f64::from(value[2])], f64::from(post), through, true);
+    }
+    let scale_i32 = |bits: u32, e: i32| -> i32 {
+        if e == 0 { return 0; }
+        let mant = ((bits & 0x007f_ffff) | 0x0080_0000) as i32;
+        let bit_shift = e - 127 + shift - 23;
+        let mag = if bit_shift >= 0 { mant << bit_shift } else if bit_shift > -32 { mant >> (-bit_shift) } else { 0 };
+        if (bits & 0x8000_0000) != 0 { -mag } else { mag }
+    };
+    let z = [scale_i32(b0, e0), scale_i32(b1, e1), scale_i32(b2, e2)];
+    let anchor = if setup.det != 0 { setup.anchor } else { 0 };
+    let (kx, ky) = if setup.det != 0 {
+        let dz1 = z[1] - z[0];
+        let dz2 = z[2] - z[0];
+        let nx = i64::from(dz1) * i64::from(setup.dy2) - i64::from(dz2) * i64::from(setup.dy1);
+        let ny = i64::from(dz2) * i64::from(setup.dx1) - i64::from(dz1) * i64::from(setup.dx2);
+        ((setup.sign * nx * setup.q) >> (setup.e + 2), (setup.sign * ny * setup.q) >> (setup.e + 2))
+    } else {
+        (0i64, 0i64)
+    };
+    if kx == 0 && ky == 0 && through {
+        let flat = value[anchor] * post;
+        if !flat.is_finite() { return None; }
+        return Some(([[flat, 0.0, 0.0, 1.0], [0.0; 4]], 0.0));
+    }
+    if kx.unsigned_abs() >= (1u64 << 44) || ky.unsigned_abs() >= (1u64 << 44) {
+        return fixed_plane_with(setup, &[f64::from(value[0]), f64::from(value[1]), f64::from(value[2])], f64::from(post), through, true);
+    }
+    let base = (i64::from(z[anchor]) << 14) + kx * i64::from(setup.ox) + ky * i64::from(setup.oy);
+    let whole = base >> 14;
+    let part = (base - (whole << 14)) as i32;
+    let kx16 = kx * 16;
+    let ky16 = ky * 16;
+    let step_x = kx16 >> 14;
+    let rest_x = (kx16 - (step_x << 14)) as i32;
+    let step_y = ky16 >> 14;
+    let rest_y = (ky16 - (step_y << 14)) as i32;
+    if whole.unsigned_abs() + u64::from(setup.reach_x) * step_x.unsigned_abs() + u64::from(setup.reach_y) * step_y.unsigned_abs() >= 1 << 24 {
+        return None;
+    }
+    let down = f32::from_bits(((-shift + 127) as u32) << 23);
+    let scale_out = if post == 1.0 { down } else { (f64::from(down) * f64::from(post)) as f32 };
+    let gradient = if need_gradient { (kx.abs().max(ky.abs()) as f64) * (16.0 / 16384.0) * f64::from(down) } else { 0.0 };
+    Some(([[(whole as i32) as f32, (step_x as i32) as f32, (step_y as i32) as f32, scale_out],
+        [part as f32, rest_x as f32, rest_y as f32, 0.0]], gradient))
 }
 
 fn fixed_plane_with(setup: &TriSetup, value: &[f64; 3], post: f64, through: bool, allow_i64: bool) -> Option<([[f32; 4]; 2], f64)> {
@@ -2312,7 +3091,7 @@ fn fixed_plane_with(setup: &TriSetup, value: &[f64; 3], post: f64, through: bool
         if !(-9.0e18..9.0e18).contains(&scaled) { return None; }
         z[i] = scaled as i64;
     }
-    let (x, y, det) = (&setup.x, &setup.y, setup.det);
+    let (x, y, det) = (setup.x.map(i64::from), setup.y.map(i64::from), setup.det);
     let (mut kx, mut ky) = (0i128, 0i128);
     let anchor = if det != 0 { setup.anchor } else { 0usize };
     if det != 0 {
@@ -2349,7 +3128,7 @@ fn fixed_plane_with(setup: &TriSetup, value: &[f64; 3], post: f64, through: bool
         if !flat.is_finite() { return None; }
         return Some(([[flat as f32, 0.0, 0.0, 1.0], [0.0; 4]], 0.0));
     }
-    let (column, row) = (setup.column, setup.row);
+    let (column, row) = (i64::from(setup.column), i64::from(setup.row));
     let base = if allow_i64
         && z[anchor].unsigned_abs() <= (1u64 << 18)
         && kx.unsigned_abs() < (1u128 << 44)
@@ -2371,14 +3150,14 @@ fn fixed_plane_with(setup: &TriSetup, value: &[f64; 3], post: f64, through: bool
     let (step_x, rest_x) = split(16 * kx);
     let (step_y, rest_y) = split(16 * ky);
     let reach = |c: &[i64; 3], from: i64| ((c[0].max(c[1]).max(c[2]) >> 4).min(1023) - from + 4).max(0) as u128;
-    if whole.unsigned_abs() + reach(x, column) * step_x.unsigned_abs() + reach(y, row) * step_y.unsigned_abs() >= 1 << 24 { return None; }
+    if whole.unsigned_abs() + reach(&x, column) * step_x.unsigned_abs() + reach(&y, row) * step_y.unsigned_abs() >= 1 << 24 { return None; }
     let gradient = (kx.abs().max(ky.abs()) as f64) * (16.0 / 16384.0) * down;
     Some(([[whole as f32, step_x as f32, step_y as f32, (down * post) as f32],
         [part as f32, rest_x as f32, rest_y as f32, 0.0]], gradient))
 }
 
 fn fixed_plane(x: &[i64; 3], y: &[i64; 3], value: &[f64; 3], post: f64, through: bool) -> Option<([[f32; 4]; 2], f64)> {
-    let setup = TriSetup::from_xy(*x, *y);
+    let setup = TriSetup::from_xy_i32([x[0] as i32, x[1] as i32, x[2] as i32], [y[0] as i32, y[1] as i32, y[2] as i32]);
     fixed_plane_with(&setup, value, post, through, true)
 }
 
@@ -2426,19 +3205,43 @@ fn edge_functions(tri:&[Vertex])->[[f32;4];3] {
 // A triangle's planes. Through mode keeps texel coordinates in the plane and
 // divides afterwards, which sets the plane's own quantum; the decoder has
 // already normalized the coordinates, so they go back to texels first.
-fn tri_uv_planes_with(setup: &TriSetup, tri: &[Vertex], tw: u32, th: u32, through: bool) -> Option<([[f32; 4]; 6], f32)> {
+fn tri_uv_planes_with_r(setup: &TriSetup, tri: &[Vertex], pre_r: Option<[f32; 3]>, tw: u32, th: u32, through: bool, need_gradient: bool) -> Option<([[f32; 4]; 6], f32)> {
     let size = if through { (tw.max(1) as f32, th.max(1) as f32) } else { (1.0, 1.0) };
-    let (mut s, mut t, mut q) = ([0.0; 3], [0.0; 3], [0.0; 3]);
-    for i in 0..3 { (s[i], t[i], q[i]) = vertex_stq(&tri[i], through, size)?; }
-    let after = |n: u32| if through { 1.0 / f64::from(n.max(1)) } else { 1.0 };
-    let (mut ps, gs) = fixed_plane_with(setup, &s, after(tw), through, true)?;
-    let (mut pt, gt) = fixed_plane_with(setup, &t, after(th), through, true)?;
+    let (mut s, mut t, mut q) = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3]);
+    for i in 0..3 {
+        let v = &tri[i];
+        let r = if through {
+            1.0f32
+        } else if let Some(rs) = pre_r {
+            if rs[i] == 0.0 { return None; }
+            rs[i]
+        } else {
+            let w = ge_math::truncate24(v.w);
+            if !(w > 0.0) || !w.is_finite() { return None; }
+            recip_fast(w)
+        };
+        s[i] = product_to_f24_fast(ge_math::truncate24(v.u * size.0), r);
+        t[i] = product_to_f24_fast(ge_math::truncate24(v.v * size.1), r);
+        q[i] = if v.q == 1.0 { r } else { product_to_f24_fast(ge_math::truncate24(v.q), r) };
+    }
+    let after = |n: u32| if through { 1.0 / (n.max(1) as f32) } else { 1.0 };
+    let (mut ps, gs) = fixed_plane_f32_fast(setup, &s, after(tw), through, need_gradient)?;
+    let (mut pt, gt) = fixed_plane_f32_fast(setup, &t, after(th), through, need_gradient)?;
     (ps[1][3], pt[1][3]) = (setup.column as f32, setup.row as f32);
-    let (mut pq, _) = fixed_plane_with(setup, &q, 1.0, through, true)?;
+    let (mut pq, _) = fixed_plane_f32_fast(setup, &q, 1.0, through, false)?;
     // Which of four pixels in a row gives them all their mip level.
     pq[1][3] = if setup.right { 2.0 } else { 1.0 };
-    let (fs, ft) = if through { (1.0, 1.0) } else { (f64::from(tw.max(1)), f64::from(th.max(1))) };
-    Some(([ps[0], ps[1], pt[0], pt[1], pq[0], pq[1]], (gs * fs).max(gt * ft) as f32))
+    let gradient = if need_gradient {
+        let (fs, ft) = if through { (1.0, 1.0) } else { (f64::from(tw.max(1)), f64::from(th.max(1))) };
+        (gs * fs).max(gt * ft) as f32
+    } else {
+        0.0
+    };
+    Some(([ps[0], ps[1], pt[0], pt[1], pq[0], pq[1]], gradient))
+}
+#[cfg(test)]
+fn tri_uv_planes_with(setup: &TriSetup, tri: &[Vertex], tw: u32, th: u32, through: bool) -> Option<([[f32; 4]; 6], f32)> {
+    tri_uv_planes_with_r(setup, tri, None, tw, th, through, true)
 }
 #[cfg(test)]
 fn tri_uv_planes(tri: &[Vertex], tw: u32, th: u32, through: bool) -> Option<([[f32; 4]; 6], f32)> {
@@ -2511,41 +3314,65 @@ fn sprite_uv_planes(a:&Vertex,b:&Vertex,through:bool,tw:u32,th:u32)->Option<([[f
 /// and what is left of them in 1/16384, so that both are exact in the shader;
 /// that pixel's column and row come last in each.
 fn depth_plane_with_mode(setup: &TriSetup, v: &[Vertex], allow_i64: bool) -> [[f32; 4]; 2] {
-    let z = [0, 1, 2].map(|i| (v[i].z * DEPTHS) as i64);
+    if allow_i64 && setup.fit_i64
+        && (0.0..=1.0).contains(&v[0].z)
+        && (0.0..=1.0).contains(&v[1].z)
+        && (0.0..=1.0).contains(&v[2].z)
+    {
+        let z = [(v[0].z * DEPTHS) as i32, (v[1].z * DEPTHS) as i32, (v[2].z * DEPTHS) as i32];
+        if (z[0] == z[1] && z[0] == z[2]) || setup.det == 0 {
+            return [[z[0] as f32, 0.0, 0.0, 0.0], [0.0; 4]];
+        }
+        if let Some((kx, ky, base)) = setup.plane(z) {
+            if let Ok(at) = i32::try_from(base >> 14) {
+                return [[at as f32, (kx >> 10) as f32, (ky >> 10) as f32, setup.column as f32],
+                    [(base as i32 & 16383) as f32, ((kx & 1023) << 4) as f32, ((ky & 1023) << 4) as f32, setup.row as f32]];
+            }
+        }
+        let dz1 = z[1] - z[0];
+        let dz2 = z[2] - z[0];
+        let nx = (i64::from(dz1) * i64::from(setup.dy2) - i64::from(dz2) * i64::from(setup.dy1)) * setup.sign;
+        let ny = (i64::from(dz2) * i64::from(setup.dx1) - i64::from(dz1) * i64::from(setup.dx2)) * setup.sign;
+        let kx = (nx * setup.q) >> (setup.e + 2);
+        let ky = (ny * setup.q) >> (setup.e + 2);
+        if kx.unsigned_abs() < (1u64 << 40) && ky.unsigned_abs() < (1u64 << 40) {
+            let k = setup.anchor;
+            let base = (i64::from(z[k]) << 14) + kx * i64::from(setup.ox) + ky * i64::from(setup.oy);
+            if base.unsigned_abs() < (1u64 << 45) {
+                let kx16 = kx * 16;
+                let ky16 = ky * 16;
+                let whole = |val: i64| ((val >> 14) as i32) as f32;
+                let part = |val: i64| ((val & 16383) as i32) as f32;
+                return [
+                    [whole(base), whole(kx16), whole(ky16), setup.column as f32],
+                    [part(base), part(kx16), part(ky16), setup.row as f32],
+                ];
+            }
+        }
+        let k = setup.anchor;
+        let base = (i64::from(z[k]) << 14) + kx * i64::from(setup.ox) + ky * i64::from(setup.oy);
+        let whole = |val: i64| (val >> 14) as f32;
+        let part = |val: i64| ((val & 16383) as i32) as f32;
+        return [
+            [whole(base), whole(kx * 16), whole(ky * 16), setup.column as f32],
+            [part(base), part(kx * 16), part(ky * 16), setup.row as f32],
+        ];
+    }
+    let z = [(v[0].z * DEPTHS) as i64, (v[1].z * DEPTHS) as i64, (v[2].z * DEPTHS) as i64];
     let flat = [[z[0] as f32, 0.0, 0.0, 0.0], [0.0; 4]];
-    if z[0] == z[1] && z[0] == z[2] { return flat; }
-    let det = setup.det;
-    if det == 0 { return flat; }
-    let (x, y) = (&setup.x, &setup.y);
-    let dx1 = x[1] - x[0];
-    let dx2 = x[2] - x[0];
-    let dy1 = y[1] - y[0];
-    let dy2 = y[2] - y[0];
+    if z[0] == z[1] && z[0] == z[2] || setup.det == 0 { return flat; }
     let dz1 = z[1] - z[0];
     let dz2 = z[2] - z[0];
-    let sign = det.signum();
-    let (kx, ky) = if allow_i64
-        && setup.q.unsigned_abs() < (1u64 << 20)
-        && dx1.unsigned_abs() <= (1u64 << 15)
-        && dx2.unsigned_abs() <= (1u64 << 15)
-        && dy1.unsigned_abs() <= (1u64 << 15)
-        && dy2.unsigned_abs() <= (1u64 << 15)
-        && dz1.unsigned_abs() <= (1u64 << 16)
-        && dz2.unsigned_abs() <= (1u64 << 16)
-    {
-        let nx = (dz1 * dy2 - dz2 * dy1) * sign;
-        let ny = (dz2 * dx1 - dz1 * dx2) * sign;
-        ((nx * setup.q) >> (setup.e + 2), (ny * setup.q) >> (setup.e + 2))
-    } else {
-        let gradient = |n: i64| (i128::from(n * sign) * i128::from(setup.q) >> (setup.e + 2)) as i64;
-        (gradient(dz1 * dy2 - dz2 * dy1), gradient(dz2 * dx1 - dz1 * dx2))
-    };
+    let gradient = |n: i64| (i128::from(n * setup.sign) * i128::from(setup.q) >> (setup.e + 2)) as i64;
+    let (kx, ky) = (
+        gradient(dz1 * i64::from(setup.dy2) - dz2 * i64::from(setup.dy1)),
+        gradient(dz2 * i64::from(setup.dx1) - dz1 * i64::from(setup.dx2)),
+    );
     let k = setup.anchor;
-    let (column, row) = (setup.column, setup.row);
-    let base = (z[k] << 14) + kx * (column * 16 + 8 - x[k]) + ky * (row * 16 + 8 - y[k]);
-    let whole = |v: i64| (v >> 14) as f32;
-    let part = |v: i64| (v & 16383) as f32;
-    [[whole(base), whole(kx * 16), whole(ky * 16), column as f32], [part(base), part(kx * 16), part(ky * 16), row as f32]]
+    let base = (z[k] << 14) + kx * i64::from(setup.ox) + ky * i64::from(setup.oy);
+    let whole = |val: i64| (val >> 14) as f32;
+    let part = |val: i64| (val & 16383) as f32;
+    [[whole(base), whole(kx * 16), whole(ky * 16), setup.column as f32], [part(base), part(kx * 16), part(ky * 16), setup.row as f32]]
 }
 fn depth_plane_with(setup: &TriSetup, v: &[Vertex]) -> [[f32; 4]; 2] {
     depth_plane_with_mode(setup, v, true)
@@ -2649,7 +3476,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     ge.textures.last = None;
     let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
-    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, generated_normals: false, on_screen: ge.on_screen };
+    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, generated_normals: false, on_screen: ge.on_screen, texture_dirty: true };
     let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
     ge.on_screen = visitor.on_screen;
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }
@@ -3703,7 +4530,7 @@ mod tests {
         let mut textures = Textures::new();
         let mut vram = Vram::new();
         let host = Host { read, write: None, draw: None, buffers: None, user: (&mut rig as *mut Rig).cast() };
-        let (w,h,_,p) = textures.decode(&state, &mut vram, &host).unwrap();
+        let (w,h,_,p) = textures.decode(&state, &mut vram, &host, true).unwrap();
         assert_eq!((w,h), (8,4));
         let image = unsafe { slice::from_raw_parts(p.cast::<u32>(), 32) };
         assert_eq!(&image[8..16], &[0xff000004,0xff000005,0xff000006,0xff000007,0xff000008,0xff000009,0xff00000a,0xff00000b]);
@@ -4251,7 +5078,7 @@ mod tests {
         textures.palette[7] = 0xff12_3456;
         let mut vram = Vram::new();
         let host = Host { read: read_ram, write: None, draw: None, buffers: None, user: (&mut ram as *mut Vec<u8>).cast() };
-        let (w, h, levels, ptr) = textures.decode(&ge, &mut vram, &host).expect("decode");
+        let (w, h, levels, ptr) = textures.decode(&ge, &mut vram, &host, true).expect("decode");
         assert_eq!((w, h, levels), (512, 256, 1));
         let last = unsafe { ptr.cast::<u32>().add(255 * 512 + 511).read() };
         assert_eq!(last, 0xff12_3456);
@@ -4513,6 +5340,272 @@ mod tests {
         // Shifting upward (-1y) never writes ahead of reading, so it stays one draw.
         let up = run(1, 0, 34, 33);
         assert_eq!(up.len(), 1);
+    }
+
+    #[test]
+    fn combined_transform_preserves_ge_product_order() {
+        let world = [1., 0., 0., 0., 1., 0., 0., 0., 1., 65536., 0., 0.];
+        let mut view = world;
+        view[9] = -65536.;
+        let mut projection = affine(&world);
+        projection[12] = 1.;
+        let (combined, world_view) = transform_matrices(&world, &view, &projection);
+        assert_eq!(world_view[12], 0.);
+        assert_eq!(combined[12], 1.);
+        assert_ne!(combine_affine_fast(&world, &combine_affine_fast(&view, &projection))[12], combined[12]);
+    }
+
+    #[test]
+    fn fast_math_helpers_are_bit_exact() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        fn next_u32(seed: &mut u64) -> u32 {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed as u32
+        }
+        fn rand_f24(seed: &mut u64) -> f32 {
+            let r = next_u32(seed);
+            if r & 63 == 0 { return if r & 64 != 0 { -0.0 } else { 0.0 }; }
+            let sign = r & 0x8000_0000;
+            let exp = ((r >> 23) & 0x7f) + 64;
+            let mant = r & 0x007f_ff00;
+            f32::from_bits(sign | (exp << 23) | mant)
+        }
+
+        // 1. subpixel_i32 vs line::subpixel on edge cases + 100k random values.
+        let edges = [
+            0.0f32, -0.0, 0.0625, -0.0625, 0.5, -0.5, 479.9999, -479.9999,
+            1_048_576.0, -1_048_576.0, 1_048_577.0, -1_048_577.0, 1e30, -1e30,
+            f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(1),
+            f32::from_bits(0x8000_0001), f32::MIN_POSITIVE, -f32::MIN_POSITIVE,
+        ];
+        for &x in &edges {
+            assert_eq!(i64::from(subpixel_i32(x)), line::subpixel(x), "edge subpixel {x:?}");
+        }
+        for _ in 0..100_000 {
+            let x = f32::from_bits(next_u32(&mut seed));
+            assert_eq!(i64::from(subpixel_i32(x)), line::subpixel(x), "rand subpixel {x:?}");
+        }
+
+        // 2. recip_fast vs ge_math::recip on normal float24s (including wide exp).
+        for _ in 0..100_000 {
+            let w = rand_f24(&mut seed);
+            if w == 0.0 || ((w.to_bits() >> 23) & 0xff) >= 253 { continue; }
+            assert_eq!(recip_fast(w).to_bits(), ge_math::recip(w).to_bits(), "recip {w:?}");
+        }
+
+        // 3. product_to_f24_fast vs ge_math::product_to_f24.
+        for &a in &[0.0f32, -0.0, 1.0, -1.0, f32::MIN_POSITIVE, f32::MAX, f32::INFINITY, f32::NAN] {
+            for &b in &[0.0f32, -0.0, 2.5, -0.3333, f32::MIN_POSITIVE, f32::MAX, f32::INFINITY, f32::NAN] {
+                assert_eq!(
+                    product_to_f24_fast(a, b).to_bits(),
+                    ge_math::product_to_f24(f64::from(a) * f64::from(b)).to_bits(),
+                    "product edge {a:?} * {b:?}"
+                );
+            }
+        }
+        for _ in 0..100_000 {
+            let (a, b) = (rand_f24(&mut seed), rand_f24(&mut seed));
+            assert_eq!(
+                product_to_f24_fast(a, b).to_bits(),
+                ge_math::product_to_f24(f64::from(a) * f64::from(b)).to_bits(),
+                "product rand {a:?} * {b:?}"
+            );
+        }
+
+        // 4. combine_affine_fast vs ge_math::combine & clip_component_fast vs ge_math::clip_component.
+        for _ in 0..2_000 {
+            let a: [f32; 12] = core::array::from_fn(|_| rand_f24(&mut seed));
+            let b: [f32; 16] = core::array::from_fn(|_| rand_f24(&mut seed));
+            let mut aff = [0.0f32; 16];
+            for c in 0..3 { for k in 0..4 { aff[k * 4 + c] = a[k * 3 + c]; } }
+            aff[15] = 1.0;
+            let got_m = combine_affine_fast(&a, &b);
+            let want_m = ge_math::combine(&aff, &b);
+            for i in 0..16 {
+                assert_eq!(got_m[i].to_bits(), want_m[i].to_bits(), "combine[{i}]");
+            }
+            for _ in 0..50 {
+                let v = [f32::from_bits(next_u32(&mut seed) & 0xbf7f_ffff), rand_f24(&mut seed), rand_f24(&mut seed)];
+                for c in 0..4 {
+                    let want = ge_math::clip_component(v, &got_m, c);
+                    assert_eq!(clip_component_fast(v, &got_m, c).to_bits(), want.to_bits(), "clip_c[{c}]");
+                }
+            }
+        }
+
+        // 5. fixed_plane_f32_fast vs fixed_plane_with(..., false) & depth_plane_with_mode.
+        for through in [false, true] {
+            for _ in 0..5_000 {
+                let mkv = |x: f32, y: f32, z: f32| Vertex { x, y, z, rgba: 0, u: 0.0, v: 0.0, w: 1.0, fog: 1.0, q: 1.0, specular: 0 };
+                let tri = [
+                    mkv((next_u32(&mut seed) % 480) as f32 + (next_u32(&mut seed) % 16) as f32 / 16.0,
+                        (next_u32(&mut seed) % 272) as f32 + (next_u32(&mut seed) % 16) as f32 / 16.0,
+                        (next_u32(&mut seed) % 65536) as f32 / DEPTHS),
+                    mkv((next_u32(&mut seed) % 480) as f32 + (next_u32(&mut seed) % 16) as f32 / 16.0,
+                        (next_u32(&mut seed) % 272) as f32 + (next_u32(&mut seed) % 16) as f32 / 16.0,
+                        (next_u32(&mut seed) % 65536) as f32 / DEPTHS),
+                    mkv((next_u32(&mut seed) % 480) as f32 + (next_u32(&mut seed) % 16) as f32 / 16.0,
+                        (next_u32(&mut seed) % 272) as f32 + (next_u32(&mut seed) % 16) as f32 / 16.0,
+                        (next_u32(&mut seed) % 65536) as f32 / DEPTHS),
+                ];
+                let setup = TriSetup::of(&tri);
+                assert_eq!(depth_plane_with_mode(&setup, &tri, true), depth_plane_with_mode(&setup, &tri, false));
+                let vals = [rand_f24(&mut seed), rand_f24(&mut seed), rand_f24(&mut seed)];
+                let vals_f64 = [f64::from(vals[0]), f64::from(vals[1]), f64::from(vals[2])];
+                let post = if through { 1.0 / 64.0 } else { 1.0 };
+                let fast = fixed_plane_f32_fast(&setup, &vals, post, through, true);
+                let slow = fixed_plane_with(&setup, &vals_f64, f64::from(post), through, false);
+                assert_eq!(fast.is_some(), slow.is_some());
+                if let (Some((pf, gf)), Some((ps, gs))) = (fast, slow) {
+                    assert_eq!(pf[0].map(f32::to_bits), ps[0].map(f32::to_bits));
+                    assert_eq!(pf[1].map(f32::to_bits), ps[1].map(f32::to_bits));
+                    assert_eq!(gf.to_bits(), gs.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_vertex_decoders_match_reference() {
+        struct SliceMem<'a>(&'a [u8]);
+        impl PspMemory for SliceMem<'_> {
+            fn read_u8(&mut self, addr: u32) -> Option<u8> { self.0.get((addr - 0x0800_4000) as usize).copied() }
+            fn read_u16(&mut self, addr: u32) -> Option<u16> {
+                let o = (addr - 0x0800_4000) as usize;
+                Some(u16::from_le_bytes(self.0.get(o..o + 2)?.try_into().ok()?))
+            }
+            fn read_u32(&mut self, addr: u32) -> Option<u32> {
+                let o = (addr - 0x0800_4000) as usize;
+                Some(u32::from_le_bytes(self.0.get(o..o + 4)?.try_into().ok()?))
+            }
+            fn read_words(&mut self, addr: u32, out: &mut [u32]) -> Option<()> {
+                let o = (addr - 0x0800_4000) as usize;
+                let s = self.0.get(o..o + out.len() * 4)?;
+                for (i, w) in out.iter_mut().enumerate() {
+                    *w = u32::from_le_bytes(s[i * 4..i * 4 + 4].try_into().unwrap());
+                }
+                Some(())
+            }
+        }
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (seed >> 32) as u32 };
+        let fmts = [
+            0x0000_019fu32, // TEX_32F | COL_8888 | POS_32F (24B)
+            0x0000_01ffu32, // TEX_32F | COL_8888 | NOR_32F | POS_32F (36B)
+            0x0000_019cu32, // COL_8888 | POS_32F (16B)
+            0x0000_0183u32, // TEX_32F | POS_32F (20B)
+            0x0000_0111u32, // TEX_8 | COL_5650 | POS_16
+            0x0000_015au32, // TEX_16 | COL_4444 | NOR_8 | POS_16
+            0x0000_0135u32, // TEX_8 | COL_5551 | NOR_16 | POS_8
+            0x0080_019fu32, // through-mode TEX_32F | COL_8888 | POS_32F
+            0x0080_0112u32, // through-mode TEX_16 | COL_5650 | POS_16
+        ];
+        for raw_fmt in fmts {
+            let mut ge = GeState::new();
+            ge.set_register(Command((u32::from(op::VERTEX_TYPE) << 24) | raw_fmt));
+            let f = ge.vertex_format();
+            let layout = ge.vertex_layout();
+            let stride = layout.size as usize;
+            let mut bytes = vec![0u8; stride + 8];
+            for b in &mut bytes[..stride] { *b = next() as u8; }
+            let got = fetch_from_bytes(f, &layout, &bytes[..stride], f.position_scale(), f.texcoord_scale(), f.is_through()).expect("decode");
+            ge.vertex_address = 0x0800_4000;
+            let mut mem = SliceMem(&bytes);
+            let want = fetch(&ge, &mut mem, f, 0, &[1.0; 8], 0).expect("ref fetch");
+            assert_eq!(got.color, want.color, "fmt={raw_fmt:#x} color");
+            for k in 0..3 {
+                assert_eq!(got.position[k].to_bits(), want.position[k].to_bits(), "fmt={raw_fmt:#x} pos[{k}]");
+            }
+            for k in 0..2 {
+                assert_eq!(got.texcoord[k].to_bits(), want.texcoord[k].to_bits(), "fmt={raw_fmt:#x} uv[{k}]");
+            }
+            match (got.normal, want.normal) {
+                (Some(a), Some(b)) => for k in 0..3 { assert_eq!(a[k].to_bits(), b[k].to_bits(), "fmt={raw_fmt:#x} nor[{k}]"); },
+                (None, None) => {}
+                _ => panic!("fmt={raw_fmt:#x} normal presence mismatch"),
+            }
+        }
+    }
+
+    #[test]
+    fn strip_fan_and_indexed_vertex_reuse_match_expanded_triangles() {
+        let mut rig = Rig { ram: vec![0; 0x8000], ..Rig::new() };
+        let verts: [[f32; 6]; 4] = [
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 0.0, 1.0, 1.0],
+        ];
+        let mut vwords = Vec::new();
+        let colors = [0xffff_0000u32, 0xff00_ff00, 0xff00_00ff, 0xffff_ff00];
+        for (i, v) in verts.iter().enumerate() {
+            vwords.push(v[4].to_bits());
+            vwords.push(v[5].to_bits());
+            vwords.push(colors[i]);
+            vwords.push((v[0] * 100.0 + 10.0).to_bits());
+            vwords.push((v[1] * 100.0 + 10.0).to_bits());
+            vwords.push(100.0f32.to_bits());
+        }
+        rig.words(0x4000, &vwords);
+        let run_case = |rig: &mut Rig, prim: u32, count: u32, vtype: u32, idx_addr: Option<u32>| -> Vec<[u32; 6]> {
+            let mut list = vec![
+                0x9c00_0000, 0x9d00_0000 | 512, 0xd200_0003,
+                0x1600_0000 | (271 << 10) | 479,
+                0xd400_0000, 0xd500_0000 | (271 << 10) | 479,
+                0x1200_0000 | vtype,
+                0x0100_4000,
+                0x1000_0000,
+            ];
+            if let Some(ia) = idx_addr {
+                list.push(0x0200_0000 | ia);
+            }
+            list.push(0x0400_0000 | (prim << 16) | count);
+            list.push(0x0f00_0000);
+            list.push(0x0c00_0000);
+            rig.words(0x1000, &list);
+            let mut drawn: Vec<[u32; 6]> = Vec::new();
+            struct Ctx<'a> { rig: &'a Rig, drawn: &'a mut Vec<[u32; 6]> }
+            extern "C" fn rd2(u: *mut c_void, a: u32, n: u32) -> *const u8 {
+                let c = unsafe { &*(u as *const Ctx) };
+                let off = (a & 0x00ff_ffff) as usize;
+                if off + n as usize <= c.rig.ram.len() { unsafe { c.rig.ram.as_ptr().add(off) } } else { core::ptr::null() }
+            }
+            extern "C" fn dr2(u: *mut c_void, v: *const Vertex, n: u32, _: *const Raster) -> i32 {
+                let c = unsafe { &mut *(u as *mut Ctx) };
+                for tri in unsafe { core::slice::from_raw_parts(v, n as usize) }.chunks_exact(3) {
+                    c.drawn.push([
+                        tri[0].x.to_bits(), tri[0].y.to_bits(), tri[0].rgba,
+                        tri[1].x.to_bits(), tri[2].x.to_bits(), tri[2].rgba,
+                    ]);
+                }
+                0
+            }
+            let mut ge = Ge::new();
+            assert_eq!(unsafe { ge_start(&mut ge, 0x0800_1000) }, 0);
+            let mut ctx = Ctx { rig, drawn: &mut drawn };
+            let rc = unsafe { ge_run(&mut ge, 0, 1000, Some(rd2), Some(dr2), (&mut ctx as *mut Ctx).cast()) };
+            assert_eq!(rc, 0);
+            drawn
+        };
+        let strip_idx_u16: [u16; 4] = [0, 1, 2, 3];
+        let tri_idx_u16: [u16; 6] = [0, 1, 2, 2, 1, 3];
+        let fan_tri_idx_u16: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        rig.ram[0x6000..0x6008].copy_from_slice(unsafe { slice::from_raw_parts(strip_idx_u16.as_ptr().cast(), 8) });
+        rig.ram[0x6100..0x610c].copy_from_slice(unsafe { slice::from_raw_parts(tri_idx_u16.as_ptr().cast(), 12) });
+        rig.ram[0x6200..0x620c].copy_from_slice(unsafe { slice::from_raw_parts(fan_tri_idx_u16.as_ptr().cast(), 12) });
+        let vtype_base = 0x0080_019fu32;
+        let strip_non_idx = run_case(&mut rig, 4, 4, vtype_base, None);
+        let strip_idx = run_case(&mut rig, 4, 4, vtype_base | (2 << 11), Some(0x6000));
+        let tri_idx = run_case(&mut rig, 3, 6, vtype_base | (2 << 11), Some(0x6100));
+        assert_eq!(strip_non_idx, tri_idx);
+        assert_eq!(strip_idx, tri_idx);
+        let fan_non_idx = run_case(&mut rig, 5, 4, vtype_base, None);
+        let fan_idx = run_case(&mut rig, 5, 4, vtype_base | (2 << 11), Some(0x6000));
+        let fan_ref = run_case(&mut rig, 3, 6, vtype_base | (2 << 11), Some(0x6200));
+        assert_eq!(fan_non_idx, fan_ref);
+        assert_eq!(fan_idx, fan_ref);
     }
 }
 
