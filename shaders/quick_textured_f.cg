@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// shacc: precise
+#define TEXTURED 1
+#define TESTED 0
+#include "quick_f.cg"

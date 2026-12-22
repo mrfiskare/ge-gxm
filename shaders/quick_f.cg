@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A draw at the screen's own resolution rather than the GE's: the texture is
+// sampled at every pixel by the sampler's own filter, and GXM blends. Colours
+// may come out a level or two off. gxm.c quick_state() says what it draws.
+// Texture coordinates and positions need the precise option, without which they
+// arrive as fp16; the colours do without.
+// TEXTURED is whether there is a texture, TESTED whether fragments are dropped.
+half4 main(
+    float2 uv:TEXCOORD0, half4 color:TEXCOORD1, float3 fog:TEXCOORD2,
+    float2 pixelPos:TEXCOORD3, half3 specular:TEXCOORD4,
+    uniform sampler2D tex:TEXUNIT0,
+    // How much of the texture the sampler has (xy), and what the texture
+    // function multiplies the colour by.
+    uniform float4 part,
+    // The least the vertex colour counts as: 1 where the texture replaces it.
+    uniform float4 least,
+    // The least the texture's alpha counts as, and what is left of the alpha
+    // for blending, times and plus.
+    uniform float4 alpha,
+    // In w, the least the fog's factor counts as: 1 without fog.
+    uniform float4 fogColor,
+    uniform float4 fixedSource,
+    uniform float4 test, uniform float4 scissor
+    ) : COLOR {
+#if TESTED
+    if (any(pixelPos<scissor.xy) || any(pixelPos>=scissor.zw+1)) discard;
+#endif
+    half4 c=max(color,(half4)least);
+#if TEXTURED
+    half4 t=tex2D<half4>(tex,uv/fog.z*part.xy);
+    t.a=max(t.a,(half)alpha.x);
+    c*=t;
+#endif
+    c.rgb=saturate((c.rgb+specular)*(half)part.z);
+    c.rgb=lerp((half3)fogColor.rgb,c.rgb,(half)max(saturate(fog.x),fogColor.w));
+#if TESTED
+    float a=floor(c.a*255+0.5);
+    if ((a-test.x)*(test.y-a)*test.z<0) discard;
+#endif
+    return half4(c.rgb*(half3)fixedSource.rgb,c.a*(half)alpha.y+(half)alpha.z);
+}

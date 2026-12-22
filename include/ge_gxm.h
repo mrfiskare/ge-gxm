@@ -65,6 +65,15 @@ void ge_gxm_forget(GeGxm *);
 
 /* Optional nonblocking presentation and fencing API (does not affect the
  * synchronous ge_gxm_end / ge_gxm_pixels path used by standalone callers). */
+/* Trades the GE's exact pixels for speed and for detail at the target's own
+ * resolution; pass the same to ge_quick. Draws that need more of the GE than
+ * GXM has get a longer program. Not while a scene is open. */
+void ge_gxm_set_quick(GeGxm *, int quick);
+/* What GXM last said to a quick program it could not make, or 0. Its draws take
+ * the longer program instead, which costs several times the GPU's time. All of
+ * the renderer's programs need more than 64 KiB of the shader patcher's
+ * fragment memory: give it 256. */
+int ge_gxm_quick_error(const GeGxm *);
 /* Directs GPU completion notifications to a caller-owned word in GXM's
  * notification region (must be initialized to 0 before first use). */
 void ge_gxm_set_notification(GeGxm *, volatile uint32_t *slot);

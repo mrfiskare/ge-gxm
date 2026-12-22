@@ -159,6 +159,10 @@ float heldAlpha(float4 frame, float a) {
 #else
 #define DROP discard
 #endif
+// QUICK is for what the quick programs (quick_f.cg) cannot do with the state
+// GXM has: the texture is sampled by the sampler's own filter at every pixel,
+// where TEXTURED, and the colours are neither dithered nor cut to 16 bits. The
+// rest is as the GE does it.
 __nativecolor __regformat unsigned char4 main(
     __regformat unsigned char4 target:FRAGCOLOR, float4 pos:WPOS,
     float2 uv:TEXCOORD0, float4 color:TEXCOORD1, float3 fog:TEXCOORD2,
@@ -203,6 +207,11 @@ __nativecolor __regformat unsigned char4 main(
     // To blending and the stencil the alpha 565 lacks is 0 (ppsspp-ref
     // DrawPixel.cpp GetPixelColor, GetPixelStencil).
     if (frame.y>0 && frame.x==0) dst.a=0;
+#if !defined(QUICK) || TEXTURED
+#ifdef QUICK
+    {
+        float4 t=floor(tex2D<float4>(tex,uv/fog.z*uvLod.xy)*255+0.5);
+#else
     if (texMode.x>=0) {
         // Without planes s and t come over w, and q is 1/w, or the third
         // coordinate a projective texgen gives over w (pixel_v.cg).
@@ -269,6 +278,7 @@ __nativecolor __regformat unsigned char4 main(
         // four bits of its mantissa, in 1/16 (ppsspp-ref GEMath.h GELog16).
         float detail=uvLod.x-exponent.y*16-(floor(both.y*(1.0/2048))-16);
         float4 t=sampleGE(tex,st,sizeInfo,uvLod,mips,detail,env.w/max(levelQ,0.00001));
+#endif
         float3 rgb;
         if (texMode.x<0.5) rgb=(src.rgb+1)*t.rgb;
         else if (texMode.x<1.5) rgb=texMode.y>0 ? (src.rgb+1)*(255-t.a)+(t.rgb+1)*t.a : t.rgb*256;
@@ -278,6 +288,7 @@ __nativecolor __regformat unsigned char4 main(
         src.rgb=min(float3(255,255,255),floor(rgb*texMode.z*(1.0/256)));
         if (texMode.y>0 && texMode.x!=1) src.a=texMode.x==3 ? t.a : floor((src.a+1)*t.a*(1.0/256));
     }
+#endif
     // The second colour goes on top of the texture, doubled with it, and the
     // combined fragment colour is clamped to 8 bits before fog, colour test,
     // blending and dithering (PPSSPP GPU/Software/DrawPixel.cpp).
@@ -333,12 +344,14 @@ __nativecolor __regformat unsigned char4 main(
         else if (blendMode.z==4) src.rgb=max((float3)src.rgb,(float3)dst.rgb);
         else src.rgb=abs(src.rgb-dst.rgb);
     }
+#ifndef QUICK
     if (state.x>0) {
         float2 cell=frac(px*0.25)*4;
         float4 col=float4(0,1,2,3);
         float4 weights=saturate(1-abs(cell.y-col));
         src.rgb+=dot(weights.x*d0+weights.y*d1+weights.z*d2+weights.w*d3,saturate(1-abs(cell.x-col)));
     }
+#endif
     src.rgb=clamp(src.rgb,0,255);
     if (alphaOp.x==0) src.a=dst.a;
     else if (alphaOp.x==1) src.a=0;
@@ -368,10 +381,12 @@ __nativecolor __regformat unsigned char4 main(
     // (ppsspp-ref Common/ColorConv.h RGB565ToRGBA8888, RGBA5551ToRGBA8888,
     // RGBA4444ToRGBA8888). 565 holds no alpha at all and reads as opaque.
     if (frame.y>0) {
+#ifndef QUICK
         float3 bits=frame.yzw;
         float3 step=exp2(8-bits);
         float3 held=floor(float3(stored.rgb)/step);
         stored.rgb=(unsigned char3)(held*step+floor(held/exp2(2*bits-8)));
+#endif
         stored.a=(unsigned char)heldAlpha(frame,(float)stored.a);
     }
     return stored;

@@ -11,6 +11,11 @@ enum { BATCH_MAX_TRIS = 256, INDEX_COUNT = BATCH_MAX_TRIS * 3, INDEX_BYTES = IND
     TABLE = 4096, TABLE_BYTES = 32768 * sizeof(uint32_t),
     /* The parts of a pixel program's uniforms ge.rs fills. */
     PIXEL = 34,
+    /* pixel_f.cg as the quick mode has it, without a texture and with one. */
+    ANY = 20,
+    /* The quick programs, one for each way to blend that a draw has asked for. */
+    QUICK = ANY + 2, QUICK_COUNT = 64, QUICK_UNIFORMS = 7,
+    QUICK_IDS = 24,
     MAX_ARENA_SEGMENTS = 16 };
 #ifndef ENABLE_LIN_BATCH
 #define ENABLE_LIN_BATCH 0
@@ -29,18 +34,38 @@ static const struct { const char *name; float value[4]; } blend_state[] = {
 static const unsigned fast_pixel_index[11] = {0, 1, 19, 20, 21, 22, 23, 27, 28, 25, 26};
 /* A texture kept from one frame to the next: where it lies, how much room it
  * takes, and the last scene that samples it. */
-typedef struct { uint32_t serial, at, size, used; } Texture;
-enum { TEXTURES = 256, PALETTE_BYTES = 256*4, FRAGMENTS = 20 };
+typedef struct { uint32_t serial, at, size, used, chain; } Texture;
+enum { TEXTURES = 256, PALETTE_BYTES = 256*4, FRAGMENTS = QUICK + QUICK_COUNT };
+/* Where a program keeps `vectors` float4s in the buffer reserved for its
+ * uniforms, in floats. sceGxmSetUniformDataF converts and copies one
+ * component at a time; these are plain floats, so the draws that fill dozens
+ * of them store them there themselves. -1 if that is not how they are kept. */
+static int float4_slot(const SceGxmProgram *program, const char *name, unsigned vectors) {
+    const SceGxmProgramParameter *p = sceGxmProgramFindParameterByName(program, name);
+    if (!p || sceGxmProgramParameterGetCategory(p) != SCE_GXM_PARAMETER_CATEGORY_UNIFORM
+        || sceGxmProgramParameterGetType(p) != SCE_GXM_PARAMETER_TYPE_F32
+        || sceGxmProgramParameterGetComponentCount(p) != 4 || sceGxmProgramParameterGetArraySize(p) != vectors
+        || sceGxmProgramParameterGetContainerIndex(p) != SCE_GXM_MAX_UNIFORM_BUFFERS) return -1;
+    unsigned slot = sceGxmProgramParameterGetResourceIndex(p);
+    unsigned size = sceGxmProgramGetDefaultUniformBufferSize(program) / 4;
+    return slot % 4 || slot + 4*vectors > size ? -1 : (int)slot;
+}
 struct GeGxm {
     SceGxmContext *ctx;
     SceGxmShaderPatcher *patch;
-    SceGxmShaderPatcherId ids[22];
+    SceGxmShaderPatcherId ids[QUICK_IDS+4];
     SceGxmVertexProgram *vs[4];
     SceGxmFragmentProgram *fs[FRAGMENTS];
-    /* General and fixed LOD fragment programs, with and without depth. */
-    const SceGxmProgramParameter *pixel_params[4][PIXEL];
-    const SceGxmProgramParameter *fast_params[2][11];
-    const SceGxmProgramParameter *fast_lin_u_tri;
+    int quick;
+    uint32_t quick_keys[QUICK_COUNT];
+    unsigned quick_count;
+    int quick_error;
+    int16_t quick_slots[4][QUICK_UNIFORMS];
+    uint32_t quick_uniforms[4];
+    /* Where each uniform lies in its program's buffer, in floats, or -1. The
+     * first index: general and fixed LOD programs, with and without depth, then
+     * the quick mode's. */
+    int16_t pixel_slots[6][PIXEL], fast_slots[2][11], fast_lin_slot;
     const SceGxmProgramParameter *fast_batched_params[2][3];
     const SceGxmProgramParameter *fast_lin_batched_params[2];
     const SceGxmProgramParameter *planes[5];
@@ -105,6 +130,8 @@ struct GeGxm {
         uint32_t scissor[4];
         unsigned depth_func, depth_write, vs, fragment;
         float pixel[PIXEL][4];
+        float quick[QUICK_UNIFORMS][4];
+        unsigned sampling;
         float batch_size[4], batch_mode[4], batch_lod[4];
     } state;
     /* Cross-PRIM batch buffer for compatible fast opaque triangles carrying
@@ -267,6 +294,27 @@ static inline int arena_alloc(GeGxm *g, uint32_t size, uint32_t align, uint32_t 
     }
 }
 
+/* The mip levels of a texture as GXM has them: one after the other, each half
+ * the size of the one before, in rows of at least eight texels. The GE's lie in
+ * one texture as wide as the largest (ge.rs mip_levels). Returns how many, or 0
+ * where GXM has no such texture; `to` may be NULL to ask only for `texels`. */
+static unsigned mip_chain(const GeRaster *r, uint32_t texel, uint8_t *to, uint32_t *texels) {
+    unsigned levels = r->texture_levels > 1 ? r->texture_levels : r->pixel[23][2] < -1 ? (unsigned)-r->pixel[23][2] : 0;
+    unsigned size = (unsigned)r->pixel[29][0] & 255, width = 1u << (size & 15), height = 1u << (size >> 4);
+    *texels = 0;
+    if (levels < 2 || r->pixel[29][3] != 0 || width != r->texture_width || width < 8) return 0;
+    unsigned made = 0;
+    for (uint32_t row = 0; made < levels && height && row + height <= r->texture_height; ++made) {
+        uint32_t pitch = width < 8 ? 8 : width;
+        for (unsigned y = 0; to && y < height; ++y)
+            memcpy(to + (*texels + y*pitch)*texel, r->texture + (row + y)*r->texture_width*texel, width*texel);
+        *texels += pitch*height;
+        row += height;
+        width = width > 1 ? width/2 : 1;
+        height /= 2;
+    }
+    return made;
+}
 static Texture *kept_texture(GeGxm *g, uint32_t serial) {
     if (g->kept.last < g->kept.count) {
         Texture *t = &g->kept.of[(g->kept.first + g->kept.last) % TEXTURES];
@@ -297,6 +345,11 @@ static int keep(GeGxm *g, const GeRaster *r, Texture **out) {
         uint32_t texel = r->palette ? 1 : 4, width = r->texture_width, pitch = width < 8 ? 8 : width;
         uint32_t before = r->palette ? PALETTE_BYTES : 0;
         uint32_t size = (before + pitch*r->texture_height*texel + 63u) & ~63u;
+        uint32_t chain = 0, chained = 0;
+        if (g->quick && mip_chain(r, texel, NULL, &chained) && size + chained*texel + 63u <= GE_KEPT_BYTES) {
+            chain = size;
+            size += (chained*texel + 63u) & ~63u;
+        }
         if (size > g->kept.bytes) return -6;
         int64_t at;
         while ((at = kept_room(g, size)) < 0) {
@@ -318,10 +371,11 @@ static int keep(GeGxm *g, const GeRaster *r, Texture **out) {
         to += before;
         if (pitch == width) memcpy(to, r->texture, pitch*r->texture_height*texel);
         else for (unsigned y = 0; y < r->texture_height; ++y) memcpy(to + y*pitch*texel, r->texture + y*width*texel, width*texel);
+        if (chain) mip_chain(r, texel, g->kept.memory + at + chain, &chained);
         g->kept.end = (uint32_t)at + size;
         g->kept.last = g->kept.count;
         t = &g->kept.of[(g->kept.first + g->kept.count++) % TEXTURES];
-        *t = (Texture){.serial = r->texture_serial, .at = (uint32_t)at, .size = size};
+        *t = (Texture){.serial = r->texture_serial, .at = (uint32_t)at, .size = size, .chain = chain};
         g->work.texture_bytes += size;
         ++g->work.textures;
     }
@@ -352,7 +406,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     if (memory->textures) { g->kept.memory = memory->textures; g->kept.bytes = memory->texture_bytes; }
     const SceGxmProgram *vp = (const SceGxmProgram *)nativeres_color_v;
     const SceGxmProgram *fp = (const SceGxmProgram *)nativeres_color_f;
-    const SceGxmProgram *programs[] = {vp, fp, (const SceGxmProgram *)nativeres_texture_v,
+    const SceGxmProgram *programs[QUICK_IDS+4] = {vp, fp, (const SceGxmProgram *)nativeres_texture_v,
         (const SceGxmProgram *)nativeres_texture_tint_f, (const SceGxmProgram *)nativeres_color_read_f,
         (const SceGxmProgram *)nativeres_textured_v, (const SceGxmProgram *)nativeres_textured_fix_ge_f,
         (const SceGxmProgram *)nativeres_textured_read_nodepth_f,(const SceGxmProgram *)planes_f,(const SceGxmProgram *)pixel_f,
@@ -369,6 +423,11 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     uint32_t vdm_ring = memory->vdm_ring ? memory->vdm_ring : SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE;
     g->ring.most_uniforms = fragment_ring - fragment_ring/8;
     g->ring.most_draws = (vdm_ring - vdm_ring/8)/96;
+    programs[22] = (const SceGxmProgram *)pixel_quick_plain_f;
+    programs[23] = (const SceGxmProgram *)pixel_quick_textured_f;
+    /* By Quick.program: 1 textured, 2 tested. */
+    static const unsigned char *const quick[] = {quick_plain_f, quick_textured_f, quick_plain_tested_f, quick_textured_tested_f};
+    for (unsigned i = 0; i < 4; ++i) programs[QUICK_IDS+i] = (const SceGxmProgram *)quick[i];
     int rc;
     /* A scene's notification has to lie in the region GXM sets aside for
      * them: a console refuses to end the scene with any other address. */
@@ -449,19 +508,31 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         "d0","d1","d2","d3","state","test","stencil","alphaOp","colorRef","colorMask","failOp",
         "uvS0","uvS1","uvT0","uvT1","uvLod","frame","depth0","depth1","uvQ0","uvQ1","mips","edgeX","edgeY","edgeC","scissor"};
     static const unsigned pixel_programs[] = {9, 12, 13, 14};
-    for (unsigned j=0;j<4;j++) for (unsigned i=0;i<PIXEL;i++) {
-        g->pixel_params[j][i]=sceGxmProgramFindParameterByName(programs[pixel_programs[j]],pixel_names[i]);
-        if (!g->pixel_params[j][i] && j<2) { rc=-5; goto fail; }
+    for (unsigned j=0;j<6;j++) for (unsigned i=0;i<PIXEL;i++) {
+        const SceGxmProgram *program=programs[j<4 ? pixel_programs[j] : 18+j];
+        g->pixel_slots[j][i]=float4_slot(program,pixel_names[i],1);
+        /* All but the first two may do without some. */
+        if (g->pixel_slots[j][i]<0 && (j<2 || sceGxmProgramFindParameterByName(program,pixel_names[i]))) { rc=-5; goto fail; }
+    }
+    static const char *const quick_names[QUICK_UNIFORMS] = {"part","least","alpha","fogColor","fixedSource","test","scissor"};
+    for (unsigned j=0;j<4;j++) {
+        g->quick_uniforms[j]=(sceGxmProgramGetDefaultUniformBufferSize(programs[QUICK_IDS+j]) + 15u) & ~15u;
+        if (g->quick_uniforms[j] > g->ring.largest) g->ring.largest = g->quick_uniforms[j];
+    }
+    for (unsigned j=0;j<4;j++) for (unsigned i=0;i<QUICK_UNIFORMS;i++) {
+        /* The compiler may leave out what a program has no use for. */
+        g->quick_slots[j][i]=float4_slot(programs[QUICK_IDS+j],quick_names[i],1);
+        if (g->quick_slots[j][i]<0 && sceGxmProgramFindParameterByName(programs[QUICK_IDS+j],quick_names[i])) { rc=-5; goto fail; }
     }
     static const char *const fast_names[11] = {
         "sizeInfo","texMode","uvS0","uvS1","uvT0","uvT1","uvLod","uvQ0","uvQ1","depth0","depth1"
     };
     for (unsigned j=0;j<2;j++) for (unsigned i=0;i<(j ? 11u : 9u);i++) {
-        g->fast_params[j][i]=sceGxmProgramFindParameterByName(programs[16+j],fast_names[i]);
-        if (!g->fast_params[j][i]) { rc=-5; goto fail; }
+        g->fast_slots[j][i]=float4_slot(programs[16+j],fast_names[i],1);
+        if (g->fast_slots[j][i]<0) { rc=-5; goto fail; }
     }
-    g->fast_lin_u_tri = sceGxmProgramFindParameterByName(programs[18], "uTri");
-    if (!g->fast_lin_u_tri) { rc = -5; goto fail; }
+    g->fast_lin_slot = float4_slot(programs[18], "uTri", 9);
+    if (g->fast_lin_slot < 0) { rc = -5; goto fail; }
     static const char *const fast_batched_names[3] = {"sizeInfo", "texMode", "uvLod"};
     for (unsigned j=0;j<2;j++) for (unsigned i=0;i<3;i++) {
         g->fast_batched_params[j][i]=sceGxmProgramFindParameterByName(programs[19+j],fast_batched_names[i]);
@@ -472,17 +543,17 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         if (!g->fast_lin_batched_params[i]) { rc=-5; goto fail; }
     }
     static const unsigned fragment_id[] = {1, 1, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 15, 3, 16, 17, 18, 19, 20, 21};
-    for (unsigned i = 0; i < sizeof(fragment_id)/sizeof(fragment_id[0]); ++i) {
+    for (unsigned i = 0; i < QUICK; ++i) {
         SceGxmBlendInfo blend = {.colorMask = i && i != 12 ? SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B : 0,
             .colorFunc = SCE_GXM_BLEND_FUNC_NONE, .alphaFunc = SCE_GXM_BLEND_FUNC_NONE};
-        if (i == 3 || i == 5 || (i >= 7 && i != 12 && i < 14)) blend.colorMask |= SCE_GXM_COLOR_MASK_A;
-        rc = sceGxmShaderPatcherCreateFragmentProgram(patch, g->ids[fragment_id[i]], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+        if (i == 3 || i == 5 || (i >= 7 && i != 12 && i < 14) || i >= ANY) blend.colorMask |= SCE_GXM_COLOR_MASK_A;
+        rc = sceGxmShaderPatcherCreateFragmentProgram(patch, g->ids[i < ANY ? fragment_id[i] : i+2], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
             SCE_GXM_MULTISAMPLE_NONE, &blend,
             /* Pair each fragment program with the vertex program it runs
              * behind: the varyings are matched against that one. */
             programs[i == 8 || i == 12 || i == 13 ? 2 : i>=6 ? 10 : i==4 || i==5 ? 5 : i == 2 ? 2 : 0], &g->fs[i]);
         if (rc) goto fail;
-        g->ring.of[i] = (sceGxmProgramGetDefaultUniformBufferSize(programs[fragment_id[i]]) + 15u) & ~15u;
+        g->ring.of[i] = (sceGxmProgramGetDefaultUniformBufferSize(programs[i < ANY ? fragment_id[i] : i+2]) + 15u) & ~15u;
         if (g->ring.of[i] > g->ring.largest) g->ring.largest = g->ring.of[i];
     }
     for (unsigned i = 0; i < INDEX_COUNT; ++i) ((uint16_t *)g->arena)[i] = i;
@@ -544,12 +615,14 @@ static void context(GeGxm *g, unsigned s) {
 }
 
 /* The program fetches texels itself, mip levels included. */
-static int texture_init(SceGxmTexture *t, const void *texels, const void *palette, unsigned width, unsigned height, uint32_t wrap) {
+static int texture_init(SceGxmTexture *t, const void *texels, const void *palette, unsigned width, unsigned height, uint32_t wrap,
+    unsigned linear) {
+    SceGxmTextureFilter filter = linear ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT;
     int rc = sceGxmTextureInitLinear(t, texels, palette ? SCE_GXM_TEXTURE_FORMAT_P8_ABGR : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
         width, height, 1);
     if (!rc && palette) rc = sceGxmTextureSetPalette(t, palette);
-    if (!rc) rc = sceGxmTextureSetMinFilter(t, SCE_GXM_TEXTURE_FILTER_POINT);
-    if (!rc) rc = sceGxmTextureSetMagFilter(t, SCE_GXM_TEXTURE_FILTER_POINT);
+    if (!rc) rc = sceGxmTextureSetMinFilter(t, filter);
+    if (!rc) rc = sceGxmTextureSetMagFilter(t, filter);
     if (!rc) rc = sceGxmTextureSetUAddrMode(t, wrap & 1 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
     if (!rc) rc = sceGxmTextureSetVAddrMode(t, wrap & 0x100 ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
     return rc;
@@ -611,16 +684,17 @@ static int flush_batch(GeGxm *g) {
     if (!rc && (!held || g->state.texels != g->batch.texels
         || g->state.texture_width != g->batch.texture_width
         || g->state.texture_height != g->batch.texture_height
-        || g->state.texture_wrap != g->batch.texture_wrap)) {
+        || g->state.texture_wrap != g->batch.texture_wrap || g->state.sampling)) {
         SceGxmTexture t;
         rc = texture_init(&t, g->batch.texels, g->batch.palette, g->batch.texture_width, g->batch.texture_height,
-            g->batch.texture_wrap);
+            g->batch.texture_wrap, 0);
         if (!rc) rc = sceGxmSetFragmentTexture(ctx, 0, &t);
         if (!rc) {
             g->state.texels = g->batch.texels;
             g->state.texture_width = g->batch.texture_width;
             g->state.texture_height = g->batch.texture_height;
             g->state.texture_wrap = g->batch.texture_wrap;
+            g->state.sampling = 0;
         }
     }
     if (!rc && !g->state.wvp_set) {
@@ -742,6 +816,8 @@ static int end(GeGxm *g) {
 void ge_gxm_set_clock(GeGxm *g, uint32_t (*now)(void)) { if (g) g->clock = now; }
 void ge_gxm_work(const GeGxm *g, GeGxmWork *out) { if (g && out) *out = g->work; }
 
+void ge_gxm_set_quick(GeGxm *g, int quick) { if (g && !g->open) g->quick = quick != 0; }
+int ge_gxm_quick_error(const GeGxm *g) { return g ? g->quick_error : -1; }
 void ge_gxm_set_notification(GeGxm *g, volatile uint32_t *slot) {
     if (!g || !slot) return;
     end(g);
@@ -907,7 +983,7 @@ static int copy_quad_rows(GeGxm *g, const SceGxmTexture *t, unsigned width, unsi
     if (!rc) rc = sceGxmSetVertexUniformBuffer(g->ctx, 1, g->arena + INDEX_BYTES);
     if (!rc) rc = uniforms(g, 7, &f);
     for (unsigned i = 0; i < PIXEL && !rc; ++i)
-        if (g->pixel_params[0][i]) rc = sceGxmSetUniformDataF(f, g->pixel_params[0][i], 0, 4, pixel[i]);
+        memcpy((float *)f + g->pixel_slots[0][i], pixel[i], 16);
     return rc ? rc : quad_rows(g, 3, width, row0, row1, u, v*row0/height, v*row1/height);
 }
 /* Fast full-surface RGBA copy quad for CPU readback (`copy_out`). Uses the
@@ -1245,6 +1321,170 @@ static int is_fast_opaque(const GeVertex *v, uint32_t count, const GeRaster *r) 
     return 1;
 }
 
+/* How the quick mode draws this: which program (1 textured, 2 tested), the
+ * texture, and for the quick programs, their uniforms and how GXM blends what
+ * they return. */
+typedef struct { float uniforms[QUICK_UNIFORMS][4]; unsigned program, linear, height, sampling, width, mips, bias; SceGxmBlendInfo blend; } Quick;
+/* Whether the sampler can give a quick program this draw's texture. */
+static int quick_texture(const GeVertex *v, uint32_t count, const GeRaster *r, Quick *q) {
+    const float (*p)[4] = r->pixel;
+    memset(q, 0, sizeof *q);
+    /* A depth range that this may leave is tested on the GE's own planes. */
+    if (p[5][3] + p[6][3] > 0) return 0;
+    if (p[1][0] < 0) return 1;
+    if (p[23][2] > 0 || r->texture_width < 8) return 0;
+    q->uniforms[0][0] = p[23][0]; q->uniforms[0][1] = p[23][1];
+    /* Only the first rows of mip levels stacked in one texture. */
+    if (p[23][3] > 0 && !r->source.address) {
+        if (p[0][0] != r->texture_width || p[0][1] > r->texture_height) return 0;
+        q->height = (unsigned)p[0][1];
+        q->uniforms[0][1] = 1;
+    }
+    /* A drawn buffer has a stride, and the sampler repeats no such texture. */
+    if (r->source.address && (r->texture_wrap & 0x101) != 0x101)
+        for (uint32_t i = 0; i < count; ++i) {
+            float s = v[i].u/v[i].q, t = v[i].v/v[i].q;
+            if (!(s >= 0 && s <= 1 && t >= 0 && t <= 1)) return 0;
+        }
+    q->program = 1;
+    q->linear = r->filter >> 8 & 1;
+    return 1;
+}
+/* Has GXM find the mip levels of a kept texture, or takes the fixed one of a
+ * draw. Returns how many texels to skip. */
+static uint32_t quick_levels(const GeRaster *r, Quick *q) {
+    unsigned levels = (unsigned)-r->pixel[23][2], size = (unsigned)r->pixel[29][0] & 255, at = 0;
+    unsigned width = 1u << (size & 15), height = 1u << (size >> 4);
+    uint32_t skip = 0;
+    float level = r->pixel[2][3];
+    if (level > 0) at = (unsigned)(level - 0.5f);
+    for (; at && levels > 1 && height > 1; --at, --levels) {
+        skip += (width < 8 ? 8 : width)*height;
+        width = width > 1 ? width/2 : 1;
+        height /= 2;
+    }
+    q->width = width; q->height = height;
+    q->uniforms[0][0] = q->uniforms[0][1] = 1;
+    if (level < 0) {
+        float bias = (level + 100)*8 + 31.5f;
+        while (levels > 1 && !(height >> (levels - 1))) --levels;
+        q->mips = levels;
+        q->bias = bias < 0 ? 0 : bias > 63 ? 63 : (unsigned)bias;
+    }
+    q->sampling = q->linear | (r->filter & 1) << 1 | (r->filter >> 1 & 1) << 2 | q->mips << 3 | q->bias << 8;
+    return skip;
+}
+/* Whether a quick program can do the rest with the state GXM has. */
+static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
+    const float (*p)[4] = r->pixel;
+    /* Dither only hides the steps of a 16-bit buffer, which this has not. */
+    if (p[16][3] != 0 || p[12][2] >= 0 || (p[7][3] != 255 && p[7][3] != 0)
+        || p[14][0] > 0 || p[14][1] < 255 || p[14][2] < 0 || p[13][3] != 255) return 0;
+    for (unsigned i = 0; i < 3; ++i) if (p[7][i] != 0 && p[7][i] != 255) return 0;
+    float (*u)[4] = q->uniforms;
+    u[0][2] = p[1][2];
+    u[2][1] = 1;
+    if (q->program) {
+        unsigned function = (unsigned)p[1][0], alpha = p[1][1] > 0;
+        /* Modulate and replace; decal is replace without the texture's alpha. */
+        if (function != 0 && function != 3 && (function != 1 || alpha)) return 0;
+        if (function) u[1][0] = u[1][1] = u[1][2] = 1;
+        if (function == 3 && alpha) u[1][3] = 1;
+        if (!alpha) u[2][0] = 1;
+    }
+    for (unsigned i = 0; i < 3; ++i) { u[3][i] = p[3][i]/255; u[4][i] = 1; }
+    u[3][3] = p[3][3] > 0 ? 0 : 1;
+    memcpy(u[5], p[13], sizeof u[5]);
+    for (unsigned i = 0; i < 4; ++i) u[6][i] = r->scissor[i];
+    unsigned right = r->scissor[2] + 1, bottom = r->scissor[3] + 1, tile = 32/g->scale - 1;
+    if (r->scissor[0] & tile || r->scissor[1] & tile || (right < r->target.width && right & tile)
+        || (bottom < r->target.height && bottom & tile)
+        || p[13][0] > 0 || p[13][1] < 255 || p[13][2] < 0) q->program |= 2;
+    unsigned mask = (p[7][0] == 0 ? SCE_GXM_COLOR_MASK_R : 0) | (p[7][1] == 0 ? SCE_GXM_COLOR_MASK_G : 0)
+        | (p[7][2] == 0 ? SCE_GXM_COLOR_MASK_B : 0) | (p[7][3] == 0 ? SCE_GXM_COLOR_MASK_A : 0);
+    q->blend = (SceGxmBlendInfo){.colorMask = mask,
+        .colorFunc = SCE_GXM_BLEND_FUNC_NONE, .alphaFunc = SCE_GXM_BLEND_FUNC_NONE};
+    /* What the alpha that leaves the program is for: only one thing. */
+    unsigned alpha_used = 0;
+    if (p[4][3] > 0) {
+        static const uint8_t functions[] = {SCE_GXM_BLEND_FUNC_ADD, SCE_GXM_BLEND_FUNC_SUBTRACT,
+            SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT, SCE_GXM_BLEND_FUNC_MIN, SCE_GXM_BLEND_FUNC_MAX};
+        unsigned equation = (unsigned)p[4][2], from = (unsigned)p[4][0], to = (unsigned)p[4][1];
+        if (equation > 4) return 0;
+        unsigned source = SCE_GXM_BLEND_FACTOR_ONE, target = SCE_GXM_BLEND_FACTOR_ONE;
+        if (equation < 3) {
+            unsigned white = p[5][0] == 255 && p[5][1] == 255 && p[5][2] == 255;
+            if (from < 2) source = from ? SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_COLOR : SCE_GXM_BLEND_FACTOR_DST_COLOR;
+            else if (from < 4) { source = from & 1 ? SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : SCE_GXM_BLEND_FACTOR_SRC_ALPHA; alpha_used = 1; }
+            else if (from < 10) return 0;
+            else for (unsigned i = 0; i < 3; ++i) u[4][i] = p[5][i]/255;
+            if (to < 2) {
+                /* The fixed source is in the colour that this factor takes. */
+                if (from >= 10 && !white) {
+                    if (p[5][0] != 0 || p[5][1] != 0 || p[5][2] != 0) return 0;
+                    source = SCE_GXM_BLEND_FACTOR_ZERO;
+                    for (unsigned i = 0; i < 3; ++i) u[4][i] = 1;
+                }
+                target = to ? SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_COLOR : SCE_GXM_BLEND_FACTOR_SRC_COLOR;
+            } else if (to < 4) { target = to & 1 ? SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : SCE_GXM_BLEND_FACTOR_SRC_ALPHA; alpha_used = 1; }
+            else if (to < 10) return 0;
+            else {
+                float k = p[6][0];
+                if (p[6][1] != k || p[6][2] != k) return 0;
+                if (k == 0) target = SCE_GXM_BLEND_FACTOR_ZERO;
+                else if (k < 255) {
+                    /* GXM has no constant: the alpha carries it. */
+                    if (alpha_used) return 0;
+                    alpha_used = 1;
+                    target = SCE_GXM_BLEND_FACTOR_SRC_ALPHA;
+                    u[2][1] = 0; u[2][2] = k/255;
+                }
+            }
+        }
+        q->blend.colorFunc = functions[equation];
+        q->blend.colorSrc = source;
+        q->blend.colorDst = target;
+    }
+    if (p[7][3] == 0) {
+        /* The stencil: the draw's own alpha, 0 or a value. A 565 buffer has
+         * none and reads as opaque. */
+        float op = p[15][0];
+        unsigned opaque = p[24][1] > 0 && p[24][0] == 0;
+        if (op > 2 || op == 0) return 0;
+        unsigned zero = !opaque && (op == 1 || (op == 2 && p[15][1] == 0));
+        if (alpha_used && zero) { /* GXM makes the 0 itself. */
+        } else if (op > 0 || opaque) {
+            if (alpha_used) return 0;
+            u[2][1] = 0; u[2][2] = opaque ? 1 : op == 2 ? p[15][1]/255 : 0;
+        }
+        if (p[4][3] > 0) {
+            q->blend.alphaFunc = SCE_GXM_BLEND_FUNC_ADD;
+            q->blend.alphaSrc = zero ? SCE_GXM_BLEND_FACTOR_ZERO : SCE_GXM_BLEND_FACTOR_ONE;
+            q->blend.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
+        }
+    }
+    return 1;
+}
+/* The place in `fs` of a quick program that blends so, made when a draw first
+ * asks for it, or 0. */
+static unsigned quick_program(GeGxm *g, const Quick *q) {
+    const SceGxmBlendInfo *b = &q->blend;
+    uint32_t key = q->program | (uint32_t)b->colorMask << 2 | (uint32_t)b->colorFunc << 6 | (uint32_t)b->alphaFunc << 10
+        | (uint32_t)b->colorSrc << 14 | (uint32_t)b->colorDst << 18
+        | (uint32_t)b->alphaSrc << 22;
+    for (unsigned i = 0; i < g->quick_count; ++i) if (g->quick_keys[i] == key) return g->fs[QUICK + i] ? QUICK + i : 0;
+    if (g->quick_count == QUICK_COUNT) return 0;
+    unsigned at = g->quick_count;
+    int rc = sceGxmShaderPatcherCreateFragmentProgram(g->patch, g->ids[QUICK_IDS + q->program], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+        SCE_GXM_MULTISAMPLE_NONE, b, (const SceGxmProgram *)pixel_v, &g->fs[QUICK + at]);
+    if (rc) { g->fs[QUICK + at] = NULL; g->quick_error = rc; }
+    g->ring.of[QUICK + at] = g->quick_uniforms[q->program];
+    /* One that cannot be made is not tried again. */
+    g->quick_keys[at] = key;
+    ++g->quick_count;
+    return g->fs[QUICK + at] ? QUICK + at : 0;
+}
+
 static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaster *r) {
     Submission *s = p;
     GeGxm *g = s->g;
@@ -1389,7 +1629,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
      * invalidates a newly allocated texture or drains mid-draw. */
     unsigned fast_opaque_cached = 0;
     unsigned fast_writes_depth = 0;
-    if (count == 3 && r->shader == 3 && !r->depth_fail && !r->source.address && r->texture
+    if (!g->quick && count == 3 && r->shader == 3 && !r->depth_fail && !r->source.address && r->texture
         && !(g->aside.valid && same_buffer(&g->aside.of, &r->target))) {
         fast_opaque_cached = is_fast_opaque(vertices, count, r) ? 2u : 1u;
     }
@@ -1568,7 +1808,23 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     unsigned fragment = advanced ? 4+r->frame_read : r->frame_read ? 3 : !r->color_write ? 0 : textured ? 2 : 1;
     if (planes) fragment=6;
     unsigned fast_opaque = 0;
-    if (r->shader==3) {
+    Quick quick = {.linear = 0};
+    /* Every draw of a quick frame has the depth GXM interpolates, so that they
+     * agree on a surface drawn twice. */
+    unsigned quick_fragment = 0;
+    if (g->quick && r->shader==3) {
+        if (quick_texture(vertices, count, r, &quick)) {
+            unsigned sampled = quick.program;
+            quick.sampling = quick.linear;
+            if (sampled && kept && kept->chain && r->pixel[23][2] < -1)
+                kept_texels = g->kept.memory + kept->at + kept->chain + quick_levels(r, &quick)*(palette ? 1 : 4);
+            quick_fragment = quick_state(g, r, &quick) ? quick_program(g, &quick) : 0;
+            fragment = quick_fragment ? quick_fragment : ANY + sampled;
+        } else {
+            quick.linear = quick.height = quick.sampling = 0;
+            fragment = r->pixel[23][1]<0 ? 10 : 7;
+        }
+    } else if (r->shader==3) {
         unsigned writes_depth = (fast_opaque_cached == 2u) ? fast_writes_depth : (unsigned)slopes(vertices, count, r);
         fast_opaque = fast_opaque_cached ? (fast_opaque_cached == 2u) : is_fast_opaque(vertices, count, r);
         if (fast_opaque) {
@@ -1678,9 +1934,11 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         }
         if (textured && !feedback && !kept) { g->last_texture = r->texture; g->last_serial = r->texture_serial; }
         const void *texels = kept ? kept_texels : g->arena + offset;
+        unsigned shown = quick.height ? quick.height : height;
+        if (quick.width) width = quick.width;
         unsigned bound = !feedback && held && g->state.texels == texels
-            && g->state.texture_width == width && g->state.texture_height == height
-            && g->state.texture_wrap == r->texture_wrap;
+            && g->state.texture_width == width && g->state.texture_height == shown
+            && g->state.texture_wrap == r->texture_wrap && g->state.sampling == quick.sampling;
         SceGxmTexture t;
         int rc = 0;
         if (!bound) {
@@ -1694,19 +1952,29 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             rc = sceGxmTextureInitLinearStrided(&t,
                 (uint32_t *)drawn + (uint64_t)r->source_row*feedback*pitch + r->source_column*feedback,
                 SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width*feedback, height*feedback, pitch*4);
+            SceGxmTextureFilter filter = quick.linear ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT;
             /* A strided texture takes its minifying filter from the
              * magnifying one: the bits that would hold it are part of its
              * stride. The program repeats these itself. */
-            if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
+            if (!rc) rc = sceGxmTextureSetMagFilter(&t, filter);
             if (!rc) rc = sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
             if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
-        } else rc = texture_init(&t, texels, palette, width, height, r->texture_wrap);
+        } else {
+            rc = texture_init(&t, texels, palette, width, shown, r->texture_wrap, quick.linear);
+            if (!rc && quick.mips > 1) {
+                rc = sceGxmTextureSetMipmapCount(&t, quick.mips);
+                if (!rc) rc = sceGxmTextureSetMinFilter(&t, r->filter & 1 ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
+                if (!rc) rc = sceGxmTextureSetMipFilter(&t, r->filter & 2 ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+                if (!rc) rc = sceGxmTextureSetLodBias(&t, quick.bias);
+            }
+        }
         if (!rc) rc = sceGxmSetFragmentTexture(ctx, 0, &t);
         if (!rc) {
             g->state.texels = feedback ? NULL : texels;
             g->state.texture_width = width;
-            g->state.texture_height = height;
+            g->state.texture_height = shown;
             g->state.texture_wrap = r->texture_wrap;
+            g->state.sampling = quick.sampling;
             }
         }
         static const float white[] = {1,1,1,1};
@@ -1744,7 +2012,17 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         if (!rc) g->state.wvp_set = 1;
         if (rc) return rc;
     }
-    if (generic) {
+    if (quick_fragment) {
+        if (!g->state.pixels || memcmp(g->state.quick, quick.uniforms, sizeof quick.uniforms)) {
+            const int16_t *slots = g->quick_slots[quick.program];
+            rc = f ? 0 : uniforms(g, fragment, &f);
+            if (rc) return rc;
+            for (unsigned i = 0; i < QUICK_UNIFORMS; ++i)
+                if (slots[i] >= 0) memcpy((float *)f + slots[i], quick.uniforms[i], 16);
+            memcpy(g->state.quick, quick.uniforms, sizeof quick.uniforms);
+            g->state.pixels = 1;
+        }
+    } else if (generic) {
         unsigned factor = feedback ? feedback : 1;
         float size_w = (feedback || (textured && r->texture_levels == 1) ? r->pixel[0][0] : textured ? r->texture_width : 8) * factor;
         float size_h = (feedback || (textured && r->texture_levels == 1) ? r->pixel[0][1] : textured ? r->texture_height : 1) * factor;
@@ -1766,12 +2044,12 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
                 u_tri[6][0] = r->pixel[27][0]; u_tri[6][1] = r->pixel[27][1]; u_tri[6][2] = r->pixel[27][2]; u_tri[6][3] = r->pixel[25][0];
                 u_tri[7][0] = r->pixel[28][0]; u_tri[7][1] = r->pixel[28][1]; u_tri[7][2] = r->pixel[28][2]; u_tri[7][3] = r->pixel[25][1];
                 u_tri[8][0] = r->pixel[25][2]; u_tri[8][1] = r->pixel[26][0]; u_tri[8][2] = r->pixel[26][1]; u_tri[8][3] = r->pixel[26][2];
-                if (!rc) rc = sceGxmSetUniformDataF(f, g->fast_lin_u_tri, 0, 36, &u_tri[0][0]);
+                if (!rc) memcpy((float *)f + g->fast_lin_slot, u_tri, sizeof u_tri);
             } else {
                 unsigned wd = fragment == 15;
                 unsigned n = wd ? 11u : 9u;
                 for (unsigned i = 0; i < n && !rc; ++i)
-                    rc = sceGxmSetUniformDataF(f, g->fast_params[wd][i], 0, 4, i == 0 ? size_info : r->pixel[fast_pixel_index[i]]);
+                    memcpy((float *)f + g->fast_slots[wd][i], i == 0 ? size_info : r->pixel[fast_pixel_index[i]], 16);
             }
             if (rc) return rc;
             g->state.pixels = 0;
@@ -1787,13 +2065,14 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             pixel[15][3]=pixel[18][0]==0;
             pixel[0][0]=size_w;
             pixel[0][1]=size_h;
+            if (fragment==ANY+1) pixel[23][1]=quick.uniforms[0][1];
             /* A draw that wants exactly the uniforms the last one wanted keeps
              * them: reserving a buffer means filling all of it again. */
             if (!g->state.pixels || memcmp(g->state.pixel,pixel,sizeof(pixel))) {
                 int rc=f?0:uniforms(g,fragment,&f);
-                const SceGxmProgramParameter *const *params=g->pixel_params[fragment>=10 ? fragment-8 : fragment==9];
+                const int16_t *slots=g->pixel_slots[fragment>=ANY ? fragment-ANY+4 : fragment>=10 ? fragment-8 : fragment==9];
                 for (unsigned i=0;i<PIXEL && !rc;i++)
-                    if (params[i]) rc=sceGxmSetUniformDataF(f,params[i],0,4,pixel[i]);
+                    if (slots[i]>=0) memcpy((float *)f+slots[i],pixel[i],16);
                 if (rc) return rc;
                 memcpy(g->state.pixel,pixel,sizeof(pixel));
                 g->state.pixels=1;
