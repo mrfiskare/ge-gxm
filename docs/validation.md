@@ -63,6 +63,50 @@ The two full-corpus Vita3K runs recorded summed guest render times of
 only, as sessions and host load were not controlled. The six smoke cases took
 61.52 → 61.15 s in those full runs. Neither measure is real-game FPS.
 
+## Front-end work per frame (`d9167b7` against `fe2b59b`)
+
+On a Vita, 2026-12-22, standalone timing at 333 MHz CPU and 111 MHz GPU, in ms per frame. Two runs of each, in the
+order `fe2b59b`, `d9167b7`, `d9167b7`, `fe2b59b` (two runs of another build in the middle). CPU submit includes the
+front end. Every run drew the expected colour and depth checksums.
+
+| Scene | Revision | Front end | CPU submit | GPU wait | Total |
+|---|---|---:|---:|---:|---:|
+| `heavy` | `fe2b59b` | 26.07, 25.95 | 41.53, 41.42 | 38.71, 38.62 | 80.37, 80.17 |
+| `heavy` | `d9167b7` | 14.76, 14.77 | 29.74, 29.74 | 38.66, 38.70 | 68.53, 68.57 |
+| `fps60` | `fe2b59b` | 7.57, 7.56 | 11.54, 11.52 | 28.68, 28.40 | 40.36, 40.05 |
+| `fps60` | `d9167b7` | 4.35, 4.36 | 8.21, 8.19 | 28.26, 28.57 | 36.61, 36.89 |
+
+The suite passed on that Vita (308 of 308, twice). 105 of 107 probes match the PSP; `pixel-14` and `pixel-15` do not,
+as before. All 107 probe CRCs equal those of `fe2b59b` in Vita3K. Live runs in Adrenaline showed no native frames with
+either revision, so they say nothing about games.
+
+In Vita3K 4691 the suite passed (308 of 308) and the 107 probe CRCs are those of `fe2b59b`. Over 1,166 recordings no
+colour or depth verdict changed; 1,159 of 1,161 pictures and all 1,137 depth buffers are identical. The other two,
+ThrillVille and Need for Speed Most Wanted, also vary between replays of `fe2b59b` itself.
+
+### Instruction counts
+
+These are ARM instructions for one steady frame in `libgefront.a`, built for
+`armv7-sony-vita-newlibeabihf` and run under `qemu-arm` 8.2.2 (Cortex-A9) with stub backend callbacks, memory
+tracking on and a full-screen clear first. They leave out GXM and the GPU, and are not times: vector instructions
+take longer than most others.
+
+| Scene | `fe2b59b` | `d9167b7` | Change |
+|---|---:|---:|---:|
+| ge-fast `heavy` | 8,322,992 | 3,987,473 | −52.1% |
+| ge-fast `fps60` | 2,460,561 | 1,121,947 | −54.4% |
+| ge-fast `grid16` | 3,118,599 | 2,075,794 | −33.4% |
+| 48 textured strips of 40 16-bit vertices | 12,477,464 | 7,097,648 | −43.1% |
+
+For scale, the recorded Vita front-end times of `fe2b59b` (26.02 ms on heavy, 7.57 ms on fps60) come to 340 and
+370 million instructions a second, counted as that replay ran: tracking off and no clear.
+
+Everything handed to the draw callback (vertices, raster state and a sample of texels) was the same as with
+`fe2b59b` in 34,000 random lists on the host and 13,000 with the Vita target's code under `qemu-arm`. Half of them
+used the backend callbacks, whose arguments and final video memory were compared too. The lists cover all
+primitive kinds, vertex formats, indices, skinning, morphing, lighting, fog, texture generation, clipping and
+numbers that are not finite. Host tests: 80 passed.
+
 ## Previous full validation
 
 Commit `a6085e2` was validated across host tests, official Vita3K 4691 (`8041ef142`, Vulkan,
