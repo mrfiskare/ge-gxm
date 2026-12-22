@@ -189,10 +189,11 @@ pub(crate) struct Vram {
     written: u32,
     /// Counts the times a buffer took blocks, from guest memory or another.
     claims: u32,
-    /// Textures none of whose pixels a buffer had, by `sampled`'s arguments,
-    /// with the epoch and the claims they were looked for at. Most stay
-    /// so all frame, and are looked for at every draw.
-    unheld: [core::cell::Cell<([u32;4],u32,u32)>;16],
+    /// What `sampled` answered, by its arguments, with the epoch and the
+    /// claims at the time: most textures are asked for at every draw. Only
+    /// where at most one buffer had any of its pixels, as among several the
+    /// one used last counts.
+    answers: [core::cell::Cell<(([u32;4],u32,u32),Option<(usize,u32,u32)>)>;16],
     /// Here because it has to have read what it is behind with before any of
     /// this memory changes.
     pub(crate) texels: TextureCache,
@@ -279,7 +280,7 @@ fn decode(format: u32, v: u32) -> u32 {
 }
 
 impl Vram {
-    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0, claims: 0, unheld: [const { core::cell::Cell::new(([!0;4],0,0)) };16], texels: TextureCache::new() } }
+    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0, claims: 0, answers: [const { core::cell::Cell::new((([!0;4],0,0),None)) };16], texels: TextureCache::new() } }
 
     pub(crate) fn written(&self) -> u32 { self.written }
     pub(crate) fn note_written(&mut self) { self.written = self.written.wrapping_add(1); }
@@ -877,8 +878,10 @@ impl Vram {
     pub(crate) fn sampled(&self, address: u32, stride: u32, format: u32, width: u32, height: u32) -> Option<(usize,u32,u32)> {
         let at = address & (VRAM-1);
         let asked = ([at, stride | format<<16, width, height], self.epoch, self.claims);
-        let before = &self.unheld[(at>>10 ^ at>>14) as usize & 15];
-        if before.get() == asked { return None }
+        let before = &self.answers[(at>>10 ^ at>>14) as usize & 15];
+        let (of, answer) = before.get();
+        if of == asked { return answer }
+        let mut having = 0;
         let found = self.held.iter().enumerate().filter(|(_,h)| h.live && h.surface.format==format && h.surface.stride==stride)
             .filter_map(|(i,h)| {
                 let s = &h.surface;
@@ -891,8 +894,9 @@ impl Vram {
                 let known = h.known.iter().any(|known| known.holds(self.epoch,&rect));
                 (known || self.spans(s, &rect).any(|r| self.owner[r].iter().any(|o| o & !NEWER == mine))).then_some((i,row,column))
             })
+            .inspect(|_| having += 1)
             .max_by_key(|&(i,..)| self.held[i].wanted.wrapping_sub(self.clock.wrapping_add(1)));
-        if found.is_none() { before.set(asked); }
+        if having < 2 { before.set((asked, found)); }
         found
     }
 
@@ -1356,7 +1360,7 @@ mod tests {
             unsafe { ge_destroy(ge); }
         }
     }
-    /// A texture no buffer has is not looked for again until one may have it.
+    /// Whose a texture is, is not looked for again until it may have changed.
     #[test]
     fn a_texture_is_a_buffers_as_soon_as_one_has_drawn_it() {
         let (mut screen, mut vram) = (Screen::new(), Vram::new());
