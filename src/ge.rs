@@ -31,7 +31,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Vertex { x: f32, y: f32, z: f32, rgba: u32, u: f32, v: f32, w: f32, fog: f32, q: f32, specular: u32 }
+pub struct Vertex { x: f32, y: f32, z: f32, w: f32, u: f32, v: f32, rgba: u32, fog: f32, q: f32, specular: u32 }
 
 /// A buffer the GE draws into, as `GeSurface` in the C interface.
 #[repr(C)]

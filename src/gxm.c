@@ -3,6 +3,7 @@
 #include "surfaces.h"
 #include "shader_bytes.h"
 #include <math.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,8 +22,6 @@ enum { BATCH_MAX_TRIS = 256, INDEX_COUNT = BATCH_MAX_TRIS * 3, INDEX_BYTES = IND
 #ifndef ENABLE_LIN_BATCH
 #define ENABLE_LIN_BATCH 0
 #endif
-typedef struct { float x, y, z, w, u, v; uint32_t color; float fog, q; uint32_t specular; } Shaded;
-_Static_assert(sizeof(Shaded) == sizeof(GeVertex), "vertex stride");
 static inline int fence_done(uint32_t done, uint32_t target) {
     return (int32_t)(done - target) >= 0;
 }
@@ -144,7 +143,7 @@ struct GeGxm {
         const void *texels, *palette;
         unsigned texture_width, texture_height, texture_wrap;
         float size_info[4], tex_mode[4], uv_lod[4];
-        Shaded verts[BATCH_MAX_TRIS * 3];
+        GeVertex verts[BATCH_MAX_TRIS * 3];
         float planes[BATCH_MAX_TRIS * 8][4];
     } batch;
 };
@@ -433,7 +432,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         SceGxmVertexAttribute attrs[] = {
             {.offset = 0, .format = SCE_GXM_ATTRIBUTE_FORMAT_F32, .componentCount = 3,
              .regIndex = sceGxmProgramParameterGetResourceIndex(pos)},
-            {.offset = i ? 16 : 12, .format = i ? SCE_GXM_ATTRIBUTE_FORMAT_F32 : SCE_GXM_ATTRIBUTE_FORMAT_U8N,
+            {.offset = i ? offsetof(GeVertex, u) : offsetof(GeVertex, rgba), .format = i ? SCE_GXM_ATTRIBUTE_FORMAT_F32 : SCE_GXM_ATTRIBUTE_FORMAT_U8N,
              .componentCount = i ? 2 : 4, .regIndex = sceGxmProgramParameterGetResourceIndex(param)},
         };
         rc = sceGxmShaderPatcherCreateVertexProgram(patch, g->ids[2*i], attrs, 2, &stream, 1, &g->vs[i]);
@@ -452,11 +451,11 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     const char *names[] = {"aPosition", "aTexcoord", "aColor", "aFog", "aProjected", "aSpecular"};
     SceGxmVertexAttribute advanced[] = {
         {.offset=0,.format=SCE_GXM_ATTRIBUTE_FORMAT_F32,.componentCount=4},
-        {.offset=16,.format=SCE_GXM_ATTRIBUTE_FORMAT_F32,.componentCount=2},
-        {.offset=24,.format=SCE_GXM_ATTRIBUTE_FORMAT_U8N,.componentCount=4},
-        {.offset=28,.format=SCE_GXM_ATTRIBUTE_FORMAT_F32,.componentCount=1},
-        {.offset=32,.format=SCE_GXM_ATTRIBUTE_FORMAT_F32,.componentCount=1},
-        {.offset=36,.format=SCE_GXM_ATTRIBUTE_FORMAT_U8N,.componentCount=4},
+        {.offset=offsetof(GeVertex, u),.format=SCE_GXM_ATTRIBUTE_FORMAT_F32,.componentCount=2},
+        {.offset=offsetof(GeVertex, rgba),.format=SCE_GXM_ATTRIBUTE_FORMAT_U8N,.componentCount=4},
+        {.offset=offsetof(GeVertex, fog),.format=SCE_GXM_ATTRIBUTE_FORMAT_F32,.componentCount=1},
+        {.offset=offsetof(GeVertex, q),.format=SCE_GXM_ATTRIBUTE_FORMAT_F32,.componentCount=1},
+        {.offset=offsetof(GeVertex, specular),.format=SCE_GXM_ATTRIBUTE_FORMAT_U8N,.componentCount=4},
     };
     for (unsigned i=0;i<4;i++) {
         const SceGxmProgramParameter *param=sceGxmProgramFindParameterByName(programs[5],names[i]);
@@ -613,14 +612,14 @@ static int flush_batch(GeGxm *g) {
     if (!count) return 0;
     g->batch.count = 0;
     if (!g->open) return 0;
-    uint32_t vbytes = (count * 3u * (uint32_t)sizeof(Shaded) + 15u) & ~15u;
+    uint32_t vbytes = (count * 3u * (uint32_t)sizeof(GeVertex) + 15u) & ~15u;
     uint32_t pbytes = count * g->batch.plane_vecs * 16u;
     uint32_t off = 0;
     int a_rc = arena_alloc(g, vbytes + pbytes, 16, &off);
     if (a_rc != 0) return a_rc > 0 ? -6 : a_rc;
     void *vptr = g->arena + off;
     void *pptr = g->arena + off + vbytes;
-    memcpy(vptr, g->batch.verts, count * 3u * sizeof(Shaded));
+    memcpy(vptr, g->batch.verts, count * 3u * sizeof(GeVertex));
     g->work.vertex_bytes += vbytes + pbytes;
     ++g->work.submits;
     ++g->ring.draws;
@@ -1664,7 +1663,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             && (bfrag == 19u || memcmp(g->batch.uv_lod, r->pixel[23], sizeof bsize_info) == 0);
         if (can_append) {
             uint32_t nc = g->batch.count + 1u;
-            uint32_t need = ((nc * 3u * (uint32_t)sizeof(Shaded) + 15u) & ~15u) + nc * bpvecs * 16u;
+            uint32_t need = ((nc * 3u * (uint32_t)sizeof(GeVertex) + 15u) & ~15u) + nc * bpvecs * 16u;
             if (!arena_can_fit(g, need, 16)) {
                 int frc = flush_batch(g);
                 if (frc) return frc;
@@ -1693,7 +1692,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
                 btexels = g->arena + toff;
             }
             if (!kept) { g->last_texture = r->texture; g->last_serial = r->texture_serial; }
-            uint32_t need1 = ((3u * (uint32_t)sizeof(Shaded) + 15u) & ~15u) + bpvecs * 16u;
+            uint32_t need1 = ((3u * (uint32_t)sizeof(GeVertex) + 15u) & ~15u) + bpvecs * 16u;
             if (arena_can_fit(g, need1, 16)) {
                 g->batch.fragment = bfrag;
                 g->batch.plane_vecs = bpvecs;
@@ -1715,11 +1714,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             if (kept) kept->used = g->sequence + 1;
             uint32_t idx = g->batch.count++;
             float fidx = is_lin ? (float)(idx * 7u) : (float)idx;
-            Shaded *dst = &g->batch.verts[idx * 3u];
-            for (unsigned i = 0; i < 3; ++i) {
-                const GeVertex *v = vertices + i;
-                dst[i] = (Shaded){v->x, v->y, v->z, v->w, v->u, v->v, v->rgba, fidx, v->q, v->specular};
-            }
+            GeVertex *dst = &g->batch.verts[idx * 3u];
+            for (unsigned i = 0; i < 3; ++i) { dst[i] = vertices[i]; dst[i].fog = fidx; }
             float (*pl)[4] = &g->batch.planes[idx * bpvecs];
             memcpy(pl[0], r->pixel[19], 16);
             memcpy(pl[1], r->pixel[20], 16);
@@ -1780,13 +1776,9 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
      * fragment program measures its texels with. Texture coordinates reach
      * it already divided by the texture's size, so they do not change. */
     unsigned feedback = r->source.address ? g->scale : 0;
-    if (advanced || (planes && r->shader != 3)) {
-        for (unsigned i=0;i<count;i++) {
-            const GeVertex *v=vertices+i;
-            uint32_t color=r->shader!=3 && (r->texture_func&7)==3 ? 0xffffffffu : v->rgba;
-            ((Shaded *)start)[i]=(Shaded){v->x,v->y,v->z,v->w,v->u,v->v,color,v->fog,v->q,v->specular};
-        }
-    } else memcpy(start, vertices, bytes);
+    memcpy(start, vertices, bytes);
+    if ((advanced || planes) && r->shader != 3 && (r->texture_func&7) == 3)
+        for (uint32_t i = 0; i < count; ++i) ((GeVertex *)start)[i].rgba = 0xffffffffu;
     unsigned vs = r->shader==3 || planes ? 3 : advanced ? 2 : textured;
     unsigned fragment = advanced ? 4+r->frame_read : r->frame_read ? 3 : !r->color_write ? 0 : textured ? 2 : 1;
     if (planes) fragment=6;

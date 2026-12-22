@@ -9,7 +9,7 @@ typedef struct Ge Ge;
 /* `q` is the third texture coordinate a projective texgen gave the vertex, by
    which the other two are divided per pixel; 1 for every other draw.
    `specular` is the second colour, added once the texture has been applied. */
-typedef struct { float x, y, z; uint32_t rgba; float u, v, w, fog, q; uint32_t specular; } GeVertex;
+typedef struct { float x, y, z, w, u, v; uint32_t rgba; float fog, q; uint32_t specular; } GeVertex;
 /* A buffer the GE draws into: its address and pixel format as the GE holds
  * them, the pixels one row is apart, and the size of the region drawn in, in
  * PSP pixels. `depth` is the depth buffer's address and `depth_stride` the
