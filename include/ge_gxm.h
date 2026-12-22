@@ -58,6 +58,21 @@ void ge_gxm_forget(GeGxm *);
 /* Directs GPU completion notifications to a caller-owned word in GXM's
  * notification region (must be initialized to 0 before first use). */
 void ge_gxm_set_notification(GeGxm *, volatile uint32_t *slot);
+/* What the lists since ge_gxm_begin cost. */
+typedef struct {
+    uint32_t draws;
+    /* Draws that bring pixels in from guest memory, among them. */
+    uint32_t loads;
+    uint32_t scenes;
+    /* Copies of a buffer for draws that sample the buffer they draw into. */
+    uint32_t copies;
+    /* Copies for the CPU, and how often and how long it waited for the GPU. */
+    uint32_t readbacks, waits, wait_us;
+    uint32_t vertex_bytes, texture_bytes;
+} GeGxmWork;
+void ge_gxm_work(const GeGxm *, GeGxmWork *);
+/* A clock in microseconds for wait_us, which stays 0 without one. */
+void ge_gxm_set_clock(GeGxm *, uint32_t (*now)(void));
 /* Ends the open scene with a fragment notification without waiting on the CPU.
  * Sets *fence_out to the submitted fence sequence when non-NULL. */
 int ge_gxm_end_async(GeGxm *, uint32_t *fence_out);

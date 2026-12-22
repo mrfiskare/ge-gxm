@@ -60,6 +60,9 @@ struct GeGxm {
     uint32_t seg_tail;
     uint32_t scene_start;
     int async_dirty;
+    /* What the lists cost since ge_gxm_begin, and the clock for it. */
+    GeGxmWork work;
+    uint32_t (*clock)(void);
     /* Whether a scene is open, the buffer it draws into, and the one the
      * frame drew into first. */
     int open;
@@ -378,6 +381,7 @@ static void context(GeGxm *g, unsigned s) {
         SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 255, 0);
 }
 
+static int end(GeGxm *g);
 static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     if (!g->open) {
         if (fence_out) *fence_out = g->sequence;
@@ -408,9 +412,18 @@ static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     return 0;
 }
 
+/* Ends the open scene without waiting for it. One context's scenes run in
+ * order, so a later one may sample or draw over what this one draws; only the
+ * CPU has to wait (end). */
+static int split(GeGxm *g) {
+    return g->completion ? end_async_internal(g, NULL) : end(g);
+}
+
 /* Ends the open scene and waits for everything in flight, after which the arena is free. */
 static int end(GeGxm *g) {
     int rc = 0;
+    int waits = g->open || g->async_dirty || g->seg_count > 0;
+    uint32_t from = waits && g->clock ? g->clock() : 0;
     if (g->open) {
         g->open = 0;
         SceGxmNotification notify = {.address = g->completion, .value = ++g->sequence};
@@ -427,8 +440,15 @@ static int end(GeGxm *g) {
         *g->completion = g->sequence;
         recycle(g);
     }
+    if (waits) {
+        ++g->work.waits;
+        if (g->clock) g->work.wait_us += g->clock() - from;
+    }
     return rc;
 }
+
+void ge_gxm_set_clock(GeGxm *g, uint32_t (*now)(void)) { if (g) g->clock = now; }
+void ge_gxm_work(const GeGxm *g, GeGxmWork *out) { if (g && out) *out = g->work; }
 
 void ge_gxm_set_notification(GeGxm *g, volatile uint32_t *slot) {
     if (!g || !slot) return;
@@ -501,7 +521,7 @@ static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
 /* Opens a scene on a buffer the front end has reserved. Its depth buffer may
  * have made room for another since: draws that use none do without. */
 static int begin(GeGxm *g, const GeSurface *target) {
-    int rc = g->open ? end(g) : 0;
+    int rc = split(g);
     if (rc) return rc;
     Color *color = surfaces_color(&g->surfaces, target);
     Depth *depth = surfaces_deep(target) ? surfaces_depth(&g->surfaces, target) : NULL;
@@ -516,6 +536,7 @@ static int begin(GeGxm *g, const GeSurface *target) {
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, depth ? &depth->surface : NULL);
     if (rc) return rc;
     g->open = 1;
+    ++g->work.scenes;
     g->bare = !depth;
     g->scene_start = g->used;
     g->target = *target;
@@ -535,6 +556,11 @@ static int begin(GeGxm *g, const GeSurface *target) {
 
 /* Opens a scene on the surface pixels leave through. */
 static int begin_copy(GeGxm *g) {
+    if (!surfaces_shape_exists(&g->surfaces, GE_GXM_READBACK_STRIDE, GE_GXM_READBACK_ROWS)) {
+        int rc = end(g);
+        if (rc) return rc;
+    }
+    ++g->work.readbacks;
     SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, GE_GXM_READBACK_STRIDE, GE_GXM_READBACK_ROWS);
     if (!shape) return -25;
     int rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &g->copy, NULL);
@@ -677,7 +703,7 @@ static int same_buffer(const GeSurface *a, const GeSurface *b) {
  * When preserve is set, rows outside [row0, row1) stay as previously copied
  * so 8-row texture cache bands fill lazily on first read. */
 static int copy_aside_rows(GeGxm *g, const GeSurface *of, uint32_t row0, uint32_t row1, int preserve) {
-    int rc = end(g);
+    int rc = split(g);
     if (rc) return rc;
     if (!preserve) {
         g->aside.valid = 0;
@@ -691,6 +717,12 @@ static int copy_aside_rows(GeGxm *g, const GeSurface *of, uint32_t row0, uint32_
     if (row1 > from->is.height) row1 = from->is.height;
     if (row0 >= row1) return 0;
     uint32_t width = to->is.stride*g->scale, height = from->is.height*g->scale;
+    /* A render target may be given up for this one: not while in use. */
+    if (!surfaces_shape_exists(&g->surfaces, width, to->is.height*g->scale)) {
+        rc = end(g);
+        if (rc) return rc;
+    }
+    ++g->work.copies;
     SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, width, to->is.height*g->scale);
     if (!shape) return -25;
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &to->surface, NULL);
@@ -710,7 +742,7 @@ static int copy_aside_rows(GeGxm *g, const GeSurface *of, uint32_t row0, uint32_
     /* Region clipping works in 32-pixel tiles and would overwrite cached rows
      * next to this band. Restrict the copy geometry to the exact rows. */
     if (!rc) rc = copy_quad_rows(g, &t, from->is.stride, from->is.height, 1, 1, row0, row1);
-    int ended = end(g);
+    int ended = split(g);
     if (rc || ended) return rc ? rc : ended;
     g->aside.valid = 1;
     g->aside.of = *of;
@@ -729,7 +761,7 @@ static int copy_aside(GeGxm *g, const GeSurface *of) {
 /* The pixels of a buffer, for the CPU: every `step`th one drawn, from this row
  * on, in PSP pixels. */
 static int copy_out(GeGxm *g, const GeSurface *from, unsigned row, unsigned width, unsigned height, unsigned step) {
-    int rc = end(g);
+    int rc = split(g);
     if (rc) return rc;
     const Color *color = surfaces_color(&g->surfaces, from);
     if (!color || width > GE_GXM_READBACK_STRIDE || height > GE_GXM_READBACK_ROWS) return -25;
@@ -750,7 +782,7 @@ static int copy_out(GeGxm *g, const GeSurface *from, unsigned row, unsigned widt
 int ge_gxm_depth(GeGxm *g, uint32_t address, uint32_t stride, const uint32_t **values, uint32_t *pitch,
         unsigned *width, unsigned *height) {
     if (!g || !values || !pitch || !width || !height) return -1;
-    int rc = end(g);
+    int rc = split(g);
     if (rc) return rc;
     const Depth *depth = surfaces_depth_at(&g->surfaces, address, stride);
     if (!depth) return 1;
@@ -785,6 +817,7 @@ int ge_gxm_begin(GeGxm *g, unsigned s) {
         if (g->completion) arena_release(g, *g->completion);
     }
     g->scale = g->surfaces.scale = s;
+    memset(&g->work, 0, sizeof g->work);
     memset(&g->first, 0, sizeof g->first);
     return rc;
 }
@@ -818,7 +851,7 @@ static int reserve(void *p, const GeSurface *want) {
     GeGxm *g = ((Submission *)p)->g;
     Color *c = surfaces_color(&g->surfaces, want);
     if (c && c->is.height >= want->height && (!surfaces_deep(want) || surfaces_depth(&g->surfaces, want))) return 0;
-    int rc = end(g);
+    int rc = split(g);
     return rc ? rc : surfaces_reserve(&g->surfaces, want);
 }
 static int store(void *p, const GeSurface *from, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch) {
@@ -831,7 +864,7 @@ static void forget(void *p, const GeSurface *what) {
     GeGxm *g = ((Submission *)p)->g;
     /* A scene still drawing into it would be drawing into another's pixels. */
     if (g->open && g->target.address == what->address && g->target.stride == what->stride
-        && g->target.format == what->format) end(g);
+        && g->target.format == what->format) split(g);
     if (same_buffer(&g->aside.of, what)) { g->aside.valid = 0; g->aside.full = 0; g->aside.cached_flush = 0; g->aside.cached_bands = 0; }
     surfaces_forget(&g->surfaces, what);
 }
@@ -912,6 +945,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (g->bare && (r->depth_test || r->depth_write)) return -25;
     uint32_t bytes = count * sizeof(*vertices);
     if (count > INDEX_COUNT) return -47;
+    ++g->work.draws;
+    if (!r->primitive) ++g->work.loads;
     unsigned advanced=r->shader==1 || r->shader==3;
     unsigned depth_load=r->shader==4;
     /* Both programs that evaluate the GE's planes need the pixel's position,
@@ -1022,6 +1057,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         } else if (a_rc < 0) return a_rc;
     }
     void *start = g->arena + voff;
+    g->work.vertex_bytes += vbytes;
+    if (tex_upload) g->work.texture_bytes += tex_size;
     /* A draw that samples the buffer it draws into reads the pixels the
      * backend has drawn, which are the target's own resolution rather than
      * the PSP's: the texture is that much bigger, and so is every size the
