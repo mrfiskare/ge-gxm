@@ -3119,6 +3119,16 @@ impl Visitor<'_> {
         // draws that may have them (`TallEdges`).
         let tall = !textured && !fog && !second;
         let in_order = mesh.is_some();
+        // How a triangle of a mesh reads the buffer it samples: past its end,
+        // which only memory has, and past the texture's edge, which the quick
+        // programs cannot repeat. A draw is only of those that do the same, or
+        // one of them would decide for all.
+        let reads = |v: [&Vertex; 3]| frame_source.map_or(0, |(_,_,_,w,h)| {
+            let edge = |t: f32| !(0.0..=1.0).contains(&t);
+            u8::from(past_buffer(v.into_iter(), (tw,th), (w,h), tex_wrap_reg))
+                | u8::from(tex_wrap_reg & 0x101 != 0x101 && v.iter().any(|v| edge(v.u/v.q) || edge(v.v/v.q))) << 1
+        });
+        let mut reading = 0;
         let nodes = &mut self.scratch.nodes;
         // Which vertex each node is: its index, or its place in a list that
         // has none.
@@ -3459,7 +3469,9 @@ impl Visitor<'_> {
                                 mesh.flags[slot] |= Mesh::DONE;
                             }
                         }
-                        if alone && n != 0 || n + 3 > batch.len() || named + 3 > order.len() {
+                        let before = reading;
+                        if frame_source.is_some() { reading = reads(slots.map(|k| &mesh.vertices[k])); }
+                        if (alone || before != reading) && n != 0 || n + 3 > batch.len() || named + 3 > order.len() {
                             submit(&batch[..n], &[], &order[..named], None)?;
                             (n, named) = (0, 0);
                         }
@@ -3559,7 +3571,9 @@ impl Visitor<'_> {
                         }
                     }
                     let alone = in_order && depth_range && !in_range_each(&tri);
-                    if n + 3 > batch.len() || in_order && named + 3 > order.len() || alone && n != 0 {
+                    let before = reading;
+                    if in_order && frame_source.is_some() { reading = reads(tri); }
+                    if n + 3 > batch.len() || in_order && named + 3 > order.len() || (alone || before != reading) && n != 0 {
                         submit(&batch[..n], &batch_r[..n], &order[..named], None)?;
                         (n, named) = (0, 0);
                     }
