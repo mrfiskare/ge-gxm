@@ -1,5 +1,42 @@
 # Validation
 
+## Quick mode
+
+Off by default (`ge_quick` and `ge_gxm_set_quick`; `APP_FLAGS=-DGE_QUICK` turns it on in the app). GXM filters and
+blends in place of the fragment programs, a texture is sampled at every pixel of the target instead of every PSP
+pixel, and a mesh is one draw. The picture is not the GE's exact one. The renderer needs 256 KiB of the shader
+patcher's fragment memory: with 64 KiB a Vita refused the quick programs (`0x805b0024`) and drew with much longer ones.
+
+On a Vita, 2026-12-22, standalone timing at 333 MHz CPU and 111 MHz GPU, drawn at 960x544, in ms per frame. Measured
+on `d9167b7` with the first version of the mode, before sprites took their planes' coordinates and before mip levels.
+CPU submit includes the front end.
+
+| Scene | Mode | Front end | CPU submit | GPU wait | Total |
+|---|---|---:|---:|---:|---:|
+| `heavy` | exact | 14.8 | 29.7 | 38.7 | 68.5 |
+| `heavy` | quick | 9.7 | 11.1 | 7.2 | 18.5 |
+| `fps60` | exact | 4.4 | 8.2 | 28.3 | 36.6 |
+| `fps60` | quick | 3.1 | 3.6 | 6.1 | 9.8 |
+| `grid16` | exact | 7.7 | 9.2 | 90.3 | 99.8 |
+| `grid16` | quick | 4.5 | 4.9 | 8.3 | 13.3 |
+
+These are synthetic scenes. No game frame has been timed with it yet.
+
+In Vita3K 4691, on `c704535` with this mode:
+
+- **Off:** the suite passes 310/310, and the 107 probe CRCs are those of `c704535`.
+- **On, suite:** 33 of 310 cases differ from the exact picture. All 14 cases of palettes and kept textures pass.
+- **On, 1,166 recordings:** no crash, and the same 5 refused. Of 1,161 pictures 310 differ from the exact one in at
+  least one block of 16x16 pixels, 166 in more than 20 of 510 blocks and 89 in more than 100.
+
+Known differences:
+
+- A buffer that was drawn and is sampled with a linear filter glows too much (God Eater, Dante's Inferno, God of War).
+  The suite case of the same kind passes on a Vita and fails in Vita3K, so this may not be there on a console.
+- Mip levels are GXM's choice: the ground of ATV Offroad is closer in two recordings and too blurred in two.
+- 16-bit buffers are not rounded or dithered, and what is blended many times adds up to another shade.
+- Levels that are not each half the size of the one before, and textures that are not kept, use the largest level.
+
 ## Compatibility fixes on `d9167b7`
 
 Tested in Vita3K 4691 on Linux with llvmpipe, a software Vulkan driver, on 22 December 2026, and at `c178bab`
