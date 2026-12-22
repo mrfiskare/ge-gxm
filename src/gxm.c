@@ -522,6 +522,9 @@ static const float projection[] = {1.0f/512,0,0,0, 0,-1.0f/512,0,0, 0,0,0.5f,0, 
 /* What every draw of a scene starts from: nothing known of the context. */
 static void context(GeGxm *g, unsigned s) {
     g->state.held = 0;
+    /* A readback, or the owner of a shared context, may have bound a texture
+     * of its own since. A first draw without a texture sets `held` again. */
+    g->state.texels = NULL;
     g->state.pixels = 0;
     g->state.vertex_buffer = 0;
     g->state.wvp_set = 0;
