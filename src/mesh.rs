@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Meshes the backend's GPU transforms, in the quick mode: which draws and
+//! which of their triangles it may take, and what its vertex programs need to
+//! know (shaders/mesh_v.cg).
+//!
+//! The programs do the GE's own arithmetic for a vertex, but they see one
+//! vertex and never a triangle. A triangle the GE cuts at the near plane or
+//! leaves out for one corner stays with ge.rs, so a part of a mesh goes to the
+//! GPU only if the box around it keeps clear of those planes.
+
+use core::simd::{cmp::{SimdPartialOrd, SimdOrd}, num::{SimdInt, SimdFloat}, Select, f32x4, i16x4};
+use nativeres_core::{ge_math, ge_state::GeState, vertex::{VertexFormat, VertexLayout}};
+use crate::{gelight::Lights, Vertex, DEPTHS};
+
+/// What a backend draws a mesh from, as `GeMesh` in the C interface.
+#[repr(C)]
+pub struct Mesh {
+    pub vertices: *const u8, pub bytes: u32, pub stride: u32, pub format: u32,
+    pub position: u32, pub texcoord: u32, pub color: u32, pub normal: u32, pub weights: u32,
+    pub lights: u32, pub bones: u32, pub texgen: u32, pub cull: u32,
+    pub uniforms: *const [f32; 4], pub vectors: u32,
+}
+/// The offset of a part a format has not.
+const NOWHERE: u32 = 0xffff_ffff;
+
+/// One PRIM of those drawn together: they differ in nothing but this.
+#[derive(Clone, Copy)]
+pub struct Piece { pub prim: u32, pub count: u32, pub vertices: u32, pub indices: u32 }
+impl Piece {
+    pub const MOST: usize = 256;
+    pub const NONE: Self = Self { prim: 0, count: 0, vertices: 0, indices: 0 };
+    /// The triangles of a part of one that is checked by itself.
+    const PART: u32 = 32;
+    pub fn triangles(&self) -> u32 { if self.prim == 3 { self.count/3 } else { self.count.saturating_sub(2) } }
+    /// The part from this triangle on, as a draw of its own, and how many it
+    /// has. A strip's starts at an even one, which keeps the way it faces.
+    pub fn part(&self, from: u32, index_size: u32, stride: u32) -> (Piece, u32) {
+        if self.prim == 5 { return (*self, self.triangles()) }
+        let n = (self.triangles() - from).min(Self::PART);
+        let (first, count) = if self.prim == 3 { (3*from, 3*n) } else { (from, n + 2) };
+        let mut part = Piece { count, ..*self };
+        if index_size == 0 { part.vertices = part.vertices.wrapping_add(first*stride); }
+            else { part.indices = part.indices.wrapping_add(first*index_size); }
+        (part, n)
+    }
+    /// The places of a triangle's corners, in the order that has it face as
+    /// the GE sees it.
+    #[inline(always)]
+    pub fn corners(prim: u32, i: u32) -> [u32; 3] {
+        match prim { 3 => [3*i, 3*i + 1, 3*i + 2], 5 => [0, i + 1, i + 2], _ => [i + (i & 1), i + 1 - (i & 1), i + 2] }
+    }
+}
+
+/// A part of a mesh: which of the vertices read are its own, the first of them
+/// being number `low` of its PRIM, and where its indices start. One with no
+/// vertices could not be read here.
+#[derive(Clone, Copy)]
+pub struct Part { pub piece: Piece, pub triangles: u32, pub first: u32, pub vertices: u32, pub indices: u32, pub low: u32, pub bounds: Bounds, pub verdict: Verdict }
+
+impl Part {
+    pub const MOST: usize = 384;
+    pub const NONE: Self = Self { piece: Piece::NONE, triangles: 0, first: 0, vertices: 0, indices: 0, low: 0, bounds: Bounds::EMPTY, verdict: Verdict::Unsure };
+}
+
+/// The smallest box around some positions; empty with `low` above `high`.
+#[derive(Clone, Copy)]
+pub struct Bounds { low: [f32; 3], high: [f32; 3] }
+impl Bounds {
+    pub const EMPTY: Self = Self { low: [f32::MAX; 3], high: [f32::MIN; 3] };
+    pub fn join(&self, other: &Bounds) -> Bounds {
+        Bounds { low: core::array::from_fn(|k| self.low[k].min(other.low[k])), high: core::array::from_fn(|k| self.high[k].max(other.high[k])) }
+    }
+    /// The one around `n` vertices, `None` if a position is no number. There
+    /// are 16 bytes to read from the start of every position.
+    pub fn of(f: VertexFormat, at: *const u8, stride: usize, n: usize) -> Option<Self> {
+        let scale = f32x4::splat(f.position_scale());
+        let (low, high) = match f.0 >> 7 & 3 {
+            3 => {
+                let read = |i: usize| unsafe { at.add(i*stride).cast::<f32x4>().read_unaligned() };
+                let (mut low, mut high, mut odd) = (f32x4::splat(f32::MAX), f32x4::splat(f32::MIN), f32x4::splat(0.0));
+                for i in 0..n {
+                    let v = read(i);
+                    low = v.simd_lt(low).select(v, low);
+                    high = v.simd_gt(high).select(v, high);
+                    odd += v - v;
+                }
+                let odd = odd.to_array();
+                if odd[0] + odd[1] + odd[2] != 0.0 { return None }
+                (low, high)
+            }
+            2 => {
+                let read = |i: usize| unsafe { at.add(i*stride).cast::<i16x4>().read_unaligned() };
+                let (mut low, mut high) = (i16x4::splat(i16::MAX), i16x4::splat(i16::MIN));
+                for i in 0..n { let v = read(i); (low, high) = (low.simd_min(v), high.simd_max(v)); }
+                (low.cast::<f32>()*scale, high.cast::<f32>()*scale)
+            }
+            _ => {
+                let read = |i: usize| unsafe { let p = at.add(i*stride).cast::<i8>(); [0, 1, 2].map(|k| i16::from(*p.add(k))) };
+                let (mut low, mut high) = (i16x4::splat(i16::MAX), i16x4::splat(i16::MIN));
+                for i in 0..n {
+                    let [x, y, z] = read(i);
+                    let v = i16x4::from_array([x, y, z, 0]);
+                    (low, high) = (low.simd_min(v), high.simd_max(v));
+                }
+                (low.cast::<f32>()*scale, high.cast::<f32>()*scale)
+            }
+        };
+        let three = |v: f32x4| { let v = v.to_array(); [v[0], v[1], v[2]] };
+        Some(Self { low: three(low), high: three(high) })
+    }
+    /// The one around everything the bones may make of this one, `weights`
+    /// being the largest each has and `sum` the least and the most they add
+    /// up to.
+    fn moved(&self, bones: &[f32; 96], weights: &[f32], sum: [f32; 2]) -> Option<Bounds> {
+        let mut out = Bounds::EMPTY;
+        for (bone, &weight) in bones.as_chunks::<12>().0.iter().zip(weights) {
+            if weight == 0.0 { continue }
+            if !bone.iter().all(|v| v.is_finite()) { return None }
+            for row in 0..3 {
+                let (mut low, mut high) = (bone[9 + row], bone[9 + row]);
+                for k in 0..3 {
+                    let (a, b) = (bone[3*k + row]*self.low[k], bone[3*k + row]*self.high[k]);
+                    low += a.min(b);
+                    high += a.max(b);
+                }
+                out.low[row] = out.low[row].min(low);
+                out.high[row] = out.high[row].max(high);
+            }
+        }
+        if sum[1] == 0.0 { return Some(Bounds { low: [0.0; 3], high: [0.0; 3] }) }
+        // A little more for what each step rounds.
+        for row in 0..3 {
+            let (low, high) = (out.low[row], out.high[row]);
+            let spare = (low.abs().max(high.abs()))*sum[1]*(1.0/65536.0);
+            out.low[row] = (low*sum[0]).min(low*sum[1]) - spare;
+            out.high[row] = (high*sum[0]).max(high*sum[1]) + spare;
+        }
+        Some(out)
+    }
+    /// `moved`, by the weights of `n` vertices.
+    pub fn skinned(&self, f: VertexFormat, bones: &[f32; 96], at: *const u8, stride: usize, n: usize) -> Option<Bounds> {
+        let (count, scale) = (f.weight_count() as usize, f.weight_scale());
+        let (mut most, mut sum) = ([0.0f32; 8], [f32::MAX, 0.0f32]);
+        for i in 0..n {
+            let mut total = 0.0;
+            for (k, most) in most[..count].iter_mut().enumerate() {
+                let p = unsafe { at.add(i*stride) };
+                let w = unsafe { match f.0 >> 9 & 3 {
+                    1 => f32::from(*p.add(k)),
+                    2 => f32::from(p.add(2*k).cast::<u16>().read_unaligned()),
+                    _ => p.add(4*k).cast::<f32>().read_unaligned(),
+                } }*scale;
+                if !(w >= 0.0 && w <= 65536.0) { return None }
+                *most = most.max(w);
+                total += w;
+            }
+            sum = [sum[0].min(total), sum[1].max(total)];
+        }
+        let out = self.moved(bones, &most[..count], sum)?;
+        (0..3).all(|k| out.low[k].is_finite() && out.high[k].is_finite()).then_some(out)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Verdict {
+    /// The GE draws nothing of it.
+    Outside,
+    /// The GE may cut a triangle of it, or leave one out.
+    Unsure,
+    /// Every triangle is drawn as it is, within these pixels: left, top,
+    /// right and bottom.
+    Inside([f32; 4]),
+}
+
+/// Where a draw's positions fall.
+pub struct View {
+    columns: [f32x4; 4], sizes: [f32x4; 4],
+    scale: [f32; 3], centre: [f32; 3], off: [f32; 2],
+    near: bool, depth: [f32; 2], scissor: [f32; 4],
+    /// The planes (`Corner::outside`) with pixels of the draw past them: the
+    /// GE drops a triangle that is past one, pixels or not.
+    seen: u32,
+    /// The GE has a rule of its own for triangles taller than this.
+    tall: f32,
+}
+impl View {
+    /// `m`: world, view and projection matrix in one. `off`: what comes off x
+    /// and y, in pixels. `near`: whether the near plane cuts. `depth`: the
+    /// range of depths that is drawn. `scissor`: past its last pixel.
+    pub fn of(m: &[f32; 16], scale: [f32; 3], centre: [f32; 3], off: [f32; 2], near: bool, depth: [f32; 2], scissor: [f32; 4], tall: f32) -> Self {
+        let columns: [f32x4; 4] = core::array::from_fn(|k| f32x4::from_slice(&m[4*k..4*k + 4]));
+        let seen = (0..4).fold(0, |seen, plane| {
+            let (axis, way) = (plane/2, if plane & 1 == 0 { scale[plane/2] } else { -scale[plane/2] });
+            let edge = centre[axis] + way - off[axis];
+            let hidden = if way > 0.0 { edge > scissor[2 + axis] - 0.25 } else { edge < scissor[axis] + 0.25 };
+            seen | (!hidden as u32) << plane
+        });
+        // Nothing hides what is past the far plane.
+        let seen = seen | 16;
+        Self { seen, sizes: columns.map(|c| c.abs()), columns, scale, centre, off, near, depth, scissor, tall }
+    }
+    pub fn verdict(&self, b: &Bounds) -> Verdict {
+        // How far the GE's arithmetic, with 16 bits, may be from this.
+        let mut size = self.sizes[3];
+        for k in 0..3 { size += self.sizes[k]*f32x4::splat(b.low[k].abs().max(b.high[k].abs())); }
+        let [ex, ey, ez, ew] = (size*f32x4::splat(1.0/8192.0)).to_array();
+        // (Numbers this large leave a float on the way.)
+        if !size.simd_lt(f32x4::splat(1e18)).all() { return Verdict::Unsure }
+        let ends = |k: usize| [self.columns[k]*f32x4::splat(b.low[k]), self.columns[k]*f32x4::splat(b.high[k])];
+        let (x, y, z) = (ends(0), ends(1), ends(2));
+        let mut past = 63u32;
+        let mut cut = false;
+        let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for corner in 0..8 {
+            let [cx, cy, cz, cw] = (self.columns[3] + x[corner & 1] + y[corner >> 1 & 1] + z[corner >> 2]).to_array();
+            let beyond = [cx - cw > ex + ew, -cx - cw > ex + ew, cy - cw > ey + ew, -cy - cw > ey + ew, cz - cw > ez + ew, -cz - cw > ez + ew];
+            let near = [cx - cw > -ex - ew, -cx - cw > -ex - ew, cy - cw > -ey - ew, -cy - cw > -ey - ew, cz - cw > -ez - ew];
+            cut |= near.into_iter().enumerate().fold(0, |all, (i, past)| all | (past as u32) << i) & self.seen != 0;
+            past &= beyond.into_iter().enumerate().fold(0, |all, (i, past)| all | (past as u32) << i);
+            if !(cw > 2.0*ew + 1e-12) || self.near && !(cz + cw > ez + ew) { cut = true; }
+            if cut { continue }
+            let over = 1.0/cw;
+            for (k, (c, e)) in [(cx, ex), (cy, ey), (cz, ez)].into_iter().enumerate() {
+                let at = c*over;
+                let spare = (e + at.abs()*ew)*over*self.scale[k].abs()*2.0;
+                let at = at*self.scale[k] + self.centre[k];
+                low[k] = low[k].min(at - spare);
+                high[k] = high[k].max(at + spare);
+            }
+        }
+        if past != 0 { return Verdict::Outside }
+        if cut || !(low[0] > 2.0 && low[1] > 2.0 && high[0] < 4093.0 && high[1] < 4093.0) || !(high[1] - low[1] < self.tall)
+            || !(low[2] > self.depth[0] && high[2] < self.depth[1]) { return Verdict::Unsure }
+        let at = [low[0] - self.off[0] - 1.0, low[1] - self.off[1] - 1.0, high[0] - self.off[0] + 1.0, high[1] - self.off[1] + 1.0];
+        let [left, top, right, bottom] = self.scissor;
+        if at[0] >= right || at[1] >= bottom || at[2] <= left || at[3] <= top { return Verdict::Outside }
+        Verdict::Inside(at)
+    }
+}
+
+/// How many vectors the programs without lights or a generated coordinate
+/// read, those with, and those with bones.
+const PLAIN: usize = 14;
+const SHADED: usize = 60;
+pub const VECTORS: usize = SHADED + 24;
+pub type Uniforms = [[f32; 4]; VECTORS];
+
+/// What a draw's uniforms are made of, beside its registers.
+pub struct Setup<'a> {
+    pub combined: &'a [f32; 16], pub scale: [f32; 3], pub centre: [f32; 3], pub off: [f32; 2],
+    pub uv_scale: [f32; 2], pub uv_off: [f32; 2], pub material: u32,
+    /// The rows of view and world matrix that a fog's depth takes, its end
+    /// and slope.
+    pub fog: Option<(&'a [f32; 16], f32, f32)>,
+    pub lights: Option<&'a Lights>, pub lit: bool,
+    pub texgen: u32, pub source: u32, pub projective: bool, pub which: [u32; 2],
+    /// The coordinates and the normal of a format without, and what a normal
+    /// of zeros counts as.
+    pub texcoord: [f32; 2], pub normal: [f32; 3], pub zero_normal: f32,
+    pub cull: u32,
+}
+
+/// Fills `out` and says which program reads it. `mesh` comes without its
+/// vertices.
+pub fn describe(ge: &GeState, f: VertexFormat, layout: &VertexLayout, s: &Setup, out: &mut Uniforms) -> Mesh {
+    let three = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
+    let m = s.combined;
+    for c in 0..4 { out[c] = [m[c], m[4 + c], m[8 + c], m[12 + c]]; }
+    let weights = if f.has_weights() { f.weight_count() } else { 0 };
+    out[4] = three(s.scale, f.position_scale());
+    out[5] = three(s.centre, if weights != 0 { f.weight_scale() } else { 0.0 });
+    (out[6], out[7]) = match s.fog {
+        Some((v, end, slope)) => ([s.off[0], s.off[1], slope, v[14] + end], [v[2], v[6], v[10], 0.0]),
+        None => ([s.off[0], s.off[1], 1.0, 1.0], [0.0; 4]),
+    };
+    out[7][3] = if layout.normal_offset.is_some() { f.normal_scale() } else { 0.0 };
+    // A generated coordinate takes the vertex's as they are.
+    let (uv_scale, uv_off) = if s.texgen != 0 { ([1.0; 2], [0.0; 2]) } else { (s.uv_scale, s.uv_off) };
+    let by = f.texcoord_scale();
+    out[8] = if layout.texcoord_offset.is_some() { [by*uv_scale[0], by*uv_scale[1], uv_off[0], uv_off[1]] }
+        else { [0.0, 0.0, s.texcoord[0]*uv_scale[0] + uv_off[0], s.texcoord[1]*uv_scale[1] + uv_off[1]] };
+    out[9] = s.material.to_le_bytes().map(f32::from);
+    let kind = if layout.color_offset.is_some() { f.0 >> 2 & 7 } else { 0 };
+    let (step, alpha, times, plus) = match kind {
+        4 => ([32.0, 64.0, 32.0], 255.0, [8.0, 4.0, 8.0, 0.0], [0.25, 0.0625, 0.25, 0.0]),
+        5 => ([32.0, 32.0, 32.0], 0.0, [8.0, 8.0, 8.0, 255.0], [0.25, 0.25, 0.25, 0.0]),
+        _ => ([16.0, 16.0, 16.0], 0.0, [17.0; 4], [0.0; 4]),
+    };
+    out[10] = three(step.map(|v: f32| 1.0/v), match kind { 0 => 0.0, 7 => 2.0, _ => 1.0 });
+    out[11] = three(step, alpha);
+    (out[12], out[13]) = (times, plus);
+    let mut vectors = PLAIN;
+    let mut lights = 0;
+    if s.lit || s.texgen != 0 {
+        vectors = SHADED;
+        out[PLAIN..SHADED].fill([0.0; 4]);
+        out[14] = if layout.normal_offset.is_some() { [0.0; 4] } else { three(s.normal, 0.0) };
+        out[15] = [s.zero_normal; 4];
+        if let Some(l) = s.lights { lights = l.describe(&mut out[16..SHADED], s.which); }
+        if !s.lit { lights = 0; }
+        if s.texgen == 1 {
+            let t = &ge.matrices.texgen;
+            for c in 0..3 { out[53 + c] = [t[c], t[3 + c], t[6 + c], t[9 + c]]; }
+            if !s.projective { out[55] = [0.0, 0.0, 0.0, 1.0]; }
+            let on = |source: &[u32]| if source.contains(&s.source) { 1.0 } else { 0.0 };
+            out[56] = [on(&[0]), on(&[1]), on(&[2, 3]), on(&[2])];
+        }
+    }
+    if weights != 0 {
+        vectors = SHADED + if weights > 4 { 24 } else { 12 };
+        let bones = &ge.matrices.bones;
+        for i in 0..8 {
+            for row in 0..3 {
+                let b = &bones[12*i..12*i + 12];
+                out[SHADED + 3*i + row] = if i < weights as usize { [b[row], b[3 + row], b[6 + row], b[9 + row]] } else { [0.0; 4] };
+            }
+        }
+    }
+    Mesh { vertices: core::ptr::null(), bytes: 0, stride: layout.size, format: f.0,
+        position: layout.position_offset, texcoord: layout.texcoord_offset.unwrap_or(NOWHERE), color: layout.color_offset.unwrap_or(NOWHERE),
+        normal: layout.normal_offset.unwrap_or(NOWHERE), weights: if weights != 0 { 0 } else { NOWHERE },
+        lights, bones: match weights { 0 => 0, 1..=4 => 4, _ => 8 }, texgen: s.texgen, cull: s.cull,
+        uniforms: out.as_ptr(), vectors: vectors as u32 }
+}
+
+/// The corners of the pixels a mesh covers, for all that asks where a draw is.
+pub fn corners(at: [f32; 4]) -> [Vertex; 2] {
+    let corner = |x, y| Vertex { x, y, w: 1.0, q: 1.0, ..Vertex::default() };
+    [corner(at[0], at[1]), corner(at[2], at[3])]
+}
+
+/// The depths, before they are cut to whole ones, that a draw with this range
+/// surely keeps.
+pub fn depths(minz: u32, maxz: u32, clip: bool) -> [f32; 2] {
+    [if minz == 0 { if clip { f32::MIN } else { 0.0 } } else { minz as f32 },
+     if maxz >= 65535 { if clip { f32::MAX } else { DEPTHS } } else { maxz as f32 }]
+}
+
+/// `ge_math::RECIP` as the vertex programs read it: start and slope.
+#[no_mangle]
+pub unsafe extern "C" fn ge_reciprocal_lines(table: *mut f32) {
+    for (i, (start, slope)) in ge_math::RECIP.iter().enumerate() {
+        table.add(2*i).write(*start as f32);
+        table.add(2*i + 1).write(*slope as f32);
+    }
+}

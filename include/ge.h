@@ -26,6 +26,21 @@ typedef struct {
     uint32_t depth;
     uint32_t depth_stride;
 } GeSurface;
+/* Triangles whose vertices the backend's GPU moves, lights and textures
+ * itself, with shaders/mesh_v.cg: `bytes` of them as the game has them, `stride`
+ * apart, with each part at its offset (GE_NOWHERE for one the format has not).
+ * `format` is the GE's VERTEX_TYPE. `lights`, `bones` and `texgen` say which
+ * variant of the program, which reads `vectors` of `uniforms`. `cull` leaves
+ * out the triangles that run clockwise on the screen if 1, the others if 2. */
+#define GE_NOWHERE 0xffffffffu
+typedef struct {
+    const uint8_t *vertices;
+    uint32_t bytes, stride, format;
+    uint32_t position, texcoord, color, normal, weights;
+    uint32_t lights, bones, texgen, cull;
+    const float (*uniforms)[4];
+    uint32_t vectors;
+} GeMesh;
 typedef struct {
     uint32_t clear, depth_test, depth_func, depth_write, color_write, blend;
     uint32_t texture_width, texture_height, texture_wrap, texture_levels;
@@ -80,6 +95,10 @@ typedef struct {
      * in whole steps and what is left of them, the size of every mip level,
      * and the triangle's three edges. */
     float pixel[33][4];
+    /* Set only for ge_quick(GE_QUICK | GE_MESHES): the indices then name this
+     * one's vertices, and those of the draw are two corners of the pixels that
+     * it stays within. */
+    const GeMesh *mesh;
 } GeRaster;
 /* The most bytes of texels a kept texture has, its palette aside. */
 enum { GE_KEPT_BYTES = 512*1024*4 };
@@ -182,6 +201,8 @@ int ge_vram_read(const Ge *, uint32_t address, uint8_t *dest, uint32_t bytes, Ge
 /* Fills 32768 words with the GE's reciprocals, for a backend that divides
  * texture coordinates the way it does (ge.rs). */
 void ge_reciprocals(uint32_t *table);
+/* Fills 256 floats with the 128 lines those lie on, for mesh_v.cg's uRecip. */
+void ge_reciprocal_lines(float *table);
 uint32_t ge_fault(const Ge *); /* failing command word or bad address */
 uint32_t ge_stage(const Ge *); /* diagnostic stage, not an implementation status */
 /* Whether submission accepts this command word: for replaying a recorded

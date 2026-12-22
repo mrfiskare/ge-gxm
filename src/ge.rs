@@ -7,6 +7,7 @@ mod kept;
 mod room;
 mod gelight;
 mod gesimd;
+mod mesh;
 mod vram;
 mod list;
 
@@ -48,7 +49,7 @@ pub struct Raster {
     alpha: [f32;4], fixed_a: u32, fixed_b: u32,
     planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4],
     target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, texture_flush: u32,
-    texture_kept: u32, palette: *const u32, pixel: [[f32;4];33],
+    texture_kept: u32, palette: *const u32, pixel: [[f32;4];33], mesh: *const mesh::Mesh,
 }
 
 impl Raster {
@@ -89,7 +90,7 @@ impl Raster {
             filter: 0, texture_func: 0x103, fog_color: 0, shader: 3, alpha: pixel[13], fixed_a: 0, fixed_b: 0,
             planes: [[0.0;4];4], depth_fail: 0, texture_serial: 0,
             scissor: [0, 0, target.stride-1, target.height-1], target: *target, source: Surface::NONE,
-            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, texture_kept: 0, palette: core::ptr::null(), pixel }
+            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, texture_kept: 0, palette: core::ptr::null(), pixel, mesh: core::ptr::null() }
     }
     /// Draws 16-bit GE depth values packed in the low two bytes of each texel
     /// into the target's depth buffer without touching colour.
@@ -100,7 +101,7 @@ impl Raster {
             filter: 0, texture_func: 0, fog_color: 0, shader: 4, alpha: [0.0;4], fixed_a: 0, fixed_b: 0,
             planes: [[0.0;4];4], depth_fail: 0, texture_serial: 0,
             scissor: [0, 0, target.stride-1, target.height-1], target: *target, source: Surface::NONE,
-            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, texture_kept: 0, palette: core::ptr::null(), pixel: [[0.0;4];33] }
+            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, texture_kept: 0, palette: core::ptr::null(), pixel: [[0.0;4];33], mesh: core::ptr::null() }
     }
 }
 /// How many bits each channel of a buffer of this format keeps, for the
@@ -764,6 +765,15 @@ struct Scratch {
     vertices: Held,
     indices: Held,
     mesh: Held,
+    /// PRIMs that wait to be drawn as one, and the last one's word.
+    pieces: [mesh::Piece; mesh::Piece::MOST],
+    waiting: usize,
+    word: u32,
+    parts: [mesh::Part; mesh::Part::MOST],
+    packed: Held,
+    packed_indices: Held,
+    triangles: Held,
+    uniforms: mesh::Uniforms,
 }
 /// A mesh's vertices, transformed four at a time before its triangles are put
 /// together (`Mesh::of`). What a corner takes with it is worked out for the
@@ -793,6 +803,35 @@ fn put_in_order(order: &mut [u16], owners: &mut [u16], named: &mut usize, at: co
         *named += 1;
     }
 }
+/// Triangles for the backend's GPU: the vertices as they were read, the
+/// corners' places among them, and the pixels they are in.
+struct Whole<'a> { vertices: &'a [u8], triangles: &'a [u16], at: [f32; 4] }
+/// How far the room for the parts of some PRIMs is used: the bytes of indices,
+/// the triangles, the addresses of the vertices to read next, which place
+/// among the vertices the first of those takes, and which part it is for.
+struct Packing { indices: u32, triangles: u32, start: u32, end: u32, at: u32, first: usize }
+impl Packing {
+    const VERTICES: u32 = 128 << 10;
+    const INDICES: u32 = 32 << 10;
+    /// A vertex's position is read with what comes after it.
+    const ROOM: usize = Self::VERTICES as usize + 64;
+    const TRIANGLES: u32 = 16 << 10;
+    fn bytes(&self, stride: u32) -> u32 { self.at*stride + self.end - self.start }
+    fn full(&self, part: &mesh::Piece, triangles: u32, index_size: u32, stride: u32) -> bool {
+        self.bytes(stride) + part.count*stride > Self::VERTICES || self.triangles + triangles > Self::TRIANGLES
+            || self.indices + part.count*index_size + 4 > Self::INDICES
+    }
+}
+/// The vertex that place `i` of an index list names.
+#[inline(always)]
+fn named(indices: &[u8], size: u32, i: u32) -> u32 {
+    let at = (i*size) as usize;
+    match size {
+        1 => u32::from(indices[at]),
+        2 => u32::from(u16::from_le_bytes([indices[at], indices[at + 1]])),
+        _ => u32::from_le_bytes([indices[at], indices[at + 1], indices[at + 2], indices[at + 3]]),
+    }
+}
 /// A copy of what the host read.
 struct Held { bytes: *mut u8, room: usize }
 impl Held {
@@ -813,6 +852,16 @@ impl Held {
     }
 }
 impl Held {
+    /// This many bytes, which stay as they are from one call to the next.
+    fn room<'a>(&mut self, size: usize) -> Option<&'a mut [u8]> {
+        if self.room < size {
+            let bytes = unsafe { malloc(size) }.cast::<u8>();
+            if bytes.is_null() { return None }
+            unsafe { bytes.write_bytes(0, size); free(self.bytes.cast()); }
+            (self.bytes, self.room) = (bytes, size);
+        }
+        Some(unsafe { slice::from_raw_parts_mut(self.bytes, size) })
+    }
     /// Room for a mesh of `n` vertices, whose contents are left over. As
     /// `copy`, until the next one.
     fn mesh<'a>(&mut self, n: usize, bones: bool) -> Option<Mesh<'a>> {
@@ -850,6 +899,14 @@ impl Scratch {
             vertices: Held { bytes: core::ptr::null_mut(), room: 0 },
             indices: Held { bytes: core::ptr::null_mut(), room: 0 },
             mesh: Held { bytes: core::ptr::null_mut(), room: 0 },
+            pieces: [mesh::Piece::NONE; mesh::Piece::MOST],
+            waiting: 0,
+            word: 0,
+            parts: [mesh::Part::NONE; mesh::Part::MOST],
+            packed: Held { bytes: core::ptr::null_mut(), room: 0 },
+            packed_indices: Held { bytes: core::ptr::null_mut(), room: 0 },
+            triangles: Held { bytes: core::ptr::null_mut(), room: 0 },
+            uniforms: [[0.0; 4]; mesh::VECTORS],
         }
     }
 }
@@ -858,8 +915,10 @@ pub struct Ge { state: GeState, list: List, active: bool, fault: u32, stage: u32
     scratch: Scratch, derived: Derived,
     /// Whether the last bounding box was on the screen, which a jump asks.
     on_screen: bool,
-    /// Whether draws may do without the GE's own planes (ge.h ge_quick).
+    /// Whether draws may do without the GE's own planes (ge.h ge_quick), and
+    /// whether the backend moves a mesh's vertices itself.
     quick: bool,
+    meshes: bool,
     /// States put aside (`ge_save_state`).
     saved: [GeState;SAVED] }
 
@@ -876,7 +935,7 @@ pub extern "C" fn ge_create() -> *mut Ge {
 }
 impl Ge {
     const fn new() -> Self {
-        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, scratch: Scratch::new(), derived: Derived::NONE, on_screen: false, quick: false, saved: [const { GeState::new() };SAVED] }
+        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, scratch: Scratch::new(), derived: Derived::NONE, on_screen: false, quick: false, meshes: false, saved: [const { GeState::new() };SAVED] }
     }
 }
 #[no_mangle]
@@ -1105,6 +1164,7 @@ struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_
     /// The rightmost place a corner of the primitive under way was at.
     reach: f32,
     quick: bool,
+    meshes: bool,
     /// Cached `view * projection` (invalidated on opcodes 0x3c..=0x3f).
     /// Whether any texture/CLUT/transfer register changed since last decode.
     texture_dirty: bool }
@@ -1790,7 +1850,248 @@ impl Visitor<'_> {
 
     fn primitive(&mut self, data: u32, ge: &GeState, mem: &mut impl PspMemory) -> Result<i32, i32> {
         self.flush_immediate(ge, mem)?;
+        if self.waits(data, ge) { return Ok(0) }
         self.draw(data, ge, mem, None)
+    }
+
+    /// Whether a PRIM is one to draw as a mesh of the backend's, which then
+    /// waits for others that differ in nothing but their vertices.
+    fn waits(&mut self, data: u32, ge: &GeState) -> bool {
+        let (prim, count, f) = (data >> 16 & 7, data & 65535, ge.vertex_format());
+        if !self.meshes || !matches!(prim, 3..=5) || count < 3 || f.is_through() || ge.is_clear_mode() { return false }
+        let first = self.scratch.waiting == 0;
+        // All that follow the first one have its state.
+        if first {
+            let lit = ge.used(0x17) != 0;
+            let shaded = lit || ge.is_texture_enabled() && ge.used(0xc0) & 3 != 0;
+            // A flat triangle has one corner's colour, which a vertex program
+            // does not know. Bones move no normal that is not there.
+            if f.0 & 0x180 == 0 || f.morph_count() != 1 || ge.used(0x50) == 0 && (lit || f.has_color())
+                || shaded && f.has_weights() && !f.has_normals()
+                || !check(Command((u32::from(op::VERTEX_TYPE) << 24) | f.0))
+                || u32::from(ge.scissor().2).min(ge.used(0x16) & 1023) >= ge.framebuffer_stride() { return false }
+        }
+        let piece = mesh::Piece { prim, count, vertices: ge.vertex_address, indices: ge.index_address };
+        self.scratch.pieces[self.scratch.waiting] = piece;
+        self.scratch.waiting += 1;
+        self.scratch.word = u32::from(op::PRIM) << 24 | data;
+        self.kept.previous_prim = prim;
+        true
+    }
+
+    /// Whether PRIMs wait that this command may not run before.
+    fn holds_up(&self, c: Command, ge: &GeState) -> bool {
+        self.scratch.waiting != 0 && match c.opcode() {
+            op::NOP | op::VERTEX_ADDRESS | op::INDEX_ADDRESS | op::BASE | op::OFFSET_ADDRESS | op::ORIGIN
+                | op::JUMP | op::CALL | op::RET => false,
+            op::PRIM => self.scratch.waiting == mesh::Piece::MOST || !matches!(c.data() >> 16 & 7, 3..=5) || c.data() & 65535 < 3,
+            // A load, a transfer or a matrix's next number does something
+            // each time; any other register only if it changes.
+            0x07..=0x0f | 0x2a..=0x2b | 0x3a..=0x41 | 0xc4 | 0xcb | 0xea | 0xf0..=0xf9 => true,
+            opcode => ge.register(opcode) != c.data(),
+        }
+    }
+
+    /// Draws the PRIMs that wait.
+    fn draw_waiting(&mut self, ge: &mut GeState, mem: &mut impl PspMemory) -> i32 {
+        let (vertices, indices, prim) = (ge.vertex_address, ge.index_address, self.kept.previous_prim);
+        let count = core::mem::take(&mut self.scratch.waiting);
+        if count == 0 { return 0 }
+        self.error = self.draw_pieces(count, ge, mem).err().unwrap_or(0);
+        if self.error != 0 { self.fault = self.scratch.word; }
+        (ge.vertex_address, ge.index_address, self.kept.previous_prim) = (vertices, indices, prim);
+        self.error
+    }
+    /// One of them, or a part of it, the way every other draw goes.
+    fn draw_piece(&mut self, piece: &mesh::Piece, ge: &mut GeState, mem: &mut impl PspMemory) -> Result<(), i32> {
+        (ge.vertex_address, ge.index_address) = (piece.vertices, piece.indices);
+        self.draw(piece.prim << 16 | piece.count, ge, mem, None).map(|_| ())
+    }
+
+    fn draw_pieces(&mut self, count: usize, ge: &mut GeState, mem: &mut impl PspMemory) -> Result<(), i32> {
+        let f = ge.vertex_format();
+        let float24 = |r: u8| nativeres_core::ge_state::float24(ge.used(r));
+        let (scale, centre) = ([0x42, 0x43, 0x44].map(float24), [0x45, 0x46, 0x47].map(float24));
+        self.derived.transform(ge);
+        // A draw that samples a buffer the list drew into looks at its own
+        // coordinates; and the programs take plain numbers only.
+        let alone = ge.is_texture_enabled() && frame_texture(ge, self.vram).is_some()
+            || ge.used(0x1f) != 0 && !(float24(0xcd).is_finite() && float24(0xce).is_finite())
+            || self.derived.unpacked.is_none() || gesimd::Viewport::of(scale, centre).is_none();
+        if alone {
+            for i in 0..count { let piece = self.scratch.pieces[i]; self.draw_piece(&piece, ge, mem)?; }
+            return Ok(())
+        }
+        let clip = ge.used(0x1c) != 0;
+        let (left, top, right, bottom) = ge.scissor();
+        let tall = if ge.is_texture_enabled() || ge.used(0x1f) != 0 { f32::MAX } else { 2046.0 };
+        let view = mesh::View::of(&self.derived.combined, scale, centre,
+            [ge.used(0x4c) as f32/16.0, ge.used(0x4d) as f32/16.0], clip,
+            mesh::depths(ge.used(0xd6).min(65535), ge.used(0xd7).min(65535), clip),
+            [f32::from(left), f32::from(top), f32::from(right) + 1.0, f32::from(bottom) + 1.0], tall);
+        let (stride, index_size) = (ge.vertex_layout().size, match f.index_format() { IndexFormat::None => 0, IndexFormat::U8 => 1, IndexFormat::U16 => 2, IndexFormat::U32 => 4 });
+        // (The piece under way, and the triangle of it to go on from.)
+        let (mut i, mut from) = (0, 0);
+        while i < count {
+            let mut n = 0;
+            let mut packing = Packing { indices: 0, triangles: 0, start: 0, end: 0, at: 0, first: 0 };
+            while i < count && n < self.scratch.parts.len() {
+                let piece = self.scratch.pieces[i];
+                let (part, triangles) = piece.part(from, index_size, stride);
+                if n != 0 && packing.full(&part, triangles, index_size, stride) { break }
+                self.scratch.parts[n] = self.gather(n, &part, triangles, index_size, stride, &mut packing)?;
+                n += 1;
+                from += triangles;
+                if from >= piece.triangles() { (i, from) = (i + 1, 0); }
+            }
+            self.close(n, &mut packing, stride)?;
+            self.judge(n, &view, ge, stride as usize);
+            self.emit(n, ge, mem, index_size)?;
+        }
+        // What the next draw carries is this one's last vertex's.
+        if f.has_texcoords() || f.has_normals() {
+            let piece = self.scratch.pieces[count - 1];
+            (ge.vertex_address, ge.index_address) = (piece.vertices, piece.indices);
+            let weights = if f.has_weights() { f.weight_count() as usize } else { 0 };
+            let last = fetch(ge, mem, f, piece.count - 1, &[0.0; 8], weights, true)?;
+            if f.has_texcoords() { self.carried.texcoord = last.texcoord; }
+            if let Some(normal) = last.normal { self.carried.normal = normal; }
+        }
+        Ok(())
+    }
+
+    /// Reads a part's indices and notes its vertices, which `close` reads with
+    /// those of the parts that lie next to them.
+    fn gather(&mut self, n: usize, piece: &mesh::Piece, triangles: u32, index_size: u32, stride: u32, packing: &mut Packing) -> Result<mesh::Part, i32> {
+        let mut part = mesh::Part { piece: *piece, triangles, ..mesh::Part::NONE };
+        let (mut low, mut vertices) = (0, piece.count);
+        if packing.full(piece, triangles, index_size, stride) { return Ok(part) }
+        if index_size != 0 {
+            let bytes = piece.count*index_size;
+            self.vram.clean(&self.host, piece.indices, bytes)?;
+            let p = (self.read)(self.user, physical(piece.indices), bytes);
+            let Some(room) = self.scratch.packed_indices.room(Packing::INDICES as usize) else { return Err(-6) };
+            if p.is_null() { return Ok(part) }
+            part.indices = packing.indices;
+            let own = &mut room[packing.indices as usize..][..bytes as usize];
+            unsafe { own.as_mut_ptr().copy_from_nonoverlapping(p, bytes as usize); }
+            packing.indices += bytes.next_multiple_of(4);
+            let (mut least, mut most) = (u32::MAX, 0);
+            for i in 0..piece.count { let at = named(own, index_size, i); (least, most) = (least.min(at), most.max(at)); }
+            // Not where most of what lies between them is another draw's.
+            if most - least >= 2*piece.count + 64 { return Ok(part) }
+            (low, vertices) = (least, most - least + 1);
+        }
+        if packing.bytes(stride) + vertices*stride > Packing::VERTICES { return Ok(part) }
+        let size = vertices*stride;
+        let Some(address) = low.checked_mul(stride).and_then(|at| piece.vertices.checked_add(at)) else { return Ok(part) };
+        let address = physical(address);
+        let next = address >= packing.start && address <= packing.end && (address - packing.start) % stride == 0;
+        if !next {
+            self.close(n, packing, stride)?;
+            (packing.start, packing.end, packing.first) = (address, address, n);
+        }
+        part.first = packing.at + (address - packing.start)/stride;
+        (part.low, part.vertices) = (low, vertices);
+        packing.end = packing.end.max(address + size);
+        packing.triangles += triangles;
+        Ok(part)
+    }
+    /// Copies the vertices noted last, of all parts before `n` that have not
+    /// been given any yet.
+    fn close(&mut self, n: usize, packing: &mut Packing, stride: u32) -> Result<(), i32> {
+        let size = packing.end - packing.start;
+        if size == 0 { return Ok(()) }
+        self.vram.clean(&self.host, packing.start, size)?;
+        let p = (self.read)(self.user, packing.start, size);
+        if p.is_null() {
+            // Each of them by itself then, the way that says which one it is.
+            for part in &mut self.scratch.parts[packing.first..n] { part.vertices = 0; }
+            (packing.start, packing.end) = (0, 0);
+            return Ok(())
+        }
+        let Some(room) = self.scratch.packed.room(Packing::ROOM) else { return Err(-6) };
+        let at = (packing.at*stride) as usize;
+        unsafe { room[at..][..size as usize].as_mut_ptr().copy_from_nonoverlapping(p, size as usize); }
+        packing.at += size/stride;
+        (packing.start, packing.end) = (0, 0);
+        Ok(())
+    }
+
+    /// Says of each part whether the backend may draw it.
+    fn judge(&mut self, n: usize, view: &mesh::View, ge: &GeState, stride: usize) {
+        let (f, layout) = (ge.vertex_format(), ge.vertex_layout());
+        let Some(packed) = self.scratch.packed.room(Packing::ROOM) else { return };
+        let parts = &mut self.scratch.parts[..n];
+        for part in parts.iter_mut().filter(|part| part.vertices != 0) {
+            let at = &packed[part.first as usize*stride..];
+            let (n, position) = (part.vertices as usize, layout.position_offset as usize);
+            let bounds = mesh::Bounds::of(f, at[position..].as_ptr(), stride, n);
+            let bounds = if !f.has_weights() { bounds } else { bounds.and_then(|b| b.skinned(f, &ge.matrices.bones, at.as_ptr(), stride, n)) };
+            match bounds { Some(b) => part.bounds = b, None => part.vertices = 0 }
+        }
+        // Small ones that lie together are asked for at once.
+        let mut from = 0;
+        while from < n {
+            let (mut to, mut vertices, mut bounds) = (from, 0, mesh::Bounds::EMPTY);
+            while to < n && (to == from || vertices + parts[to].vertices <= 40) && parts[to].vertices != 0 {
+                vertices += parts[to].vertices;
+                bounds = bounds.join(&parts[to].bounds);
+                to += 1;
+            }
+            if to == from { parts[from].verdict = mesh::Verdict::Unsure; from += 1; continue }
+            let all = view.verdict(&bounds);
+            for part in &mut parts[from..to] {
+                part.verdict = if to - from > 1 && all == mesh::Verdict::Unsure { view.verdict(&part.bounds) } else { all };
+            }
+            from = to;
+        }
+    }
+
+    /// Draws the parts in their order, those the backend may draw together.
+    fn emit(&mut self, n: usize, ge: &mut GeState, mem: &mut impl PspMemory, index_size: u32) -> Result<(), i32> {
+        use mesh::Verdict::{Inside, Outside, Unsure};
+        let stride = ge.vertex_layout().size as usize;
+        let mut from = 0;
+        while from < n {
+            let part = self.scratch.parts[from];
+            match part.verdict {
+                Outside => { from += 1; continue }
+                Unsure => { self.draw_piece(&part.piece, ge, mem)?; from += 1; continue }
+                Inside(_) => (),
+            }
+            let rest = &self.scratch.parts[from..n];
+            let run = rest.iter().take_while(|part| part.verdict != Unsure).count();
+            let drawn = || rest[..run].iter().filter_map(|part| if let Inside(at) = part.verdict { Some((part, at)) } else { None });
+            let (mut first, mut last, mut at) = (u32::MAX, 0, [f32::MAX, f32::MAX, f32::MIN, f32::MIN]);
+            for (part, place) in drawn() {
+                (first, last) = (first.min(part.first), last.max(part.first + part.vertices));
+                at = [at[0].min(place[0]), at[1].min(place[1]), at[2].max(place[2]), at[3].max(place[3])];
+            }
+            let Some(room) = self.scratch.triangles.room(6*Packing::TRIANGLES as usize) else { return Err(-6) };
+            let triangles = unsafe { slice::from_raw_parts_mut(room.as_mut_ptr().cast::<u16>(), 3*Packing::TRIANGLES as usize) };
+            let indices: &[u8] = if index_size == 0 { &[] } else { self.scratch.packed_indices.room(Packing::INDICES as usize).ok_or(-6)? };
+            let mut named_so_far = 0;
+            for (part, _) in drawn() {
+                let base = part.first - first;
+                let out = &mut triangles[named_so_far..][..3*part.triangles as usize];
+                if index_size == 0 {
+                    for (i, out) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                        *out = mesh::Piece::corners(part.piece.prim, i as u32).map(|k| (base + k) as u16);
+                    }
+                } else {
+                    let own = &indices[part.indices as usize..];
+                    for (i, out) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                        *out = mesh::Piece::corners(part.piece.prim, i as u32).map(|k| (base + named(own, index_size, k) - part.low) as u16);
+                    }
+                }
+                named_so_far += out.len();
+            }
+            let vertices = &self.scratch.packed.room(Packing::ROOM).ok_or(-6)?[first as usize*stride..last as usize*stride];
+            self.draw_rows(named_so_far as u32, ge, mem, None, 0, Some(&Whole { vertices, triangles: &triangles[..named_so_far], at }))?;
+            from += run;
+        }
+        Ok(())
     }
 
     /// What a draw puts past the end of the buffer's rows lands on the rows
@@ -1802,22 +2103,23 @@ impl Visitor<'_> {
         // Clearing covers every row it reaches from one end to the other.
         let spills = right >= stride && !ge.is_clear_mode();
         self.reach = if spills { 0.0 } else { f32::MAX };
-        let drawn = self.draw_rows(data, ge, mem, given, 0)?;
+        let drawn = self.draw_rows(data, ge, mem, given, 0, None)?;
         // The depth it is tested with does not wrap where the depth buffer's
         // rows are longer, and a backend's depth is only that of the pixels
         // it has: a test that may fail leaves those pixels out.
         if spills && (ge.depth_buffer().1 == stride || ge.used(0x23) == 0 || ge.used(0xde) == 1) {
             for over in 1..=right/stride.max(1) {
                 if self.reach <= (over*stride) as f32 { break }
-                self.draw_rows(data, ge, mem, given, over)?;
+                self.draw_rows(data, ge, mem, given, over, None)?;
             }
         }
         Ok(drawn)
     }
 
     /// Draws a primitive, moved `over` whole rows of the buffer to the left
-    /// and as many pixels down.
-    fn draw_rows(&mut self, data: u32, ge: &GeState, mem: &mut impl PspMemory, given: Option<&[Vertex]>, over: u32) -> Result<i32, i32> {
+    /// and as many pixels down. `whole` is a mesh for the backend's GPU, of
+    /// which `data` then only says that it is one of triangles.
+    fn draw_rows(&mut self, data: u32, ge: &GeState, mem: &mut impl PspMemory, given: Option<&[Vertex]>, over: u32, whole: Option<&Whole>) -> Result<i32, i32> {
         let stage=&self.stage;
         stage.set(1);
         let count = data & 65535;
@@ -1826,7 +2128,7 @@ impl Visitor<'_> {
         // rest; the eighth value keeps the kind the list drew last, points
         // if it has drawn none (ppsspp-ref GPUCommon.cpp Execute_Prim,
         // DrawEngineCommon.cpp SubmitPrim).
-        let prim = match (data >> 16) & 7 { 7 => self.kept.previous_prim, p => { self.kept.previous_prim = p; p } };
+        let prim = match (data >> 16) & 7 { _ if whole.is_some() => 3, 7 => self.kept.previous_prim, p => { self.kept.previous_prim = p; p } };
         let step = match prim { 0|2|4|5 => 1, 3 => 3, _ => 2 };
         let groups = if matches!(prim,4|5) { count.saturating_sub(2) } else { count/step };
         let f = ge.vertex_format();
@@ -1870,7 +2172,7 @@ impl Visitor<'_> {
         // A backend holds no pixels past the buffer's own edge.
         let (right, bottom) = (right.min(target.width as u16 - 1), bottom.min(target.height as u16 - 1));
         let hidden = left > right || top > bottom;
-        if hidden && !(f.has_texcoords() || f.has_normals()) { return Ok(0); }
+        if hidden && (whole.is_some() || !(f.has_texcoords() || f.has_normals())) { return Ok(0); }
         // Pixels past the end of a row have the depth of the same rows only in
         // a depth buffer with rows of the same length.
         let depth_wraps = over == 0 || target.depth_stride == target.stride;
@@ -2040,7 +2342,7 @@ impl Visitor<'_> {
         let behind = self.vram.surface(into);
         (target.depth, target.depth_stride) = (behind.depth, behind.depth_stride);
         // Vertices and indices a list keeps in video memory.
-        if given.is_none() {
+        if given.is_none() && whole.is_none() {
             let size = ge.vertex_layout().size;
             if f.index_format() == IndexFormat::None { self.vram.clean(&self.host, ge.vertex_address, count*size)?; }
             else {
@@ -2090,7 +2392,7 @@ impl Visitor<'_> {
             alpha, fixed_a:ge.used(0xe0), fixed_b:ge.used(0xe1), planes:[[0.0;4];4], depth_fail:0, texture_serial:0,
             scissor:[left as u32,top as u32,right as u32,bottom as u32], target,
             source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, texture_flush:0,
-            texture_kept:0, palette:core::ptr::null(), pixel:[[0.0;4];33] };
+            texture_kept:0, palette:core::ptr::null(), pixel:[[0.0;4];33], mesh:core::ptr::null() };
         if generic {
             let packed = |v:u32| [(v&255) as f32,((v>>8)&255) as f32,((v>>16)&255) as f32,0.0];
             raster.pixel[0] = [tw as f32,th as f32,
@@ -2167,6 +2469,18 @@ impl Visitor<'_> {
                 } else { None }
             } else { None }
         } else { None };
+        let mesh;
+        if let Some(whole) = whole {
+            let [first, second] = [texgen_which & 3, texgen_which >> 8 & 3];
+            mesh = mesh::Mesh { vertices: whole.vertices.as_ptr(), bytes: whole.vertices.len() as u32,
+                ..mesh::describe(ge, f, ge.vertex_layout(), &mesh::Setup {
+                    combined: &derived.combined, scale: vp_scale, centre: vp_center, off: vp_off,
+                    uv_scale, uv_off, material: mat_color, fog: fog.then_some((&derived.view_world, fog_end, fog_slope)),
+                    lights: lighting, lit: lit_enabled, texgen, source: texgen_src, projective, which: [first, second],
+                    texcoord: self.carried.texcoord, normal: self.carried.normal, zero_normal: self.carried.zero_normal,
+                    cull: if cull_enabled { 1 + cull_ccw as u32 } else { 0 } }, &mut self.scratch.uniforms) };
+            raster.mesh = &mesh;
+        }
         let texture_dirty = core::cell::Cell::new(self.texture_dirty);
         let invalidate_next = core::cell::Cell::new(None::<(u32, u32)>);
         let (vram, host, textures) = (&mut *self.vram, self.host, &mut *self.textures);
@@ -2442,6 +2756,12 @@ impl Visitor<'_> {
             }
             Ok(())
         };
+        if let Some(whole) = whole {
+            submit(&mesh::corners(whole.at), &[], whole.triangles, None)?;
+            drop(submit);
+            self.texture_dirty = texture_dirty.get();
+            return Ok(0)
+        }
         stage.set(2);
         // The indices and the vertices read at once where that is possible,
         // instead of asking the host for each one. The host may put what it
@@ -4308,7 +4628,7 @@ pub unsafe extern "C" fn ge_address_translation(ge: *mut Ge, translation: u32) -
 
 #[no_mangle]
 pub unsafe extern "C" fn ge_quick(ge: *mut Ge, quick: i32) {
-    if let Some(ge) = ge.as_mut() { ge.quick = quick != 0; }
+    if let Some(ge) = ge.as_mut() { (ge.quick, ge.meshes) = (quick != 0, quick & 2 != 0); }
 }
 
 /// Copy a CPU view of synchronized VRAM through one of its mirrors.
@@ -4368,7 +4688,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     if ge.textures.kept.memory == 0 { ge.textures.kept.changed(); }
     let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
-    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, on_screen: ge.on_screen, quick: ge.quick, reach: f32::MAX, texture_dirty: true };
+    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, reach: f32::MAX, texture_dirty: true };
     let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
     // Once this returns, the game may change its memory.
     visitor.textures.settle(&visitor.host);

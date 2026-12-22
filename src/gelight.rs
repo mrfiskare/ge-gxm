@@ -449,6 +449,56 @@ impl Lights {
         Some(state)
     }
 
+    /// Fills in what the vertex programs read of the lights (mesh_v.cg, from
+    /// uTurn0 on), `which` being those that shade mapping takes. Says which
+    /// programs do: 1 for directional lights alone, 2 for any.
+    pub fn describe(&self, out: &mut [[f32; 4]], which: [u32; 2]) -> u32 {
+        let four = |v: i32x4| v.to_array().map(|v| v as f32);
+        let with = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
+        let on = |v: bool| if v { 1.0 } else { 0.0 };
+        let way = if self.reverse_normal { -1.0 } else { 1.0 };
+        for i in 0..3 {
+            let row = [self.world[i], self.world[3 + i], self.world[6 + i]];
+            out[i] = with(row.map(|v| v*way), 0.0);
+            out[3 + i] = with(row, 0.0);
+        }
+        out[6] = four(self.emissive);
+        out[6][3] = self.specular_exponent;
+        out[7] = four(self.base_ambient);
+        out[8] = four(self.material_ambient);
+        out[9] = four(self.material_diffuse);
+        out[10] = four(self.material_specular);
+        out[11] = [self.colour_for_ambient, self.colour_for_diffuse, self.colour_for_specular, self.separate_specular].map(on);
+        out[12] = with(self.view_direction, 0.0);
+        let mut programs = 1;
+        let first = |light: &Light| if light.directional { with(light.position, 0.0) } else { with(light.translated, 1.0) };
+        for (light, out) in self.lights.iter().zip(out[13..37].as_chunks_mut::<6>().0) {
+            // Factors of 1 add nothing.
+            *out = [[0.0; 4], [0.0; 4], [0.0; 4], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0]];
+            if !light.enabled { continue }
+            out[0] = first(light);
+            if light.directional {
+                let mut half: [f32; 3] = core::array::from_fn(|i| light.position[i] + self.view_direction[i]);
+                let length2 = dot3::<Quick>(half, half);
+                if normalize::<Quick>(&mut half, length2) == 0.0 { half = [0.0, 0.0, 1.0]; }
+                out[1] = with(half, 0.0);
+            } else {
+                programs = 2;
+                out[1] = with(light.attenuation, on(light.spot));
+                out[2] = with(light.spot_direction.map(|v| v*light.spot_rsqrt), light.spot_cutoff);
+            }
+            let colour = |used: bool, factor: i32x4, w: f32| if used { let c = four(factor); [c[0], c[1], c[2], w] } else { [1.0, 1.0, 1.0, w] };
+            out[3] = colour(light.ambient, light.ambient_factor, light.spot_exponent);
+            out[4] = colour(light.diffuse, light.diffuse_factor, on(light.powered_diffuse));
+            out[5] = colour(light.specular, light.specular_factor, on(light.specular));
+        }
+        let shade = which.map(|which| &self.lights[(which & 3) as usize]);
+        out[41] = first(shade[0]);
+        out[42] = first(shade[1]);
+        out[43] = [on(shade[0].specular_type), on(shade[1].specular_type), 0.0, 0.0];
+        programs
+    }
+
     /// The vector from a vertex to a point or spot light as the GE forms it
     /// (`GELightVector`): the translated light position minus the model
     /// position through the world matrix, summed like a matrix row. No

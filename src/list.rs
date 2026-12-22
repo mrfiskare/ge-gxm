@@ -78,6 +78,7 @@ impl List {
     pub(crate) fn walk(&mut self, ge: &mut GeState, mem: &mut impl PspMemory, visitor: &mut Visitor, stall: u32, budget: u32) -> Walked {
         ge.offset = self.offset;
         let result = self.run(ge, mem, visitor, physical(stall), budget);
+        let result = if visitor.draw_waiting(ge, mem) != 0 { Walked::Failed } else { result };
         self.offset = ge.offset;
         result
     }
@@ -92,6 +93,7 @@ impl List {
             let data = command.data();
             let mut next = pc.wrapping_add(4);
             let mut end = None;
+            if visitor.holds_up(command, ge) && visitor.draw_waiting(ge, mem) != 0 { return Walked::Failed }
             match command.opcode() {
                 op::JUMP => {
                     let target = ge.relative_address(data & !3);
