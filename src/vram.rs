@@ -187,6 +187,12 @@ pub(crate) struct Vram {
     reserves: u32,
     /// Counts the times what guest memory holds here changed.
     written: u32,
+    /// Counts the times a buffer took blocks, from guest memory or another.
+    claims: u32,
+    /// Textures none of whose pixels a buffer had, by `sampled`'s arguments,
+    /// with the epoch and the claims they were looked for at. Most stay
+    /// so all frame, and are looked for at every draw.
+    unheld: [core::cell::Cell<([u32;4],u32,u32)>;16],
     /// Here because it has to have read what it is behind with before any of
     /// this memory changes.
     pub(crate) texels: TextureCache,
@@ -273,7 +279,7 @@ fn decode(format: u32, v: u32) -> u32 {
 }
 
 impl Vram {
-    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0, texels: TextureCache::new() } }
+    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0, claims: 0, unheld: [const { core::cell::Cell::new(([!0;4],0,0)) };16], texels: TextureCache::new() } }
 
     pub(crate) fn written(&self) -> u32 { self.written }
     pub(crate) fn note_written(&mut self) { self.written = self.written.wrapping_add(1); }
@@ -870,7 +876,10 @@ impl Vram {
     /// row and column the texture starts at.
     pub(crate) fn sampled(&self, address: u32, stride: u32, format: u32, width: u32, height: u32) -> Option<(usize,u32,u32)> {
         let at = address & (VRAM-1);
-        self.held.iter().enumerate().filter(|(_,h)| h.live && h.surface.format==format && h.surface.stride==stride)
+        let asked = ([at, stride | format<<16, width, height], self.epoch, self.claims);
+        let before = &self.unheld[(at>>10 ^ at>>14) as usize & 15];
+        if before.get() == asked { return None }
+        let found = self.held.iter().enumerate().filter(|(_,h)| h.live && h.surface.format==format && h.surface.stride==stride)
             .filter_map(|(i,h)| {
                 let s = &h.surface;
                 let from = at.checked_sub(s.offset())?;
@@ -882,7 +891,9 @@ impl Vram {
                 let known = h.known.iter().any(|known| known.holds(self.epoch,&rect));
                 (known || self.spans(s, &rect).any(|r| self.owner[r].iter().any(|o| o & !NEWER == mine))).then_some((i,row,column))
             })
-            .max_by_key(|&(i,..)| self.held[i].wanted.wrapping_sub(self.clock.wrapping_add(1)))
+            .max_by_key(|&(i,..)| self.held[i].wanted.wrapping_sub(self.clock.wrapping_add(1)));
+        if found.is_none() { before.set(asked); }
+        found
     }
 
     /// The runs of blocks a part of a buffer touches, row by row.
@@ -913,6 +924,7 @@ impl Vram {
                     if owner & NEWER != 0 { self.store(host, (owner & !NEWER) as usize-1)?; }
                     if owner != 0 { bumped = true; }
                     self.owner[block] = mine;
+                    self.claims = self.claims.wrapping_add(1);
                     missing[block/32] |= 1<<(block%32);
                     first = first.min(block);
                     last = last.max(block);
@@ -1343,6 +1355,26 @@ mod tests {
             assert_eq!(screen.stores, 1, "read {read}");
             unsafe { ge_destroy(ge); }
         }
+    }
+    /// A texture no buffer has is not looked for again until one may have it.
+    #[test]
+    fn a_texture_is_a_buffers_as_soon_as_one_has_drawn_it() {
+        let (mut screen, mut vram) = (Screen::new(), Vram::new());
+        let host = Host { read, write: Some(write), draw: Some(draw), buffers: Some(CALLS), user: screen.user() };
+        let look = |vram: &Vram| [0, 1].map(|_| vram.sampled(0x0402_0000, 512, 3, 64, 64));
+        assert_eq!(look(&vram), [None; 2]);
+        let want = Surface { address: 0x0402_0000, stride: 512, format: 3, width: 480, height: 272, ..Surface::NONE };
+        let index = vram.target(&host, &want, false).unwrap();
+        assert_eq!(look(&vram), [None; 2]);
+        // Below it, and then in it.
+        vram.claim(&host, index, [0, 128, 64, 144], true).unwrap();
+        assert_eq!(look(&vram), [None; 2]);
+        vram.claim(&host, index, [0, 0, 64, 16], true).unwrap();
+        assert_eq!(look(&vram), [Some((index, 0, 0)); 2]);
+        vram.release(&host, 0x0402_0000, 0x4_0000).unwrap();
+        assert_eq!(look(&vram), [None; 2]);
+        vram.claim(&host, index, [0, 0, 64, 16], true).unwrap();
+        assert_eq!(look(&vram), [Some((index, 0, 0)); 2]);
     }
     /// What the GE's texture cache read before a buffer drawn over it went back
     /// to memory, it still gives until the list flushes it: also where the
