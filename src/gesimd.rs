@@ -96,6 +96,72 @@ fn product(a: u32x4, ea: u32x4, b: u32x4, eb: u32x4) -> (u32x4, u32x4) {
     (sign | exponent << 23 | (p >> (top + u32x4::splat(15)) & u32x4::splat(0x7fff)) << 8, exponent)
 }
 
+/// Numbers and their exponent fields: normal float24s and zeros.
+type Lanes = (u32x4, u32x4);
+
+/// A position and a normal through the bones their weights name, as
+/// `gelight::skin` adds them up: x, y and z at a time, and each bone's
+/// entries times its weight once for both.
+#[inline(always)]
+pub fn skin(bones: &[f32; 96], weights: &[f32], position: [f32; 3], normal: Option<[f32; 3]>) -> Option<([f32; 3], Option<[f32; 3]>)> {
+    let field = |v: u32x4| v >> 23 & u32x4::splat(255);
+    let (zero, none) = (u32x4::splat(0), core::simd::Mask::<i32, 4>::splat(false));
+    // Not a number, or below the normal ones.
+    let odd = |(v, e): Lanes| e.simd_eq(u32x4::splat(255)) | e.simd_eq(u32x4::splat(0)) & (v << 1).simd_ne(u32x4::splat(0));
+    let all = |v: f32| { let v = u32x4::splat(v.to_bits() & !255); (v, field(v)) };
+    let times = |a: Lanes, b: Lanes| {
+        let (v, e) = product(a.0, a.1, b.0, b.1);
+        let nothing = a.1.simd_eq(zero) | b.1.simd_eq(zero);
+        ((nothing.select(zero, v), nothing.select(zero, e)), !(nothing | self::normal(e)))
+    };
+    let plus = |a: Lanes, b: Lanes| {
+        let top = a.1.simd_max(b.1);
+        let cut = |(v, e): Lanes| {
+            let n = top - e + u32x4::splat(8);
+            v & n.simd_lt(u32x4::splat(24)).select(u32x4::splat(!0) << n.simd_min(u32x4::splat(31)), u32x4::splat(0x8000_0000))
+        };
+        let sum = (f32x4::from_bits(cut(a)) + f32x4::from_bits(cut(b))).to_bits() & u32x4::splat(!255);
+        // Floats this large add up to zero or to a normal float, exactly.
+        let large = (top - u32x4::splat(33)).simd_lt(u32x4::splat(221));
+        ((sum, field(sum)), !(large | top.simd_eq(zero)))
+    };
+    let (at, facing) = (position.map(all), normal.map(|n| n.map(all)));
+    let mut wrong = at.iter().chain(facing.iter().flatten()).fold(none, |wrong, &v| wrong | odd(v));
+    let (mut moved, mut turned) = ((zero, zero), (zero, zero));
+    for (weight, bone) in weights.iter().zip(bones.as_chunks::<12>().0) {
+        let weight = all(*weight);
+        if weight.0.to_array()[0] << 1 == 0 { continue }
+        wrong |= odd(weight);
+        let mut entry = |column: usize| {
+            let v = |row: usize| bone[3*column + row].to_bits() & !255;
+            let v = u32x4::from_array([v(0), v(1), v(2), v(2)]);
+            let (out, bad) = times(weight, (v, field(v)));
+            wrong |= odd((v, field(v))) | bad;
+            out
+        };
+        let (columns, translation) = ([entry(0), entry(1), entry(2)], entry(3));
+        let mut add = |sum: &mut Lanes, term: Lanes| { let bad; (*sum, bad) = plus(*sum, term); wrong |= bad; };
+        add(&mut moved, translation);
+        let mut terms = [none; 6];
+        for k in 0..3 {
+            let (term, bad) = times(at[k], columns[k]);
+            add(&mut moved, term);
+            terms[k] = bad;
+        }
+        if let Some(facing) = &facing {
+            for k in 0..3 {
+                let (term, bad) = times(facing[k], columns[k]);
+                add(&mut turned, term);
+                terms[3 + k] = bad;
+            }
+        }
+        for bad in terms { wrong |= bad; }
+    }
+    if wrong.any() { return None }
+    let out = |(v, _): Lanes| { let v = v.to_array(); [v[0], v[1], v[2]].map(f32::from_bits) };
+    Some((out(moved), normal.map(|_| out(turned))))
+}
+
 /// A viewport's scale and centre, for x, y and z.
 #[derive(Clone, Copy)]
 pub struct Viewport { scale: u32x4, scale_exponent: u32x4, centre: u32x4, centre_exponent: u32x4 }
@@ -186,6 +252,28 @@ mod tests {
             }
         }
         assert!(plain > 200_000, "{plain}");
+    }
+
+    #[test]
+    fn skin_is_the_ge_s() {
+        let (mut random, mut plain) = (Random(0x5ca1_ab1e_0bad_cafe), 0);
+        let mut ge = nativeres_core::ge_state::GeState::new();
+        for round in 0..60_000u32 {
+            // Bones of a game, and any numbers at all.
+            for v in ge.matrices.bones.iter_mut() { *v = match random.next() & 7 { 0 => 0.0, 1 => 1.0, 2 => -0.0, _ => random.float24() }; }
+            let weights: [f32; 8] = core::array::from_fn(|_| match random.next() & 7 {
+                0 => 0.0, 1 => 1.0, 2 => random.float(), _ => (random.next() & 255) as f32/128.0 });
+            let weights = &weights[..1 + round as usize % 8];
+            let position = [0; 3].map(|_| random.float());
+            // A normal that cancels some of it.
+            let normal = [0; 3].map(|_| if random.next() & 3 == 0 { -position[0] } else { random.float() });
+            let Some((moved, turned)) = skin(&ge.matrices.bones, weights, position, (round & 1 == 0).then_some(normal)) else { continue };
+            plain += 1;
+            let bits = |v: [f32; 3]| v.map(f32::to_bits);
+            assert_eq!(bits(moved), bits(crate::gelight::skin(&ge, weights, position, true)), "{weights:?} {position:?}");
+            if let Some(turned) = turned { assert_eq!(bits(turned), bits(crate::gelight::skin(&ge, weights, normal, false)), "{weights:?} {normal:?}"); }
+        }
+        assert!(plain > 10_000, "{plain}");
     }
 
     #[test]

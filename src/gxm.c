@@ -1332,6 +1332,8 @@ static int quick_texture(const GeVertex *v, uint32_t count, const GeRaster *r, Q
     /* A depth range that this may leave is tested on the GE's own planes. */
     if (p[5][3] + p[6][3] > 0) return 0;
     if (p[1][0] < 0) return 1;
+    /* Coordinates on the GE's planes: only its own program follows them. */
+    if (p[1][3] > 0) return 0;
     if (p[23][2] > 0 || r->texture_width < 8) return 0;
     q->uniforms[0][0] = p[23][0]; q->uniforms[0][1] = p[23][1];
     /* Only the first rows of mip levels stacked in one texture. */

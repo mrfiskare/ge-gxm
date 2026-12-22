@@ -87,6 +87,45 @@ pub(crate) type Rect = [u32;4];
 fn holds(outer: &Rect, inner: &Rect) -> bool {
     inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
 }
+/// What to remember of two parts known to be a buffer's: both, where they grow
+/// into each other as a list draws down the screen, or else the larger one. A
+/// scene's small primitives come between its large ones.
+fn joined(a: &Rect, b: &Rect) -> Rect {
+    if a[0]==b[0] && a[2]==b[2] && b[1] <= a[3] && a[1] <= b[3] { return [a[0], a[1].min(b[1]), a[2], a[3].max(b[3])] }
+    let area = |r: &Rect| (r[2]-r[0])*(r[3]-r[1]);
+    if area(a) > area(b) { *a } else { *b }
+}
+/// The part known to be a buffer's for as long as the map stays at an epoch.
+#[derive(Clone,Copy)]
+struct Known {
+    epoch: u32,
+    part: Rect,
+    /// How often something else was asked for since.
+    missed: u32,
+}
+impl Known {
+    const NONE: Self = Self { epoch: 0, part: [0;4], missed: 0 };
+    fn holds(&self, epoch: u32, rect: &Rect) -> bool { self.epoch == epoch && holds(&self.part, rect) }
+    /// Remembers this part too. After the second time, the fourth, the
+    /// eighth and so on, all the rows around it that `settled` finds to be the
+    /// buffer's as well: a scene's primitives are all over the screen, and
+    /// looking at each one's rows costs more. The columns are those from
+    /// `left` to `right` that the part's first row has: a game draws 480 of
+    /// the 512 a buffer is wide.
+    fn learn(&mut self, epoch: u32, rect: &Rect, (mut left, mut right, height): (u32,u32,u32), settled: impl Fn(u32,u32,u32) -> bool) {
+        if self.epoch != epoch { *self = Self { epoch, part: *rect, missed: 0 }; }
+        else { self.part = joined(&self.part, rect); }
+        self.missed += 1;
+        if self.missed < 2 || !self.missed.is_power_of_two() || holds(&self.part, &[left,0,right,height]) { return }
+        while right > rect[2] && !settled(rect[1], rect[0], right) { right = ((right-1) & !15).max(rect[2]); }
+        while left < rect[0] && !settled(rect[1], left, rect[2]) { left = (left+16).min(rect[0]); }
+        let row = |y: u32| settled(y, left, right);
+        if !(rect[1]..rect[3]).all(row) { return }
+        let top = (0..rect[1]).rev().take_while(|&y| row(y)).last().unwrap_or(rect[1]);
+        let bottom = (rect[3]..height).take_while(|&y| row(y)).last().map_or(rect[3], |y| y+1);
+        self.part = joined(&self.part, &[left,top,right,bottom]);
+    }
+}
 
 #[derive(Clone,Copy)]
 struct Held {
@@ -95,12 +134,12 @@ struct Held {
     wanted: u32,
     /// The part known to be this buffer's, drawn into (0) or sampled (1), for
     /// as long as the map stays at that epoch.
-    known: [(u32,Rect);2],
+    known: [Known;2],
     /// `Vram::reserves` when the backend last had this buffer's depth.
     settled: u32,
 }
 impl Held {
-    const NONE: Self = Self { surface: Surface::NONE, live: false, wanted: 0, known: [(0,[0;4]);2], settled: 0 };
+    const NONE: Self = Self { surface: Surface::NONE, live: false, wanted: 0, known: [Known::NONE;2], settled: 0 };
 }
 
 /// A depth buffer followed in guest memory: its entries in `sunk` are `i + 1`
@@ -116,10 +155,10 @@ struct Deep {
     height: u32,
     /// The part known to be this buffer's, written (0) or read (1), for as
     /// long as the map stays at that epoch.
-    known: [(u32,Rect);2],
+    known: [Known;2],
 }
 impl Deep {
-    const NONE: Self = Self { surface: Surface::NONE, live: false, wanted: 0, layout: Layout::new(0,false), width: 0, height: 0, known: [(0,[0;4]);2] };
+    const NONE: Self = Self { surface: Surface::NONE, live: false, wanted: 0, layout: Layout::new(0,false), width: 0, height: 0, known: [Known::NONE;2] };
 }
 /// Depth dimensions allocated for a surface, matching `surfaces.c`.
 fn depth_size(want: &Surface) -> (u32, u32) {
@@ -484,8 +523,8 @@ impl Vram {
         (deep.surface, deep.wanted) = (*target, self.clock);
         deep.width = deep.width.max(dw);
         deep.height = deep.height.max(dh);
-        if deep.known[0].0 == self.epoch && holds(&deep.known[0].1, &rect) { return Ok(()) }
-        if !writes && deep.known[1].0 == self.epoch && holds(&deep.known[1].1, &rect) { return Ok(()) }
+        if deep.known[0].holds(self.epoch, &rect) { return Ok(()) }
+        if !writes && deep.known[1].holds(self.epoch, &rect) { return Ok(()) }
         let mine = index as u8 + 1;
         let (base, pitch) = (target.depth & (VRAM-1), target.depth_stride*2);
         let mut dirty_depths = 0u8;
@@ -551,11 +590,15 @@ impl Vram {
             }
         }
         if bumped { self.epoch = self.epoch.wrapping_add(1); }
-        let slot = (!writes) as usize;
-        let (epoch, known) = self.deep[index].known[slot];
-        let known = if epoch == self.epoch && known[0]==rect[0] && known[2]==rect[2] && rect[1] <= known[3] && known[1] <= rect[3]
-            { [rect[0], known[1].min(rect[1]), rect[2], known[3].max(rect[3])] } else { rect };
-        self.deep[index].known[slot] = (self.epoch, known);
+        let (sunk, owners) = (&self.sunk, &self.owner);
+        self.deep[index].known[(!writes) as usize].learn(self.epoch, &rect, (0, rect[2].max(target.width.min(cols)), target.height), |y, left, right| {
+            let row_base = base + y*pitch;
+            ((row_base + left*2)/Layout::RUN..(row_base + right*2).div_ceil(Layout::RUN)).all(|run| {
+                let at = layout.stored(run*Layout::RUN & (VRAM-1));
+                let s = sunk[(at/Layout::RUN) as usize];
+                if writes { s == mine | NEWER && owners[(at/BLOCK) as usize] == 0 } else { s & !NEWER == mine }
+            })
+        });
         if first_row != u32::MAX {
             self.load_depth(host, target, layout, &missing, first_row, last_row, cols)?;
         }
@@ -791,7 +834,7 @@ impl Vram {
                 let rect = [column, row, (column+width).min(s.stride), (row+height).min(s.height)];
                 // One that holds nothing of it any more is only in the way.
                 let mine = i as u8+1;
-                let known = h.known.iter().any(|(epoch,known)| *epoch==self.epoch && holds(known,&rect));
+                let known = h.known.iter().any(|known| known.holds(self.epoch,&rect));
                 (known || self.spans(s, &rect).any(|r| self.owner[r].iter().any(|o| o & !NEWER == mine))).then_some((i,row,column))
             })
             .max_by_key(|&(i,..)| self.held[i].wanted.wrapping_sub(self.clock.wrapping_add(1)))
@@ -811,8 +854,8 @@ impl Vram {
         let s = self.held[index].surface;
         let rect = [rect[0].min(s.stride), rect[1].min(s.height), rect[2].min(s.stride), rect[3].min(s.height)];
         if rect[0] >= rect[2] || rect[1] >= rect[3] { return Ok(()) }
-        let (epoch, known) = self.held[index].known[!drawn as usize];
-        if epoch == self.epoch && holds(&known, &rect) { return Ok(()) }
+        let [into, from] = &self.held[index].known;
+        if into.holds(self.epoch, &rect) || !drawn && from.holds(self.epoch, &rect) { return Ok(()) }
         let mine = index as u8+1;
         let mut missing = [0u32;BLOCKS/32];
         let (mut first, mut last) = (usize::MAX, 0);
@@ -840,11 +883,15 @@ impl Vram {
             }
         }
         if bumped { self.epoch = self.epoch.wrapping_add(1); }
-        // Parts that grow into each other, as a list draws down the screen,
-        // are kept as one.
-        let known = if epoch != self.epoch { rect } else if known[0]==rect[0] && known[2]==rect[2]
-            && rect[1] <= known[3] && known[1] <= rect[3] { [rect[0], known[1].min(rect[1]), rect[2], known[3].max(rect[3])] } else { rect };
-        self.held[index].known[!drawn as usize] = (self.epoch, known);
+        let (sunk, owners) = (&self.sunk, &self.owner);
+        self.held[index].known[!drawn as usize].learn(self.epoch, &rect, (0, rect[2].max(s.width.min(s.stride)), s.height), |y, left, right| {
+            let at = s.offset() + y*s.pitch();
+            // Past the end of video memory there is nothing to hold.
+            if at >= VRAM { return true }
+            let row = Self::blocks((at + left*s.bpp()).min(VRAM), (right-left)*s.bpp());
+            if drawn { owners[row.clone()].iter().all(|&o| o == mine | NEWER) && sunk[row.start*4..row.end*4].iter().all(|&s| s == 0) }
+            else { owners[row].iter().all(|&o| o & !NEWER == mine) }
+        });
         if first != usize::MAX && host.buffers.is_some() { self.load(host, &s, &missing, first, last)?; }
         Ok(())
     }
