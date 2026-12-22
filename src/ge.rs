@@ -53,15 +53,17 @@ pub struct Raster {
 impl Raster {
     /// Has a textured draw take its coordinates from its vertices alone, for
     /// the quick mode: `whole` is how much of the texture there is. The largest
-    /// of several levels stands for all, as a part of the texture they are in.
-    fn whole(&mut self, whole: [f32;4], levels: u32, tw: u32, th: u32, projective: bool) {
+    /// of several levels stands for all, as a part of the texture they are in,
+    /// where the backend has no other place for them; pixel[23][2] says how
+    /// many there are, below 0, and pixel[2][3] `level` (gxm.c quick_levels).
+    fn whole(&mut self, whole: [f32;4], levels: u32, level: f32, tw: u32, th: u32, projective: bool) {
         self.pixel[23] = if levels == 1 { whole } else {
             self.texture_levels = 1;
             (self.pixel[0][0],self.pixel[0][1]) = (tw as f32,th as f32);
-            [tw as f32/self.texture_width as f32,th as f32/self.texture_height as f32,0.0,1.0]
+            [tw as f32/self.texture_width as f32,th as f32/self.texture_height as f32,-(levels as f32),1.0]
         };
         self.pixel[1][3] = if projective { -1.0 } else { 0.0 };
-        (self.pixel[2][3],self.pixel[5][3],self.pixel[6][3]) = (0.0,0.0,0.0);
+        (self.pixel[2][3],self.pixel[5][3],self.pixel[6][3]) = (level,0.0,0.0);
         for i in [19,20,21,22,25,26,27,28] { self.pixel[i] = [0.0;4]; }
     }
 }
@@ -2076,9 +2078,17 @@ impl Visitor<'_> {
                     if levels<=1 || parts[4][3]==0.0 { return (whole,minified_below(base)); }
                     ([base as f32,th as f32,((levels-1)*16) as f32,tex_filter_mip],0.0)
                 };
+                // A fixed level, plus 1, or what is added to the one that the
+                // sampler finds, less 100. The sampler's stands for the level
+                // the GE takes from a distance too.
+                let quick_level = match level_mode {
+                    0 => level_offset as f32/16.0 - 100.0,
+                    2 => -100.0,
+                    _ => (level_offset as f32/16.0).max(0.0) + 1.0,
+                };
                 raster.pixel[30..33].copy_from_slice(&NO_EDGES);
                 if let (true,Some((parts,_)))=(quick,sprite) {
-                    raster.whole(whole,levels,tw,th,projective);
+                    raster.whole(whole,levels,quick_level,tw,th,projective);
                     // What is right on the edge of a texel stays past it.
                     let past = if raster.filter>>8&1 == 0 { [1.0/512.0/tw as f32,1.0/512.0/th as f32] } else { [0.0;2] };
                     for v in v.chunks(6) {
@@ -2121,11 +2131,11 @@ impl Visitor<'_> {
                     // Nothing of a triangle's own, for as many as can do so.
                     let n = if quick { v[ti*3..].chunks_exact(3).take_while(|t| in_range(t)).count() } else { 0 };
                     if n > 0 {
-                        let kept = (raster.texture_levels,raster.pixel[0],raster.pixel[5][3],raster.pixel[6][3]);
-                        raster.whole(whole,levels,tw,th,projective);
+                        let kept = (raster.texture_levels,raster.pixel[0],raster.pixel[2][3],raster.pixel[5][3],raster.pixel[6][3]);
+                        raster.whole(whole,levels,quick_level,tw,th,projective);
                         let code=(self.draw)(self.user,tri.as_ptr(),n as u32*3,&raster);
                         if code!=0 { return Err(if code<0 {code} else {-5}); }
-                        (raster.texture_levels,raster.pixel[0],raster.pixel[5][3],raster.pixel[6][3]) = kept;
+                        (raster.texture_levels,raster.pixel[0],raster.pixel[2][3],raster.pixel[5][3],raster.pixel[6][3]) = kept;
                         next += n;
                         continue;
                     }

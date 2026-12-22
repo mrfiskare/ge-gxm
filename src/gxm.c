@@ -34,7 +34,7 @@ static const struct { const char *name; float value[4]; } blend_state[] = {
 static const unsigned fast_pixel_index[11] = {0, 1, 19, 20, 21, 22, 23, 27, 28, 25, 26};
 /* A texture kept from one frame to the next: where it lies, how much room it
  * takes, and the last scene that samples it. */
-typedef struct { uint32_t serial, at, size, used; } Texture;
+typedef struct { uint32_t serial, at, size, used, chain; } Texture;
 enum { TEXTURES = 256, PALETTE_BYTES = 256*4, FRAGMENTS = QUICK + QUICK_COUNT };
 /* Where a program keeps `vectors` float4s in the buffer reserved for its
  * uniforms, in floats. sceGxmSetUniformDataF converts and copies one
@@ -131,7 +131,7 @@ struct GeGxm {
         unsigned depth_func, depth_write, vs, fragment;
         float pixel[PIXEL][4];
         float quick[QUICK_UNIFORMS][4];
-        unsigned linear;
+        unsigned sampling;
         float batch_size[4], batch_mode[4], batch_lod[4];
     } state;
     /* Cross-PRIM batch buffer for compatible fast opaque triangles carrying
@@ -294,6 +294,27 @@ static inline int arena_alloc(GeGxm *g, uint32_t size, uint32_t align, uint32_t 
     }
 }
 
+/* The mip levels of a texture as GXM has them: one after the other, each half
+ * the size of the one before, in rows of at least eight texels. The GE's lie in
+ * one texture as wide as the largest (ge.rs mip_levels). Returns how many, or 0
+ * where GXM has no such texture; `to` may be NULL to ask only for `texels`. */
+static unsigned mip_chain(const GeRaster *r, uint32_t texel, uint8_t *to, uint32_t *texels) {
+    unsigned levels = r->texture_levels > 1 ? r->texture_levels : r->pixel[23][2] < -1 ? (unsigned)-r->pixel[23][2] : 0;
+    unsigned size = (unsigned)r->pixel[29][0] & 255, width = 1u << (size & 15), height = 1u << (size >> 4);
+    *texels = 0;
+    if (levels < 2 || r->pixel[29][3] != 0 || width != r->texture_width || width < 8) return 0;
+    unsigned made = 0;
+    for (uint32_t row = 0; made < levels && height && row + height <= r->texture_height; ++made) {
+        uint32_t pitch = width < 8 ? 8 : width;
+        for (unsigned y = 0; to && y < height; ++y)
+            memcpy(to + (*texels + y*pitch)*texel, r->texture + (row + y)*r->texture_width*texel, width*texel);
+        *texels += pitch*height;
+        row += height;
+        width = width > 1 ? width/2 : 1;
+        height /= 2;
+    }
+    return made;
+}
 static Texture *kept_texture(GeGxm *g, uint32_t serial) {
     if (g->kept.last < g->kept.count) {
         Texture *t = &g->kept.of[(g->kept.first + g->kept.last) % TEXTURES];
@@ -324,6 +345,11 @@ static int keep(GeGxm *g, const GeRaster *r, Texture **out) {
         uint32_t texel = r->palette ? 1 : 4, width = r->texture_width, pitch = width < 8 ? 8 : width;
         uint32_t before = r->palette ? PALETTE_BYTES : 0;
         uint32_t size = (before + pitch*r->texture_height*texel + 63u) & ~63u;
+        uint32_t chain = 0, chained = 0;
+        if (g->quick && mip_chain(r, texel, NULL, &chained) && size + chained*texel + 63u <= GE_KEPT_BYTES) {
+            chain = size;
+            size += (chained*texel + 63u) & ~63u;
+        }
         if (size > g->kept.bytes) return -6;
         int64_t at;
         while ((at = kept_room(g, size)) < 0) {
@@ -345,10 +371,11 @@ static int keep(GeGxm *g, const GeRaster *r, Texture **out) {
         to += before;
         if (pitch == width) memcpy(to, r->texture, pitch*r->texture_height*texel);
         else for (unsigned y = 0; y < r->texture_height; ++y) memcpy(to + y*pitch*texel, r->texture + y*width*texel, width*texel);
+        if (chain) mip_chain(r, texel, g->kept.memory + at + chain, &chained);
         g->kept.end = (uint32_t)at + size;
         g->kept.last = g->kept.count;
         t = &g->kept.of[(g->kept.first + g->kept.count++) % TEXTURES];
-        *t = (Texture){.serial = r->texture_serial, .at = (uint32_t)at, .size = size};
+        *t = (Texture){.serial = r->texture_serial, .at = (uint32_t)at, .size = size, .chain = chain};
         g->work.texture_bytes += size;
         ++g->work.textures;
     }
@@ -657,7 +684,7 @@ static int flush_batch(GeGxm *g) {
     if (!rc && (!held || g->state.texels != g->batch.texels
         || g->state.texture_width != g->batch.texture_width
         || g->state.texture_height != g->batch.texture_height
-        || g->state.texture_wrap != g->batch.texture_wrap || g->state.linear)) {
+        || g->state.texture_wrap != g->batch.texture_wrap || g->state.sampling)) {
         SceGxmTexture t;
         rc = texture_init(&t, g->batch.texels, g->batch.palette, g->batch.texture_width, g->batch.texture_height,
             g->batch.texture_wrap, 0);
@@ -667,7 +694,7 @@ static int flush_batch(GeGxm *g) {
             g->state.texture_width = g->batch.texture_width;
             g->state.texture_height = g->batch.texture_height;
             g->state.texture_wrap = g->batch.texture_wrap;
-            g->state.linear = 0;
+            g->state.sampling = 0;
         }
     }
     if (!rc && !g->state.wvp_set) {
@@ -1273,7 +1300,7 @@ static int is_fast_opaque(const GeVertex *v, uint32_t count, const GeRaster *r) 
 /* How the quick mode draws this: which program (1 textured, 2 tested), the
  * texture, and for the quick programs, their uniforms and how GXM blends what
  * they return. */
-typedef struct { float uniforms[QUICK_UNIFORMS][4]; unsigned program, linear, height; SceGxmBlendInfo blend; } Quick;
+typedef struct { float uniforms[QUICK_UNIFORMS][4]; unsigned program, linear, height, sampling, width, mips, bias; SceGxmBlendInfo blend; } Quick;
 /* Whether the sampler can give a quick program this draw's texture. */
 static int quick_texture(const GeVertex *v, uint32_t count, const GeRaster *r, Quick *q) {
     const float (*p)[4] = r->pixel;
@@ -1298,6 +1325,30 @@ static int quick_texture(const GeVertex *v, uint32_t count, const GeRaster *r, Q
     q->program = 1;
     q->linear = r->filter >> 8 & 1;
     return 1;
+}
+/* Has GXM find the mip levels of a kept texture, or takes the fixed one of a
+ * draw. Returns how many texels to skip. */
+static uint32_t quick_levels(const GeRaster *r, Quick *q) {
+    unsigned levels = (unsigned)-r->pixel[23][2], size = (unsigned)r->pixel[29][0] & 255, at = 0;
+    unsigned width = 1u << (size & 15), height = 1u << (size >> 4);
+    uint32_t skip = 0;
+    float level = r->pixel[2][3];
+    if (level > 0) at = (unsigned)(level - 0.5f);
+    for (; at && levels > 1 && height > 1; --at, --levels) {
+        skip += (width < 8 ? 8 : width)*height;
+        width = width > 1 ? width/2 : 1;
+        height /= 2;
+    }
+    q->width = width; q->height = height;
+    q->uniforms[0][0] = q->uniforms[0][1] = 1;
+    if (level < 0) {
+        float bias = (level + 100)*8 + 31.5f;
+        while (levels > 1 && !(height >> (levels - 1))) --levels;
+        q->mips = levels;
+        q->bias = bias < 0 ? 0 : bias > 63 ? 63 : (unsigned)bias;
+    }
+    q->sampling = q->linear | (r->filter & 1) << 1 | (r->filter >> 1 & 1) << 2 | q->mips << 3 | q->bias << 8;
+    return skip;
 }
 /* Whether a quick program can do the rest with the state GXM has. */
 static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
@@ -1740,10 +1791,13 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (g->quick && r->shader==3) {
         if (quick_texture(vertices, count, r, &quick)) {
             unsigned sampled = quick.program;
+            quick.sampling = quick.linear;
+            if (sampled && kept && kept->chain && r->pixel[23][2] < -1)
+                kept_texels = g->kept.memory + kept->at + kept->chain + quick_levels(r, &quick)*(palette ? 1 : 4);
             quick_fragment = quick_state(g, r, &quick) ? quick_program(g, &quick) : 0;
             fragment = quick_fragment ? quick_fragment : ANY + sampled;
         } else {
-            quick.linear = quick.height = 0;
+            quick.linear = quick.height = quick.sampling = 0;
             fragment = r->pixel[23][1]<0 ? 10 : 7;
         }
     } else if (r->shader==3) {
@@ -1857,9 +1911,10 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         if (textured && !feedback && !kept) { g->last_texture = r->texture; g->last_serial = r->texture_serial; }
         const void *texels = kept ? kept_texels : g->arena + offset;
         unsigned shown = quick.height ? quick.height : height;
+        if (quick.width) width = quick.width;
         unsigned bound = !feedback && held && g->state.texels == texels
             && g->state.texture_width == width && g->state.texture_height == shown
-            && g->state.texture_wrap == r->texture_wrap && g->state.linear == quick.linear;
+            && g->state.texture_wrap == r->texture_wrap && g->state.sampling == quick.sampling;
         SceGxmTexture t;
         int rc = 0;
         if (!bound) {
@@ -1880,14 +1935,22 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             if (!rc) rc = sceGxmTextureSetMagFilter(&t, filter);
             if (!rc) rc = sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
             if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
-        } else rc = texture_init(&t, texels, palette, width, shown, r->texture_wrap, quick.linear);
+        } else {
+            rc = texture_init(&t, texels, palette, width, shown, r->texture_wrap, quick.linear);
+            if (!rc && quick.mips > 1) {
+                rc = sceGxmTextureSetMipmapCount(&t, quick.mips);
+                if (!rc) rc = sceGxmTextureSetMinFilter(&t, r->filter & 1 ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
+                if (!rc) rc = sceGxmTextureSetMipFilter(&t, r->filter & 2 ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+                if (!rc) rc = sceGxmTextureSetLodBias(&t, quick.bias);
+            }
+        }
         if (!rc) rc = sceGxmSetFragmentTexture(ctx, 0, &t);
         if (!rc) {
             g->state.texels = feedback ? NULL : texels;
             g->state.texture_width = width;
             g->state.texture_height = shown;
             g->state.texture_wrap = r->texture_wrap;
-            g->state.linear = quick.linear;
+            g->state.sampling = quick.sampling;
             }
         }
         static const float white[] = {1,1,1,1};
