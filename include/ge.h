@@ -13,8 +13,10 @@ typedef struct { float x, y, z; uint32_t rgba; float u, v, w, fog, q; uint32_t s
 /* A buffer the GE draws into: its address and pixel format as the GE holds
  * them, the pixels one row is apart, and the size of the region drawn in, in
  * PSP pixels. `depth` is the depth buffer's address and `depth_stride` the
- * pixels its rows are apart. Two with the same address, stride and format are
- * the same buffer. */
+ * pixels its rows are apart; `depth` is GE_NO_DEPTH for a buffer no draw has
+ * used depth with. Two with the same address, stride and format are the same
+ * buffer. */
+#define GE_NO_DEPTH 0xffffffffu
 typedef struct {
     uint32_t address;
     uint32_t stride;
@@ -83,6 +85,13 @@ Ge *ge_create(void);
 void ge_destroy(Ge *);
 void ge_reset(Ge *);
 int ge_start(Ge *, uint32_t pc);
+/* Between lists: puts the registers and matrices aside, and back, as
+ * sceGeSaveContext and sceGeRestoreContext or a list with a context of its own
+ * do. `slot` is below GE_SAVED_STATES; one never saved holds a reset's state,
+ * and ge_reset leaves them all. */
+enum { GE_SAVED_STATES = 4 };
+int ge_save_state(Ge *, uint32_t slot);
+int ge_restore_state(Ge *, uint32_t slot);
 /* 0 finished; 1 stalled; 2 budget exhausted; 3 paused at a FINISH, as a signal
  * in the list asked: calling again goes on after it. Negative results
  * invalidate the current list; failing submissions may have executed earlier
@@ -121,6 +130,11 @@ int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const
  * GE drew them; with `writing`, the caller may change them, and later draws
  * see the change. */
 int ge_sync(Ge *, uint32_t address, uint32_t bytes, int writing, GeRead, GeWrite, const GeBuffers *, void *);
+/* Between lists, before a display shows the picture at this address: has the
+ * backend's buffer there hold the newest pixels, which a block transfer, the
+ * CPU or another buffer in need of room may have left in guest memory. May
+ * submit draws. `stride` and `format` as sceDisplaySetFrameBuf takes them. */
+int ge_show(Ge *, uint32_t address, uint32_t stride, uint32_t format, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
 /* What sceGeEdramSetAddrTranslation sets: 0 or 0x200 to 0x1000, 0x400 until
  * this is called. It decides how the mirrors at 0x04200000 and 0x04600000
  * shuffle video memory, for textures, transfers and ge_sync. The callbacks

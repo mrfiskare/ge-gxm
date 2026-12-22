@@ -376,7 +376,12 @@ impl Drop for Textures {
 }
 pub struct Ge { state: GeState, list: List, active: bool, fault: u32, stage: u32, textures: Textures, kept: Kept, vram: Vram, carried: Carried,
     /// Whether the last bounding box was on the screen, which a jump asks.
-    on_screen: bool }
+    on_screen: bool,
+    /// States put aside (`ge_save_state`).
+    saved: [GeState;SAVED] }
+
+/// How many states can be put aside at once, as `GE_SAVED_STATES` in ge.h.
+const SAVED: usize = 4;
 
 #[no_mangle]
 pub extern "C" fn ge_create() -> *mut Ge {
@@ -388,7 +393,7 @@ pub extern "C" fn ge_create() -> *mut Ge {
 }
 impl Ge {
     const fn new() -> Self {
-        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, on_screen: false }
+        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, on_screen: false, saved: [const { GeState::new() };SAVED] }
     }
 }
 #[no_mangle]
@@ -402,6 +407,24 @@ pub unsafe extern "C" fn ge_reset(ge: *mut Ge) {
         g.state = GeState::new(); g.list = List::EMPTY; g.active = false; g.fault = 0; g.stage = 0;
         g.textures.palette.fill(0); g.textures.flush(); g.kept = Kept::NONE; g.vram = Vram::new(); g.carried = Carried::NONE;
     }
+}
+
+/// Puts the registers and matrices aside between lists, as sceGeSaveContext
+/// and a list with a context of its own do. A reset leaves them.
+#[no_mangle]
+pub unsafe extern "C" fn ge_save_state(ge: *mut Ge, slot: u32) -> i32 {
+    let Some(ge) = ge.as_mut() else { return -1 };
+    if ge.active || slot as usize >= SAVED { return -1 }
+    ge.saved[slot as usize].clone_from(&ge.state);
+    0
+}
+/// And back.
+#[no_mangle]
+pub unsafe extern "C" fn ge_restore_state(ge: *mut Ge, slot: u32) -> i32 {
+    let Some(ge) = ge.as_mut() else { return -1 };
+    if ge.active || slot as usize >= SAVED { return -1 }
+    ge.state.restore_context(&ge.saved[slot as usize]);
+    0
 }
 
 #[no_mangle]
@@ -1413,7 +1436,12 @@ impl Visitor<'_> {
         // The buffer this draw samples, if it samples one the list has drawn
         // into; its size is what the buffer holds rather than what the
         // texture declares, so the coordinates below are normalized by it.
-        let into = self.vram.target(&self.host, &target)?;
+        // Many draws, those of a blur or an overlay, use no depth: a buffer
+        // that has only such draws needs no depth buffer behind it.
+        let deep = if clear { ge.clear_writes_depth() } else { ge.used(0x23) != 0 };
+        let into = self.vram.target(&self.host, &target, deep)?;
+        let behind = self.vram.surface(into);
+        (target.depth, target.depth_stride) = (behind.depth, behind.depth_stride);
         // Vertices and indices a list keeps in video memory.
         if given.is_none() {
             let size = ge.vertex_layout().size;
@@ -2587,6 +2615,18 @@ pub unsafe extern "C" fn ge_vram_read(ge: *const Ge, address: u32, dest: *mut u8
         done += size;
     }
     0
+}
+
+/// Makes a buffer hold the newest pixels of what a display shows from this
+/// address on, wherever they are now: a transfer or the CPU may have written
+/// them, or another buffer may have needed the room.
+#[no_mangle]
+pub unsafe extern "C" fn ge_show(ge: *mut Ge, address: u32, stride: u32, format: u32, read: Option<Read>, write: Option<Write>, buffers: *const Buffers, draw: Option<Draw>, user: *mut c_void) -> i32 {
+    let (Some(ge), Some(read), Some(draw)) = (ge.as_mut(), read, draw) else { return -1 };
+    let address = physical(address);
+    if address & 0x3f80_0000 != 0x0400_0000 || !(1..=1024).contains(&stride) || format > 3 { return -1 }
+    let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
+    ge.vram.show(&host, 0x0400_0000 | address & (vram::VRAM-1), stride, format).err().unwrap_or(0)
 }
 
 /// Makes guest memory ready for something other than the list to read these

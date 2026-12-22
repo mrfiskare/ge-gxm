@@ -11,6 +11,8 @@ typedef struct {
     uint32_t at, bytes;
     SceGxmColorSurface surface;
 } Color;
+/* Whether the buffer has a depth buffer behind it (GeSurface). */
+static inline int surfaces_deep(const GeSurface *s) { return s->depth != GE_NO_DEPTH; }
 /* A depth buffer, which the GE shares between every buffer that names its
  * address. */
 typedef struct {
@@ -39,7 +41,7 @@ typedef struct {
     unsigned place;
 } Surfaces;
 
-/* Room for a buffer and its depth: 0, 1 if there is none, or an error. */
+/* Room for a buffer and its depth, if it has one: 0, 1 if there is none, or an error. */
 int surfaces_reserve(Surfaces *, const GeSurface *);
 void surfaces_forget(Surfaces *, const GeSurface *);
 void surfaces_forget_all(Surfaces *);

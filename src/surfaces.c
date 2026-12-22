@@ -174,7 +174,7 @@ int surfaces_reserve(Surfaces *s, const GeSurface *want) {
         Color *c = surfaces_color(s, want);
         if (c && c->is.height < want->height) { c->bytes = 0; c = NULL; }
         int rc = c ? 0 : add_color(s, want);
-        if (!rc && !surfaces_depth(s, want)) rc = add_depth(s, want);
+        if (!rc && surfaces_deep(want) && !surfaces_depth(s, want)) rc = add_depth(s, want);
         if (rc != 1) return rc;
         /* The copy can be made again. */
         if (s->shade.bytes) { s->shade.bytes = 0; continue; }

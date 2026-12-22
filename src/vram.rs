@@ -94,9 +94,11 @@ struct Held {
     /// The part known to be this buffer's, drawn into (0) or sampled (1), for
     /// as long as the map stays at that epoch.
     known: [(u32,Rect);2],
+    /// `Vram::reserves` when the backend last had this buffer's depth.
+    settled: u32,
 }
 impl Held {
-    const NONE: Self = Self { surface: Surface::NONE, live: false, wanted: 0, known: [(0,[0;4]);2] };
+    const NONE: Self = Self { surface: Surface::NONE, live: false, wanted: 0, known: [(0,[0;4]);2], settled: 0 };
 }
 
 /// A depth buffer followed in guest memory: its entries in `sunk` are `i + 1`
@@ -138,10 +140,15 @@ pub(crate) struct Vram {
     epoch: u32,
     /// What sceGeEdramSetAddrTranslation last set.
     translation: u32,
+    /// How often the backend was asked for room: each time it may have given
+    /// up the depth behind another buffer.
+    reserves: u32,
 }
 
 impl Surface {
     pub(crate) const NONE: Self = Self { address:0, stride:0, format:0, width:0, height:0, depth:0, depth_stride:0 };
+    /// The `depth` of a buffer that no draw has used depth with.
+    const NO_DEPTH: u32 = !0;
     fn bpp(&self) -> u32 { if self.format==3 {4} else {2} }
     fn offset(&self) -> u32 { self.address & (VRAM-1) }
     fn pitch(&self) -> u32 { self.stride*self.bpp() }
@@ -172,7 +179,7 @@ fn decode(format: u32, v: u32) -> u32 {
 }
 
 impl Vram {
-    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1, translation: 0x400 } }
+    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1, translation: 0x400, reserves: 0 } }
 
     pub(crate) fn translate(&mut self, translation: u32) -> Result<(),i32> {
         if !matches!(translation, 0 | 0x200 | 0x400 | 0x800 | 0x1000) { return Err(-1) }
@@ -199,10 +206,17 @@ impl Vram {
         self.held.iter().position(|h| h.live && h.surface.same(want))
     }
 
-    /// The buffer a draw goes to, held from now on.
-    pub(crate) fn target(&mut self, host: &Host, want: &Surface) -> Result<usize,i32> {
+    /// The buffer a draw goes to, held from now on. `deep`: the draw tests or
+    /// writes depth; without that the buffer keeps the depth it has, if any.
+    pub(crate) fn target(&mut self, host: &Host, want: &Surface, deep: bool) -> Result<usize,i32> {
         self.clock = self.clock.wrapping_add(1);
-        let index = match self.find(want) {
+        let found = self.find(want);
+        let mut want = *want;
+        if !deep {
+            (want.depth, want.depth_stride) = found.map_or((Surface::NO_DEPTH, 0), |i| (self.held[i].surface.depth, self.held[i].surface.depth_stride));
+        }
+        let want = &want;
+        let index = match found {
             // A region taller than the one before needs a taller surface.
             Some(i) if self.held[i].surface.height >= want.height => {
                 // Another depth buffer needs a surface too.
@@ -210,7 +224,7 @@ impl Vram {
                 let moved = (s.depth, s.depth_stride) != (want.depth, want.depth_stride);
                 (s.depth, s.depth_stride) = (want.depth, want.depth_stride);
                 let s = *s;
-                if moved {
+                if moved || deep && self.held[i].settled != self.reserves {
                     self.held[i].wanted = self.clock;
                     self.evict_matching_depth(host, &s)?;
                     self.reserve(host, &s, Some(i))?;
@@ -225,7 +239,7 @@ impl Vram {
                 };
                 self.evict_matching_depth(host, want)?;
                 self.reserve(host, want, None)?;
-                self.held[free] = Held { surface: *want, live: true, ..Held::NONE };
+                self.held[free] = Held { surface: *want, live: true, settled: self.reserves, ..Held::NONE };
                 free
             }
         };
@@ -237,13 +251,29 @@ impl Vram {
         let Some(b) = host.buffers else { return Ok(()) };
         loop {
             let code = (b.reserve)(host.user, want);
-            if code == 0 { return Ok(()) }
+            self.reserves = self.reserves.wrapping_add(1);
+            if code == 0 {
+                if let Some(i) = keep { self.held[i].settled = self.reserves; }
+                return Ok(())
+            }
             if code < 0 { return Err(code) }
             if self.held.iter().enumerate().all(|(i,h)| !h.live || Some(i) == keep) { return Err(-25) }
             self.evict_oldest(host)?;
         }
     }
     pub(crate) fn surface(&self, index: usize) -> Surface { self.held[index].surface }
+
+    /// Has a buffer hold a screen's newest pixels from this address on.
+    pub(crate) fn show(&mut self, host: &Host, address: u32, stride: u32, format: u32) -> Result<(),i32> {
+        let mut want = Surface { address, stride, format, width: stride.min(480), height: 272, ..Surface::NONE };
+        // One drawn into is named as its draws name it.
+        if let Some(h) = self.held.iter().find(|h| h.live && h.surface.offset() == want.offset() && (h.surface.stride, h.surface.format) == (stride, format)) {
+            want.address = h.surface.address;
+        }
+        want.height = want.height.min((VRAM-want.offset())/want.pitch()).max(1);
+        let index = self.target(host, &want, false)?;
+        self.claim(host, index, [0, 0, want.width, want.height], false)
+    }
 
     fn evict_oldest(&mut self, host: &Host) -> Result<usize,i32> {
         let oldest = (0..MAX).filter(|&i| self.held[i].live)
@@ -810,9 +840,11 @@ mod tests {
 
     /// A backend that draws untextured and loaded rectangles one pixel at a
     /// time, which is all these lists hold.
-    struct Screen { ram: Vec<u8>, vram: Vec<u8>, held: Vec<(Surface, Vec<u32>)>, room: usize, stores: usize, out: Vec<u32>, depth: std::collections::HashMap<u32,Vec<u32>> }
+    struct Screen { ram: Vec<u8>, vram: Vec<u8>, held: Vec<(Surface, Vec<u32>)>, room: usize, stores: usize, out: Vec<u32>, depth: std::collections::HashMap<u32,Vec<u32>>,
+        /// The depth buffers with a surface behind them, and how many fit.
+        deep: Vec<u32>, deep_room: usize }
     impl Screen {
-        fn new() -> Self { Self { ram: vec![0;65536], vram: vec![0;VRAM as usize], held: vec![], room: 99, stores: 0, out: vec![], depth: Default::default() } }
+        fn new() -> Self { Self { ram: vec![0;65536], vram: vec![0;VRAM as usize], held: vec![], room: 99, stores: 0, out: vec![], depth: Default::default(), deep: vec![], deep_room: 99 } }
         fn at(&mut self, s: &Surface) -> &mut (Surface, Vec<u32>) { self.held.iter_mut().find(|h| h.0.same(s)).unwrap() }
         fn user(&mut self) -> *mut c_void { (self as *mut Self).cast() }
         fn half(&self, at: usize) -> u16 { u16::from_le_bytes([self.vram[at], self.vram[at+1]]) }
@@ -826,10 +858,16 @@ mod tests {
     }
     extern "C" fn reserve(p: *mut c_void, want: *const Surface) -> i32 {
         let (s, want) = unsafe { (&mut *p.cast::<Screen>(), *want) };
-        if s.held.iter().any(|h| h.0.same(&want)) { return 0 }
-        if s.held.len() >= s.room { return 1 }
-        // What a new surface holds is no one's: it must never be seen.
-        s.held.push((want, vec![0xdead_beef; (want.stride*want.height) as usize]));
+        if !s.held.iter().any(|h| h.0.same(&want)) {
+            if s.held.len() >= s.room { return 1 }
+            // What a new surface holds is no one's: it must never be seen.
+            s.held.push((want, vec![0xdead_beef; (want.stride*want.height) as usize]));
+        }
+        if want.depth != Surface::NO_DEPTH && !s.deep.contains(&want.depth) {
+            // As surfaces.c does, without a word to the front end.
+            if s.deep.len() >= s.deep_room { s.deep.remove(0); }
+            s.deep.push(want.depth);
+        }
         0
     }
     extern "C" fn store(p: *mut c_void, from: *const Surface, row: u32, rows: u32, pixels: *mut *const u32, pitch: *mut u32) -> i32 {
@@ -847,6 +885,7 @@ mod tests {
     }
     extern "C" fn draw(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
         let (s, v, r) = unsafe { (&mut *p.cast::<Screen>(), slice::from_raw_parts(v, n as usize), &*r) };
+        assert!(r.depth_test == 0 && r.depth_write == 0 || s.deep.contains(&r.target.depth), "depth without a surface: {:x}", r.target.depth);
         if r.shader == 4 {
             let depth = s.depth.entry(r.target.depth).or_insert_with(|| vec![0; 1024*512]);
             for q in v.chunks_exact(6) {
@@ -937,6 +976,14 @@ mod tests {
             self.words.extend([0x1e000001, 0x1280011e, 0x01000000|data, 0xcb000000, 0xa0000000|at&0xffffff, 0xa8000000|(at>>24)<<16|stride,
                 0xb8000000|size, 0xc3000000|format, 0xc2000000, 0xc6000000, 0xc7000101, 0xc9000103, 0x04060002]); self
         }
+        /// Rectangles from here on test and write this depth buffer, or none.
+        fn depth(&mut self, at: Option<u32>) -> &mut Self {
+            match at {
+                Some(at) => self.words.extend([0x9e000000|at, 0x9f000000|512, 0x23000001, 0xde000001, 0xe7000000]),
+                None => self.words.push(0x23000000),
+            }
+            self
+        }
         fn run(&mut self, screen: &mut Screen, ge: *mut crate::Ge) {
             self.words.extend([0x0f000000, 0x0c000000]);
             assert!(self.words.len()*4 < 0x8000);
@@ -954,6 +1001,82 @@ mod tests {
         let ge = ge_create();
         list.run(screen, ge);
         unsafe { assert_eq!(ge_sync(ge, 0x0400_0000, VRAM, 0, Some(read), Some(write), &CALLS, screen.user()), 0); ge_destroy(ge); }
+    }
+
+    /// God of War draws a blur into a buffer of its own. With depth behind
+    /// that one too there was no room, and the screen's depth went missing.
+    #[test]
+    fn a_buffer_drawn_without_depth_gets_none() {
+        let (mut screen, ge) = (Screen::new(), ge_create());
+        screen.deep_room = 1;
+        let mut list = List::new();
+        list.buffer(0, 512, 3).depth(Some(0x118000)).rect([0,0,64,64], 0xff0000ff)
+            .buffer(0x1ec000, 512, 3).depth(None).rect([0,0,64,32], 0xff00ff00)
+            .buffer(0, 512, 3).rect([0,0,32,32], 0xffff0000).depth(Some(0x118000)).rect([32,32,64,64], 0xffffffff);
+        list.run(&mut screen, ge);
+        assert_eq!(screen.deep, [0x0411_8000]);
+        assert_eq!(screen.at(&Surface { address: 0x041e_c000, stride: 512, format: 3, ..Surface::NONE }).0.depth, Surface::NO_DEPTH);
+        unsafe { ge_destroy(ge); }
+    }
+
+    #[test]
+    fn depth_that_made_room_for_another_is_asked_for_again() {
+        let (mut screen, ge) = (Screen::new(), ge_create());
+        screen.deep_room = 1;
+        let mut list = List::new();
+        // Drawn again in the first: its depth is gone by then.
+        list.buffer(0, 512, 3).depth(Some(0x118000)).rect([0,0,64,64], 0xff0000ff)
+            .buffer(0x88000, 512, 3).depth(Some(0x160000)).rect([0,0,64,32], 0xff00ff00)
+            .buffer(0, 512, 3).depth(Some(0x118000)).rect([0,0,32,32], 0xffff0000)
+            .buffer(0x88000, 512, 3).depth(Some(0x160000)).rect([0,0,64,32], 0xff00ff00);
+        list.run(&mut screen, ge);
+        unsafe { ge_destroy(ge); }
+    }
+
+    fn show_screen(ge: *mut crate::Ge, screen: &mut Screen, address: u32) -> i32 {
+        unsafe { crate::ge_show(ge, address, 512, 3, Some(read), Some(write), &CALLS, Some(draw), screen.user()) }
+    }
+
+    /// A screen copied from the buffer it was drawn in, and one that had to
+    /// make room, are in the backend's buffer when a display asks.
+    #[test]
+    fn the_buffer_shown_holds_the_newest_pixels() {
+        let (mut screen, ge) = (Screen::new(), ge_create());
+        let mut list = List::new();
+        list.buffer(0x88000, 512, 3).rect([0,0,64,64], 0xff0000ff).buffer(0x110000, 512, 3).rect([0,0,64,64], 0xff00ff00);
+        // 64 by 64 pixels from the second buffer to the first.
+        list.words.extend([0xb2110000, 0xb3040200, 0xb4088000, 0xb5040200, 0xeb000000, 0xec000000, 0xee000000|63<<10|63, 0xea000001]);
+        list.run(&mut screen, ge);
+        let shown = Surface { address: 0x0408_8000, stride: 512, format: 3, ..Surface::NONE };
+        assert_eq!(screen.at(&shown).1[0], 0xff0000ff, "the transfer went to memory");
+        assert_eq!(show_screen(ge, &mut screen, 0x4408_8000), 0);
+        let pixels = &screen.at(&shown).1;
+        assert_eq!((pixels[0], pixels[63*512+63], pixels[64]), (0xff00ff00, 0xff00ff00, 0));
+
+        // The buffer made room for another.
+        screen.room = 2;
+        List::new().buffer(0, 512, 3).rect([0,0,8,8], !0).buffer(0x110000, 512, 3).rect([0,0,8,8], !0).run(&mut screen, ge);
+        assert!(!screen.held.iter().any(|h| h.0.same(&shown)));
+        assert_eq!(show_screen(ge, &mut screen, 0x0408_8000), 0);
+        assert_eq!(screen.at(&shown).1[0], 0xff00ff00);
+
+        assert_eq!(show_screen(ge, &mut screen, 0x0880_0000), -1, "not video memory");
+        unsafe { ge_destroy(ge); }
+    }
+
+    #[test]
+    fn a_state_put_aside_comes_back() {
+        let (mut screen, ge) = (Screen::new(), ge_create());
+        List::new().buffer(0x88000, 512, 3).run(&mut screen, ge);
+        unsafe { assert_eq!(crate::ge_save_state(ge, 3), 0); }
+        // A system dialog's list, which leaves its own registers.
+        List::new().buffer(0x110000, 256, 1).run(&mut screen, ge);
+        unsafe {
+            assert_eq!((crate::ge_restore_state(ge, 3), crate::ge_restore_state(ge, 4), crate::ge_save_state(ge, 4)), (0, -1, -1));
+        }
+        List::new().rect([0,0,8,8], 0xff123456).run(&mut screen, ge);
+        assert_eq!(screen.at(&Surface { address: 0x0408_8000, stride: 512, format: 3, ..Surface::NONE }).1[0], 0xff123456);
+        unsafe { ge_destroy(ge); }
     }
 
     #[test]

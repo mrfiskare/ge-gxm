@@ -63,6 +63,8 @@ struct GeGxm {
     /* Whether a scene is open, the buffer it draws into, and the one the
      * frame drew into first. */
     int open;
+    /* The open scene has no depth buffer. */
+    int bare;
     GeSurface target, first;
     /* The last copy of a buffer made for draws that sample the buffer they
      * draw into: of which, and the parts of the buffer drawn over since, by
@@ -496,13 +498,14 @@ static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
     return quad_rows(g, vs, x, 0, y, u, 0, v);
 }
 
-/* Opens a scene on a buffer the front end has reserved. */
+/* Opens a scene on a buffer the front end has reserved. Its depth buffer may
+ * have made room for another since: draws that use none do without. */
 static int begin(GeGxm *g, const GeSurface *target) {
     int rc = g->open ? end(g) : 0;
     if (rc) return rc;
     Color *color = surfaces_color(&g->surfaces, target);
-    Depth *depth = surfaces_depth(&g->surfaces, target);
-    if (!color || !depth) return -25;
+    Depth *depth = surfaces_deep(target) ? surfaces_depth(&g->surfaces, target) : NULL;
+    if (!color) return -25;
     uint32_t w = color->is.stride*g->scale, h = color->is.height*g->scale;
     if (!surfaces_shape_exists(&g->surfaces, w, h)) {
         rc = end(g);
@@ -510,15 +513,16 @@ static int begin(GeGxm *g, const GeSurface *target) {
     }
     SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, w, h);
     if (!shape) return -25;
-    rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, &depth->surface);
+    rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, depth ? &depth->surface : NULL);
     if (rc) return rc;
     g->open = 1;
+    g->bare = !depth;
     g->scene_start = g->used;
     g->target = *target;
-    if (depth->rows < color->is.height*g->scale) depth->rows = color->is.height*g->scale;
+    if (depth && depth->rows < color->is.height*g->scale) depth->rows = color->is.height*g->scale;
     if (!g->first.stride) g->first = *target;
     context(g, g->scale);
-    if (depth->fresh) {
+    if (depth && depth->fresh) {
         depth->fresh = 0;
         sceGxmSetVertexProgram(g->ctx, g->vs[0]);
         sceGxmSetFragmentProgram(g->ctx, g->fs[0]);
@@ -813,7 +817,7 @@ static uint8_t *write_guest(void *p, uint32_t addr, uint32_t bytes) {
 static int reserve(void *p, const GeSurface *want) {
     GeGxm *g = ((Submission *)p)->g;
     Color *c = surfaces_color(&g->surfaces, want);
-    if (c && c->is.height >= want->height && surfaces_depth(&g->surfaces, want)) return 0;
+    if (c && c->is.height >= want->height && (!surfaces_deep(want) || surfaces_depth(&g->surfaces, want))) return 0;
     int rc = end(g);
     return rc ? rc : surfaces_reserve(&g->surfaces, want);
 }
@@ -905,6 +909,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         int rc = begin(g, &r->target);
         if (rc) return rc;
     }
+    if (g->bare && (r->depth_test || r->depth_write)) return -25;
     uint32_t bytes = count * sizeof(*vertices);
     if (count > INDEX_COUNT) return -47;
     unsigned advanced=r->shader==1 || r->shader==3;
@@ -1263,6 +1268,11 @@ int ge_gxm_run_memory(GeGxm *g, Ge *ge, uint32_t stall, uint32_t budget, GeRead 
     if (!g || !read) return -1;
     Submission s = {g, read, write, user};
     return ge_run_buffers(ge, stall, budget, read_guest, write ? write_guest : NULL, write ? &buffer_calls : NULL, draw, &s);
+}
+int ge_gxm_show(GeGxm *g, Ge *ge, uint32_t address, uint32_t stride, uint32_t format, GeRead read, GeWrite write, void *user) {
+    if (!g || !read || !write) return -1;
+    Submission s = {g, read, write, user};
+    return ge_show(ge, address, stride, format, read_guest, write_guest, &buffer_calls, draw, &s);
 }
 int ge_gxm_sync(GeGxm *g, Ge *ge, uint32_t address, uint32_t bytes, int writing, GeRead read, GeWrite write, void *user) {
     if (!g || !read || !write) return -1;
