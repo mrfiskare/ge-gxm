@@ -156,7 +156,7 @@ In summary:
   last run on a GPU, before the newest fixes, had 1,002 exact depth buffers, 9 within one step and 98 different. See
   [docs/validation.md](docs/validation.md) for tested revisions and remaining differences.
 - **Host:** 88 GE tests and 10 Python tooling tests pass.
-- **Physical Vita:** not run with the newest fixes. Before them the built-in suite passed 298/298; the PSP probe run matched 105/107.
+- **Physical Vita:** the built-in suite passes 308/308 with the newest fixes. The PSP probe run before them matched 105/107.
   Four of six targeted smoke captures passed colour; the six depth comparisons differed by 2–9 pixels. See
   [validation](docs/validation.md#latest-full-validation).
 

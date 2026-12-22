@@ -2,8 +2,8 @@
 
 ## Compatibility fixes on `d9167b7`
 
-Tested in Vita3K 4691 on Linux with llvmpipe, a software Vulkan driver, on 22 December 2026. **Not run on a Vita.**
-The base was replayed in the same setup, since llvmpipe gives other depths than the Windows runs below.
+Tested in Vita3K 4691 on Linux with llvmpipe, a software Vulkan driver, on 22 December 2026, and at `c178bab`
+on a Vita (last items below). The recordings were not replayed on a Vita. The base was replayed in the same setup, since llvmpipe gives other depths than the Windows runs below.
 
 | 1,166 framedumps | `fe2b59b` | With the fixes |
 |---|---:|---:|
@@ -40,10 +40,19 @@ Memorial 4 and Symphony of the Night exact. The other 11 say nothing about the r
 
 - **Built-in suite:** 308/308. **PSP probes:** 105/107; `pixel-14` and `pixel-15` differ, as before.
 - **Host:** 88 GE tests and 10 Python tests pass.
-- **Front-end cost:** ARM instructions per frame, counted as [below](#front-end-instruction-counts-candidate-on-fe2b59b),
+- **Front-end cost:** ARM instructions per frame, counted as [below](#instruction-counts),
   against `d9167b7`: heavy -0.01%, fps60 +0.07%, grid16 -0.6%. A draw that passes a buffer's right edge is submitted
   once more for every row it goes on; 241 of the recordings hold one.
 - `gecheck.vpk` SHA-256: `2ac2e46851eff0241c716beb4cc1e554c0516b16abd8058079d35ce7953a697e`.
+- **On a Vita:** the suite passes 308/308. Timed at 333 MHz CPU and 111 MHz GPU, two runs each, the fixes cost 2 to 3%
+  of the CPU submit time, which includes the front end. The GPU wait and the checksums are unchanged. The instruction
+  counts above did not show this cost, and its cause is not known.
+
+| CPU submit, ms per frame | `d9167b7` | `c178bab` | GPU wait with the fixes |
+|---|---:|---:|---:|
+| `heavy` | 29.49, 29.62 | 30.49, 30.55 | 38.7 to 38.8 |
+| `fps60` | 8.13, 8.19 | 8.41, 8.44 | 27.9 to 28.6 |
+| `grid16` | 9.21, 9.19 | 9.34, 9.50 | 90.3 to 90.5 |
 
 ## Latest full validation
 
