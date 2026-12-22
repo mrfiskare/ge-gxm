@@ -1467,7 +1467,7 @@ static unsigned quick_program(GeGxm *g, const Quick *q) {
     return g->fs[QUICK + at] ? QUICK + at : 0;
 }
 
-static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaster *r) {
+static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
     Submission *s = p;
     GeGxm *g = s->g;
     SceGxmContext *ctx = g->ctx;
@@ -1489,7 +1489,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         first.color_write = 0;
         for (unsigned i = 0; i < 3; ++i) { first.write[i] = 1.0f; first.pixel[7][i] = 255.0f; }
         first.pixel[15][0] = (float)r->depth_fail;
-        int rc = draw(p, vertices, count, &first);
+        int rc = draw(p, vertices, count, indices, index_count, &first);
         if (rc) return rc;
     }
     /* The scene follows the buffer the draw draws into. */
@@ -1510,7 +1510,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     }
     if (g->bare && (r->depth_test || r->depth_write)) return -27;
     uint32_t bytes = count * sizeof(*vertices);
-    if (count > INDEX_COUNT) return -47;
+    if (count > INDEX_COUNT || (indices && index_count > INDEX_COUNT)) return -47;
     ++g->work.draws;
     if (!r->primitive) ++g->work.loads;
     unsigned advanced=r->shader==1 || r->shader==3;
@@ -1611,7 +1611,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
      * invalidates a newly allocated texture or drains mid-draw. */
     unsigned fast_opaque_cached = 0;
     unsigned fast_writes_depth = 0;
-    if (!g->quick && count == 3 && r->shader == 3 && !r->depth_fail && !r->source.address && r->texture
+    if (!g->quick && !indices && count == 3 && r->shader == 3 && !r->depth_fail && !r->source.address && r->texture
         && !(g->aside.valid && same_buffer(&g->aside.of, &r->target))) {
         fast_opaque_cached = is_fast_opaque(vertices, count, r) ? 2u : 1u;
     }
@@ -1753,6 +1753,9 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         (!textured || tex_narrow || tex_size != g->texture_bytes
          || memcmp(g->arena + g->texture_offset, r->texture, tex_size) != 0);
     uint32_t vbytes = (bytes + 15u) & ~15u;
+    /* A draw's own indices lie behind its vertices. */
+    uint32_t indices_at = vbytes;
+    if (indices) vbytes += (index_count*2u + 15u) & ~15u;
     uint32_t total = vbytes + (tex_upload ? ((tex_size + 15u) & ~15u) : 0);
     uint32_t voff = 0;
     {
@@ -1777,6 +1780,11 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
      * it already divided by the texture's size, so they do not change. */
     unsigned feedback = r->source.address ? g->scale : 0;
     memcpy(start, vertices, bytes);
+    const void *order = g->arena;
+    if (indices) {
+        order = (uint8_t *)start + indices_at;
+        memcpy((uint8_t *)start + indices_at, indices, index_count*2u);
+    }
     if ((advanced || planes) && r->shader != 3 && (r->texture_func&7) == 3)
         for (uint32_t i = 0; i < count; ++i) ((GeVertex *)start)[i].rgba = 0xffffffffu;
     unsigned vs = r->shader==3 || planes ? 3 : advanced ? 2 : textured;
@@ -2058,7 +2066,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (rc) return rc;
     ++g->work.submits;
     ++g->ring.draws;
-    return sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g->arena, count);
+    return sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, order, indices ? index_count : count);
 }
 
 int ge_gxm_run(GeGxm *g, Ge *ge, uint32_t stall, uint32_t budget, GeRead read, void *user) {

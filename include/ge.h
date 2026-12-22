@@ -86,7 +86,10 @@ enum { GE_KEPT_BYTES = 512*1024*4 };
 /* A draw is a triangle list. Vertex positions are in PSP pixels; Z is the GE's
  * 16-bit depth over 65536.
  * Callback storage expires on return. Return zero on success or a negative error. */
-typedef int (*GeDraw)(void *, const GeVertex *, uint32_t, const GeRaster *);
+/* Triangles, three vertices each. With `indices`, which only the quick mode
+   gives, each three of those name one instead, and every vertex is used. */
+typedef int (*GeDraw)(void *user, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count,
+    const GeRaster *raster);
 typedef const uint8_t *(*GeRead)(void *, uint32_t address, uint32_t bytes);
 typedef uint8_t *(*GeWrite)(void *, uint32_t address, uint32_t bytes);
 /* Read returns NULL if the full range cannot be read. The returned bytes must
