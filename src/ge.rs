@@ -51,6 +51,22 @@ pub struct Raster {
 }
 
 impl Raster {
+    /// Has a textured draw take its coordinates from its vertices alone, for
+    /// the quick mode: `whole` is how much of the texture there is. The largest
+    /// of several levels stands for all, as a part of the texture they are in.
+    fn whole(&mut self, whole: [f32;4], levels: u32, tw: u32, th: u32, projective: bool) {
+        self.pixel[23] = if levels == 1 { whole } else {
+            self.texture_levels = 1;
+            (self.pixel[0][0],self.pixel[0][1]) = (tw as f32,th as f32);
+            [tw as f32/self.texture_width as f32,th as f32/self.texture_height as f32,0.0,1.0]
+        };
+        self.pixel[1][3] = if projective { -1.0 } else { 0.0 };
+        (self.pixel[2][3],self.pixel[5][3],self.pixel[6][3]) = (0.0,0.0,0.0);
+        for i in [19,20,21,22,25,26,27,28] { self.pixel[i] = [0.0;4]; }
+    }
+}
+
+impl Raster {
     /// Draws these texels over rows of a buffer as they are: every channel
     /// written, nothing tested or mixed.
     fn load(target: &Surface, texels: *const u8, rows: u32) -> Self {
@@ -651,6 +667,8 @@ pub struct Ge { state: GeState, list: List, active: bool, fault: u32, stage: u32
     scratch: Scratch,
     /// Whether the last bounding box was on the screen, which a jump asks.
     on_screen: bool,
+    /// Whether draws may do without the GE's own planes (ge.h ge_quick).
+    quick: bool,
     /// States put aside (`ge_save_state`).
     saved: [GeState;SAVED] }
 
@@ -667,7 +685,7 @@ pub extern "C" fn ge_create() -> *mut Ge {
 }
 impl Ge {
     const fn new() -> Self {
-        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, scratch: Scratch::new(), on_screen: false, saved: [const { GeState::new() };SAVED] }
+        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, scratch: Scratch::new(), on_screen: false, quick: false, saved: [const { GeState::new() };SAVED] }
     }
 }
 #[no_mangle]
@@ -895,6 +913,7 @@ struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_
     on_screen: bool,
     /// The rightmost place a corner of the primitive under way was at.
     reach: f32,
+    quick: bool,
     /// Cached `view * projection` (invalidated on opcodes 0x3c..=0x3f).
     /// Whether any texture/CLUT/transfer register changed since last decode.
     texture_dirty: bool }
@@ -1734,7 +1753,9 @@ impl Visitor<'_> {
         let minz = ge.used(0xd6).min(65535);
         let maxz = ge.used(0xd7).min(65535);
         let depth_range = !through && (minz > 0 || maxz < 65535);
-        let generic = generic || second || cut || (3..=5).contains(&prim) && ((!clear && deep) || depth_range);
+        // The quick programs shade every pixel's own colour and fog too.
+        let quick = self.quick && !clear;
+        let generic = generic || second || cut || quick || (3..=5).contains(&prim) && ((!clear && deep) || depth_range);
         let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
         let matrix = if transformed {
             let m = &ge.matrices;
@@ -1936,6 +1957,8 @@ impl Visitor<'_> {
         let texture_dirty = core::cell::Cell::new(self.texture_dirty);
         let invalidate_next = core::cell::Cell::new(None::<(u32, u32)>);
         let (vram, host, textures) = (&mut *self.vram, self.host, &mut *self.textures);
+        // In the quick mode a depth range matters only where it cuts.
+        let in_range = |v: &[Vertex]| !depth_range || v.iter().all(|v| v.z*DEPTHS >= minz as f32 && v.z*DEPTHS < maxz as f32 + 1.0);
         let mut submit = |v: &[Vertex], rs: &[f32], sprite: Option<([[f32;4];6],f32)>| -> Result<(), i32> {
             if let Some((lo, hi)) = invalidate_next.take() {
                 textures.settle(&host);
@@ -2054,6 +2077,11 @@ impl Visitor<'_> {
                     ([base as f32,th as f32,((levels-1)*16) as f32,tex_filter_mip],0.0)
                 };
                 raster.pixel[30..33].copy_from_slice(&NO_EDGES);
+                if quick && sprite.is_some() {
+                    raster.whole(whole,levels,tw,th,projective);
+                    let code=(self.draw)(self.user,v.as_ptr(),v.len() as u32,&raster);
+                    return if code==0 { Ok(()) } else { Err(if code<0 {code} else {-5}) };
+                }
                 if let Some((parts,gradient))=sprite {
                     let (parts,scale)=over_q(parts,through);
                     raster.pixel[1][3]=flag(&parts);
@@ -2075,11 +2103,26 @@ impl Visitor<'_> {
                 // with it. An alpha test for more than some value drops none
                 // where the texture is opaque and the vertices are above it.
                 let test = alpha;
-                let passes = raster.depth_func == 1 && raster.depth_write != 0 && raster.shader == 3
+                let passes = !quick && raster.depth_func == 1 && raster.depth_write != 0 && raster.shader == 3
                     && test[0] > 0.0 && test[1] >= 255.0 && test[2] >= 0.0 && test[3] == 255.0
                     && frame_source.is_none() && levels == 1
                     && textures.opaque(raster.texture, (raster.texture_width*raster.texture_height) as usize);
-                for (ti, tri) in v.chunks_exact(3).enumerate() {
+                let mut next = 0;
+                while next < v.len()/3 {
+                    let ti = next;
+                    let tri = &v[ti*3..ti*3+3];
+                    // Nothing of a triangle's own, for as many as can do so.
+                    let n = if quick { v[ti*3..].chunks_exact(3).take_while(|t| in_range(t)).count() } else { 0 };
+                    if n > 0 {
+                        let kept = (raster.texture_levels,raster.pixel[0],raster.pixel[5][3],raster.pixel[6][3]);
+                        raster.whole(whole,levels,tw,th,projective);
+                        let code=(self.draw)(self.user,tri.as_ptr(),n as u32*3,&raster);
+                        if code!=0 { return Err(if code<0 {code} else {-5}); }
+                        (raster.texture_levels,raster.pixel[0],raster.pixel[5][3],raster.pixel[6][3]) = kept;
+                        next += n;
+                        continue;
+                    }
+                    next += 1;
                     let setup = TriSetup::of(tri);
                     let tri_r = if rs.len() >= (ti + 1) * 3 { Some([rs[ti * 3], rs[ti * 3 + 1], rs[ti * 3 + 2]]) } else { None };
                     let (mut parts,gradient)=tri_uv_planes_with_r(&setup,tri,tri_r,tw,th,through,need_gradient).unwrap_or(([[0.0;4];6],0.0));
@@ -2131,13 +2174,20 @@ impl Visitor<'_> {
             let mut rest = v;
             while !rest.is_empty() {
                 let mut n = rest.len();
-                if generic && ((raster.depth_test|raster.depth_write) != 0 || depth_range) {
+                let whole = if quick { rest.chunks_exact(3).take_while(|t| in_range(t)).count() } else { 0 };
+                let range = (raster.pixel[5][3],raster.pixel[6][3]);
+                if whole > 0 {
+                    n = 3*whole;
+                    (raster.pixel[5][3],raster.pixel[6][3]) = (0.0,0.0);
+                    [raster.pixel[25],raster.pixel[26]] = [[0.0;4];2];
+                } else if generic && ((raster.depth_test|raster.depth_write) != 0 || depth_range) {
                     let level = |t: &[Vertex]| t.iter().all(|v| v.z == rest[0].z);
                     n = 3*rest.chunks_exact(3).take_while(|t| level(t)).count().max(1);
                     [raster.pixel[25],raster.pixel[26]] = depth_plane(&rest[..3]);
                 }
                 let code = (self.draw)(self.user, rest.as_ptr(), n as u32, &raster);
                 if code != 0 { return Err(if code < 0 { code } else { -5 }) }
+                (raster.pixel[5][3],raster.pixel[6][3]) = range;
                 rest = &rest[n..];
             }
             Ok(())
@@ -3745,6 +3795,11 @@ pub unsafe extern "C" fn ge_address_translation(ge: *mut Ge, translation: u32) -
     ge.as_mut().map_or(-1, |ge| ge.vram.translate(translation).err().unwrap_or(0))
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn ge_quick(ge: *mut Ge, quick: i32) {
+    if let Some(ge) = ge.as_mut() { ge.quick = quick != 0; }
+}
+
 /// Copy a CPU view of synchronized VRAM through one of its mirrors.
 #[no_mangle]
 pub unsafe extern "C" fn ge_vram_read(ge: *const Ge, address: u32, dest: *mut u8, bytes: u32, read: Option<Read>, user: *mut c_void) -> i32 {
@@ -3802,7 +3857,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     if ge.textures.kept.memory == 0 { ge.textures.kept.changed(); }
     let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
-    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, generated_normals: false, on_screen: ge.on_screen, reach: f32::MAX, texture_dirty: true };
+    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, generated_normals: false, on_screen: ge.on_screen, quick: ge.quick, reach: f32::MAX, texture_dirty: true };
     let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
     // Once this returns, the game may change its memory.
     visitor.textures.settle(&visitor.host);
