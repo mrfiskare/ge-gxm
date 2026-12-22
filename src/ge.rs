@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg_attr(target_os = "vita", no_std)]
-#![feature(portable_simd)]
+#![feature(portable_simd, core_float_math)]
 
 mod geclip;
 mod kept;
@@ -1286,7 +1286,7 @@ impl Visitor<'_> {
         let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
         let mut past = if ge.used(0x1c) != 0 { 63u32 } else { 15 };
         for i in first..first+count {
-            let Ok(v) = fetch(ge, mem, f, i, &weights, weight_count) else { return true };
+            let Ok(v) = fetch(ge, mem, f, i, &weights, weight_count, false) else { return true };
             let [x,y,z,w] = [0,1,2,3].map(|c| ge_math::clip_component(v.position, &combined, c));
             let (x, y) = (x*float24(0x42) + float24(0x45)*w, y*float24(0x43) + float24(0x46)*w);
             let inside = [x >= left*w, x <= right*w, y >= top*w, y <= bottom*w, z >= -w, z <= w];
@@ -1319,7 +1319,7 @@ fn morph_weights(ge: &GeState, f: nativeres_core::vertex::VertexFormat) -> [f32;
 /// Vertex `i` of a draw, through its index list if it has one (ppsspp-ref
 /// VertexDecoderCommon.cpp).
 fn fetch(ge: &GeState, mem: &mut impl PspMemory, f: nativeres_core::vertex::VertexFormat, i: u32,
-    weights: &[f32;8], weight_count: usize) -> Result<Fetched, i32> {
+    weights: &[f32;8], weight_count: usize, floats: bool) -> Result<Fetched, i32> {
     let idx = match f.index_format() {
         IndexFormat::None => i,
         IndexFormat::U8 => u32::from(PspMemory::read_u8(mem, ge.index_address + i).ok_or(-3)?),
@@ -1376,11 +1376,13 @@ fn fetch(ge: &GeState, mem: &mut impl PspMemory, f: nativeres_core::vertex::Vert
         raw.texcoord = raw.texcoord.map(|v| v*f.texcoord_scale());
     }
     let fetched = Fetched { position: raw.position, normal, color: raw.color, texcoord: raw.texcoord };
-    Ok(if through || weight_count==0 { fetched } else { skinned(ge,&raw.weights[..weight_count],fetched) })
+    Ok(if through || weight_count==0 { fetched } else { skinned(ge,&raw.weights[..weight_count],fetched,floats) })
 }
 
-/// A vertex through the bones its weights name.
-fn skinned(ge: &GeState, weights: &[f32], v: Fetched) -> Fetched {
+/// A vertex through the bones its weights name, `floats` as in `draw_rows`.
+fn skinned(ge: &GeState, weights: &[f32], v: Fetched, floats: bool) -> Fetched {
+    let quick = if floats { gesimd::quick_skin(&ge.matrices.bones,weights,v.position,v.normal) } else { None };
+    if let Some((position,normal)) = quick { return Fetched { position, normal, ..v } }
     let (position,normal) = gesimd::skin(&ge.matrices.bones,weights,v.position,v.normal).unwrap_or_else(||
         (gelight::skin(ge,weights,v.position,true), v.normal.map(|n| gelight::skin(ge,weights,n,false))));
     Fetched { position, normal, ..v }
@@ -1422,7 +1424,7 @@ impl Visitor<'_> {
             // A patch reads its control points like a draw its vertices:
             // through the index list, morphed and skinned (ppsspp-ref
             // DrawEngineCommon::SubmitCurve).
-            let v = fetch(ge, mem, f, i as u32, &weights, weight_count)?;
+            let v = fetch(ge, mem, f, i as u32, &weights, weight_count, false)?;
             p.position = v.position;
             p.texcoord = v.texcoord;
             p.color = v.color.unwrap_or(ge.material_color()).to_le_bytes();
@@ -1843,6 +1845,11 @@ impl Visitor<'_> {
         let depth_range = !through && (minz > 0 || maxz < 65535);
         // The quick programs shade every pixel's own colour and fog too.
         let quick = self.quick && !clear;
+        // Bones, lights, fog and texture coordinates are worked out in the
+        // console's own floats, or the GE's way for numbers that are none.
+        // Not where a vertex is: games put surfaces exactly on the planes of
+        // the view and on one another, and a hair beside it they are gone.
+        let floats = self.quick;
         let generic = generic || second || cut || quick || (3..=5).contains(&prim) && ((!clear && deep) || depth_range);
         let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
         let matrix = if transformed {
@@ -2381,14 +2388,14 @@ impl Visitor<'_> {
                     _ => match fetch_from_bytes(f, &v_layout, s, v_pos_scale, v_uv_scale, through) {
                         Some(fetched) if weight_count == 0 => fetched,
                         Some(fetched) => match weights_from_bytes(f, s, weight_count) {
-                            Some(weights) => skinned(ge, &weights[..weight_count], fetched),
-                            None => fetch(ge, mem, f, i, &morph_weights, weight_count)?,
+                            Some(weights) => skinned(ge, &weights[..weight_count], fetched, floats),
+                            None => fetch(ge, mem, f, i, &morph_weights, weight_count, floats)?,
                         },
-                        None => fetch(ge, mem, f, i, &morph_weights, weight_count)?,
+                        None => fetch(ge, mem, f, i, &morph_weights, weight_count, floats)?,
                     },
                 }
             } else {
-                fetch(ge, mem, f, i, &morph_weights, weight_count)?
+                fetch(ge, mem, f, i, &morph_weights, weight_count, floats)?
             })
         };
         let get_into = |mem: &mut _, i: u32, out: &mut Node| -> Result<(), i32> {
@@ -2412,7 +2419,8 @@ impl Visitor<'_> {
                 let normal = if normal==[0.0;3] && !generated_normals { [carried.zero_normal;3] } else { normal };
                 let (color, specular) = if lit_enabled {
                     let light = lighting.ok_or(-2)?;
-                    light.color(if has_col { raw.color } else { None }, model, normal)
+                    let own = if has_col { raw.color } else { None };
+                    if floats { light.color::<gelight::Quick>(own, model, normal) } else { light.color::<gelight::Exact>(own, model, normal) }
                 } else { (color, 0) };
                 clip.color = color;
                 clip.fog = 1.0;
@@ -2423,6 +2431,8 @@ impl Visitor<'_> {
                     if uv_identity {
                         let norm = |v: f32| { let t = ge_math::truncate24(v); if t == 0.0 { 0.0 } else { t } };
                         [clip.u, clip.v] = [norm(texcoord[0]), norm(texcoord[1])];
+                    } else if floats && [0,1].iter().all(|&a| (texcoord[a]*uv_scale[a]+uv_off[a]).is_finite()) {
+                        [clip.u, clip.v] = [0,1].map(|a| texcoord[a]*uv_scale[a]+uv_off[a]);
                     } else {
                         let scaled = |v: f32, axis: usize| ge_math::truncate24(ge_math::add(
                             product_to_f24_fast(ge_math::truncate24(v), uv_scale[axis]),
@@ -2449,7 +2459,7 @@ impl Visitor<'_> {
                         texgen_q = if projective { q } else { 1.0 };
                         [s, t]
                     } else {
-                        lighting.ok_or(-2)?.shade_map([texgen_which & 3, (texgen_which >> 8) & 3], model, normal)
+                        lighting.ok_or(-2)?.shade_map::<gelight::Exact>([texgen_which & 3, (texgen_which >> 8) & 3], model, normal)
                     };
                     [clip.u, clip.v] = generated;
                 }
@@ -2458,8 +2468,9 @@ impl Visitor<'_> {
                     None => core::array::from_fn(|c| clip_component_fast(model, matrix, c)),
                 };
                 if let Some(view_z) = view_z {
-                    let z = clip_component_fast(model, view_z, 2);
-                    clip.fog = fog_factor(z, fog_end, fog_slope);
+                    let quick = (view_z[2]*model[0] + view_z[6]*model[1] + view_z[10]*model[2] + view_z[14] + fog_end)*fog_slope;
+                    clip.fog = if floats && quick.is_finite() { nativeres_core::transform::ge_fog_factor(quick) }
+                        else { fog_factor(clip_component_fast(model, view_z, 2), fog_end, fog_slope) };
                 }
                 out.c = geclip::Corner { v: clip, q: texgen_q, specular };
                 out.outside = out.c.outside();
@@ -6538,7 +6549,7 @@ mod tests {
             let got = fetch_from_bytes(f, &layout, &bytes[..stride], f.position_scale(), f.texcoord_scale(), f.is_through()).expect("decode");
             ge.vertex_address = 0x0800_4000;
             let mut mem = SliceMem(&bytes);
-            let want = fetch(&ge, &mut mem, f, 0, &[1.0; 8], 0).expect("ref fetch");
+            let want = fetch(&ge, &mut mem, f, 0, &[1.0; 8], 0, false).expect("ref fetch");
             assert_eq!(got.color, want.color, "fmt={raw_fmt:#x} color");
             for k in 0..3 {
                 assert_eq!(got.position[k].to_bits(), want.position[k].to_bits(), "fmt={raw_fmt:#x} pos[{k}]");

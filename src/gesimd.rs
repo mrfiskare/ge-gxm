@@ -7,7 +7,7 @@
 //! gives `None` for numbers outside the plain range (not finite, denormal,
 //! an exponent that leaves a float), which the caller works out one by one.
 
-use core::simd::{num::{SimdFloat, SimdInt, SimdUint}, cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd}, Select, i32x4, u32x4, f32x4};
+use core::simd::{num::{SimdFloat, SimdInt, SimdUint}, cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd}, Select, simd_swizzle, i32x4, u32x4, f32x4};
 
 /// The exponent of no term: far below any other's.
 const NONE: i32 = -100_000;
@@ -162,6 +162,27 @@ pub fn skin(bones: &[f32; 96], weights: &[f32], position: [f32; 3], normal: Opti
     Some((out(moved), normal.map(|_| out(turned))))
 }
 
+/// `skin` in the console's own floats, which keep more than the GE's do: for
+/// the quick mode. `None` for what is no number.
+#[inline(always)]
+pub fn quick_skin(bones: &[f32; 96], weights: &[f32], position: [f32; 3], normal: Option<[f32; 3]>) -> Option<([f32; 3], Option<[f32; 3]>)> {
+    let mut sum = [f32x4::splat(0.0); 3];
+    for (weight, bone) in weights.iter().zip(bones.as_chunks::<12>().0) {
+        if *weight == 0.0 { continue }
+        let weight = f32x4::splat(*weight);
+        for (sum, part) in sum.iter_mut().zip(bone.as_chunks::<4>().0) { *sum += f32x4::from_array(*part) * weight; }
+    }
+    // Three numbers a column, four a vector.
+    let [a, b, c] = sum;
+    let columns = [a, simd_swizzle!(a, b, [3, 4, 5, 5]), simd_swizzle!(b, c, [2, 3, 4, 4]), simd_swizzle!(c, [1, 2, 3, 3])];
+    let turned = |v: [f32; 3]| columns[0]*f32x4::splat(v[0]) + columns[1]*f32x4::splat(v[1]) + columns[2]*f32x4::splat(v[2]);
+    let (at, facing) = (turned(position) + columns[3], normal.map(turned));
+    let finite = |v: f32x4| (v - v).simd_eq(f32x4::splat(0.0)).to_bitmask() & 7 == 7;
+    if !finite(at) || !facing.is_none_or(finite) { return None }
+    let three = |v: f32x4| { let v = v.to_array(); [v[0], v[1], v[2]] };
+    Some((three(at), facing.map(three)))
+}
+
 /// A viewport's scale and centre, for x, y and z.
 #[derive(Clone, Copy)]
 pub struct Viewport { scale: u32x4, scale_exponent: u32x4, centre: u32x4, centre_exponent: u32x4 }
@@ -233,6 +254,26 @@ mod tests {
             }
         }
         fn float24(&mut self) -> f32 { ge_math::truncate24(self.float()) }
+    }
+
+    /// The quick mode's floats give the GE's numbers but for its rounding,
+    /// which cuts each step to 16 bits.
+    #[test]
+    fn quick_bones_are_close_to_the_ge_s() {
+        let mut r = Random(7);
+        let mut some = |size: f32| ge_math::truncate24(((r.next() >> 8) as f32 / (1 << 23) as f32 - 1.0) * size);
+        for _ in 0..20_000 {
+            let bones: [f32; 96] = core::array::from_fn(|i| some(if i % 12 < 9 { 1.0 } else { 20.0 }));
+            let weights: [f32; 8] = core::array::from_fn(|_| some(1.0).abs());
+            let (position, normal) = ([some(50.0), some(50.0), some(50.0)], [some(1.0), some(1.0), some(1.0)]);
+            let exact = skin(&bones, &weights, position, Some(normal)).unwrap();
+            let quick = quick_skin(&bones, &weights, position, Some(normal)).unwrap();
+            for i in 0..3 {
+                assert!((exact.0[i] - quick.0[i]).abs() < 0.5, "{exact:?} {quick:?}");
+                assert!((exact.1.unwrap()[i] - quick.1.unwrap()[i]).abs() < 0.01, "{exact:?} {quick:?}");
+            }
+        }
+        assert!(quick_skin(&[f32::INFINITY; 96], &[1.0], [1.0; 3], None).is_none());
     }
 
     #[test]
