@@ -28,7 +28,7 @@ arm-vita-eabi-ar rcsD build/vita/libgegxm.a build/vita/gxm.o build/vita/surfaces
 # vita-elf-create puts its module tables after the code and fails where that
 # ends close below a 64 KiB boundary: __sce_headroom, of vitasdk's linker
 # script, moves the data on to the next one then.
-arm-vita-eabi-gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude ${APP_FLAGS:-} app/main.c app/gpu.c -Wl,-q -Wl,--defsym,__sce_headroom=0x2000 -o build/vita/gecheck.elf \
+arm-vita-eabi-gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude ${APP_FLAGS:-} app/main.c app/meshes.c app/gpu.c -Wl,-q -Wl,--defsym,__sce_headroom=0x2000 -o build/vita/gecheck.elf \
     build/vita/libgegxm.a "build/rust/$target/release/libgefront.a" \
     -lSceGxm_stub -lSceDisplay_stub -lSceCtrl_stub -lSceLibKernel_stub -lSceSysmem_stub -lSceKernelThreadMgr_stub -lSceIofilemgr_stub -lm
 vita-elf-create build/vita/gecheck.elf build/vita/gecheck.velf

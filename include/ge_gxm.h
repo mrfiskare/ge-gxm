@@ -99,6 +99,8 @@ typedef struct {
     /* Time in the backend's draws, waits and copies for them included: the
      * rest of a list's is the front end's. */
     uint32_t draw_us;
+    /* Those of `draws` whose vertices the GPU moves (GeRaster.mesh). */
+    uint32_t meshes;
 } GeGxmWork;
 void ge_gxm_work(const GeGxm *, GeGxmWork *);
 /* A clock in microseconds for wait_us and draw_us, which stay 0 without one. */

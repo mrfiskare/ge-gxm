@@ -1610,6 +1610,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     uint32_t bytes = mesh ? mesh->bytes : count * sizeof(*vertices);
     if (count > INDEX_COUNT || (indices && !mesh && index_count > INDEX_COUNT)) return -47;
     ++g->work.draws;
+    if (mesh) ++g->work.meshes;
     if (!r->primitive) ++g->work.loads;
     unsigned advanced=r->shader==1 || r->shader==3;
     unsigned depth_load=r->shader==4;

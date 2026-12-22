@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "gpu.h"
+#include "meshes.h"
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
 #include <psp2/kernel/processmgr.h>
@@ -2175,6 +2176,9 @@ int main(void) {
     SceIoStat quick;
     int suite = sceIoGetstat("ux0:data/gegpu0001.quick", &quick) == 0 ?
         (record("SUITE skipped\n"), 0) : run_all(ge, &pixels, &stride);
+#if defined(SUITE_QUICK) && SUITE_QUICK & 2
+    if (check_meshes(ge, vram_memory, record) && !suite) suite = -8;
+#endif
     rc = render(ge, mode, scale, 1, &pixels, &stride);
     if (!rc) rc = show(mode, scale, view, pixels, stride);
     if (!rc) record("PRESENTED\n");

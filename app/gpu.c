@@ -154,13 +154,21 @@ int gpu_init(void) {
     return ge_gxm_create(&backend, ctx, patch, &memory);
 }
 
+#ifndef SUITE_QUICK
+#define SUITE_QUICK 0
+#endif
+static int quick = SUITE_QUICK;
+void gpu_quick(int how) { quick = how < 0 ? SUITE_QUICK : how; }
+unsigned gpu_meshes(void) {
+    GeGxmWork work = {0};
+    ge_gxm_work(backend, &work);
+    return work.meshes;
+}
 int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, GpuJob *job, const uint32_t **pixels, uint32_t *stride) {
     void (*progress)(const char *, uint32_t, int) = job ? job->progress : NULL;
     if (progress) progress("begin", 0, 0);
-#ifdef SUITE_QUICK
-    ge_quick(ge, SUITE_QUICK);
-    ge_gxm_set_quick(backend, 1);
-#endif
+    ge_quick(ge, quick);
+    ge_gxm_set_quick(backend, quick != 0);
     CALL(ge_gxm_begin(backend, scale));
     /* A job's list stops wherever the CPU wrote to memory between draws. */
     uint32_t stall = job ? job->next(job->user) : 0;
@@ -179,9 +187,7 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, G
     step("run", rc);
     if (progress) progress("end-scene", 0, rc);
     int ended = step("end", ge_gxm_end(backend));
-#ifdef SUITE_QUICK
-    if (!ended) ended = step("quick program", ge_gxm_quick_error(backend));
-#endif
+    if (!ended && quick) ended = step("quick program", ge_gxm_quick_error(backend));
     if (!rc) rc = ended;
     if (!rc && !job) rc = step("read back", ge_gxm_pixels(backend, 480*scale, 272*scale, pixels, stride));
     return rc;
