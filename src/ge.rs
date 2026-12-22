@@ -2083,17 +2083,17 @@ impl Visitor<'_> {
                 // the GE takes from a distance too.
                 let quick_level = match level_mode {
                     0 => level_offset as f32/16.0 - 100.0,
+                    // No slope: always the largest level, whatever the distance.
+                    2 if slope_base < -1000 => 1.0,
                     2 => -100.0,
                     _ => (level_offset as f32/16.0).max(0.0) + 1.0,
                 };
                 raster.pixel[30..33].copy_from_slice(&NO_EDGES);
                 if let (true,Some((parts,_)))=(quick,sprite) {
                     raster.whole(whole,levels,quick_level,tw,th,projective);
-                    // What is right on the edge of a texel stays past it.
-                    let past = if raster.filter>>8&1 == 0 { [1.0/512.0/tw as f32,1.0/512.0/th as f32] } else { [0.0;2] };
                     for v in v.chunks(6) {
                         let mut corners=[ZERO_VERTEX;6];
-                        for (to,from) in corners.iter_mut().zip(v) { *to=on_planes(from,&parts,through,past); }
+                        for (to,from) in corners.iter_mut().zip(v) { *to=on_planes(from,&parts,through); }
                         let code=(self.draw)(self.user,corners.as_ptr(),v.len() as u32,&raster);
                         if code!=0 { return Err(if code<0 {code} else {-5}); }
                     }
@@ -3700,14 +3700,14 @@ fn sprite_uv_planes(a:&Vertex,b:&Vertex,through:bool,tw:u32,th:u32)->Option<([[f
 /// A sprite's corner with the coordinates its planes (`sprite_uv_planes`) have
 /// there, so that what lies between the corners has them too. They are of the
 /// centers of pixels.
-fn on_planes(v:&Vertex,parts:&[[f32;4];6],through:bool,past:[f32;2])->Vertex {
+fn on_planes(v:&Vertex,parts:&[[f32;4];6],through:bool)->Vertex {
     if parts[4][3]==0.0 { return *v; }
     let (x,y)=(v.x-0.5-parts[1][3],v.y-0.5-parts[3][3]);
     let at=|k:usize| { let (a,b)=(&parts[k],&parts[k+1]);
         (a[0]+b[0]/16384.0+(a[1]+b[1]/16384.0)*x+(a[2]+b[2]/16384.0)*y)*a[3] };
     let q=if through {1.0} else {at(4)};
     if !(q>0.0) { return *v; }
-    Vertex{u:(at(0)/q+past[0])*v.q,v:(at(2)/q+past[1])*v.q,..*v}
+    Vertex{u:at(0)/q*v.q,v:at(2)/q*v.q,..*v}
 }
 
 // Translated from PPSSPP GPU/Software/Rasterizer.cpp ComputePlane. The GE
@@ -4305,13 +4305,13 @@ mod tests {
             let (a,b)=(at(10.0,20.0,0.0,0.25),at(74.0,52.0,0.5,1.0));
             let (parts,_)=sprite_uv_planes(&a,&b,through,64,64).unwrap();
             for (x,y,u,v) in [(10.0,20.0,0.0,0.25),(74.0,20.0,0.5,0.25),(10.0,52.0,0.0,1.0),(74.0,52.0,0.5,1.0)] {
-                near(on_planes(&at(x,y,9.0,9.0),&parts,through,[0.0;2]),u,v);
+                near(on_planes(&at(x,y,9.0,9.0),&parts,through),u,v);
             }
             // Bottom left to top right: s goes down the screen, t across it.
             let (a,b)=(at(10.0,52.0,0.0,0.25),at(74.0,20.0,0.5,1.0));
             let (parts,_)=sprite_uv_planes(&a,&b,through,64,64).unwrap();
             for (x,y,u,v) in [(10.0,52.0,0.0,0.25),(74.0,52.0,0.0,1.0),(10.0,20.0,0.5,0.25),(74.0,20.0,0.5,1.0)] {
-                near(on_planes(&at(x,y,9.0,9.0),&parts,through,[0.0;2]),u,v);
+                near(on_planes(&at(x,y,9.0,9.0),&parts,through),u,v);
             }
         }
     }
