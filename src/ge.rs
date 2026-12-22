@@ -2091,9 +2091,11 @@ impl Visitor<'_> {
                 raster.pixel[30..33].copy_from_slice(&NO_EDGES);
                 if let (true,Some((parts,_)))=(quick,sprite) {
                     raster.whole(whole,levels,quick_level,tw,th,projective);
+                    // Between texels a filter has nothing to choose.
+                    let shift=if raster.filter>>8&1 == 0 { to_texel_centers(&v[..v.len().min(6)],&parts,through,tw,th) } else { [0.0;2] };
                     for v in v.chunks(6) {
                         let mut corners=[ZERO_VERTEX;6];
-                        for (to,from) in corners.iter_mut().zip(v) { *to=on_planes(from,&parts,through); }
+                        for (to,from) in corners.iter_mut().zip(v) { *to=on_planes(from,&parts,through,shift); }
                         let code=(self.draw)(self.user,corners.as_ptr(),v.len() as u32,&raster);
                         if code!=0 { return Err(if code<0 {code} else {-5}); }
                     }
@@ -3700,14 +3702,51 @@ fn sprite_uv_planes(a:&Vertex,b:&Vertex,through:bool,tw:u32,th:u32)->Option<([[f
 /// A sprite's corner with the coordinates its planes (`sprite_uv_planes`) have
 /// there, so that what lies between the corners has them too. They are of the
 /// centers of pixels.
-fn on_planes(v:&Vertex,parts:&[[f32;4];6],through:bool)->Vertex {
+fn on_planes(v:&Vertex,parts:&[[f32;4];6],through:bool,shift:[f32;2])->Vertex {
     if parts[4][3]==0.0 { return *v; }
     let (x,y)=(v.x-0.5-parts[1][3],v.y-0.5-parts[3][3]);
     let at=|k:usize| { let (a,b)=(&parts[k],&parts[k+1]);
         (a[0]+b[0]/16384.0+(a[1]+b[1]/16384.0)*x+(a[2]+b[2]/16384.0)*y)*a[3] };
     let q=if through {1.0} else {at(4)};
     if !(q>0.0) { return *v; }
-    Vertex{u:at(0)/q*v.q,v:at(2)/q*v.q,..*v}
+    Vertex{u:(at(0)/q+shift[0])*v.q,v:(at(2)/q+shift[1])*v.q,..*v}
+}
+/// How far to move a sprite's coordinates so that no pixel's center is on the
+/// edge of a texel, where the sampler may take either: a console's took both
+/// in turn. Only where they go up in whole texels, or in halves, thirds or
+/// quarters of one: then every pixel is as far past an edge as any other, and
+/// moves to the middle of its part of the texel that the GE reads.
+fn to_texel_centers(v:&[Vertex],parts:&[[f32;4];6],through:bool,tw:u32,th:u32)->[f32;2] {
+    if parts[4][3]==0.0 || !through && [parts[4][1],parts[4][2],parts[5][1],parts[5][2]]!=[0.0;4] { return [0.0;2]; }
+    let q=if through {1.0} else {f64::from(parts[4][0]+(parts[5][0]/16384.0).floor())*f64::from(parts[4][3])};
+    if !(q>0.0) { return [0.0;2]; }
+    let span=|of:fn(&Vertex)->f32,first:f32| {
+        let (low,high)=v.iter().map(of).fold((f32::MAX,f32::MIN),|(a,b),c| (a.min(c),b.max(c)));
+        (((low+high)*0.5).floor()-first,high-low)
+    };
+    let (column,width)=span(|v| v.x,parts[1][3]);
+    let (row,height)=span(|v| v.y,parts[3][3]);
+    let one=|k:usize,size:u32| {
+        let (a,b)=(parts[k],parts[k+1]);
+        let scale=f64::from(size)*f64::from(a[3])/q;
+        let step=|i:usize| (f64::from(a[i])+f64::from(b[i])/16384.0)*scale;
+        let (across,down)=(step(1),step(2));
+        let (step,length)=if down==0.0 {(across,width)} else if across==0.0 {(down,height)} else {return 0.0};
+        for n in 1..=4 {
+            let part=1.0/f64::from(n);
+            let whole=(step*f64::from(n)).round();
+            // Off by less than a quarter of a part over all of the sprite.
+            if whole==0.0 || (step-whole*part).abs()*f64::from(length)>part*0.25 { continue; }
+            let at=(f64::from(a[0]+a[1]*column+a[2]*row)
+                +f64::from(((b[0]+b[1]*column+b[2]*row)/16384.0).floor()))*scale;
+            // The GE cuts to a sixteenth towards 0 first (pixel_f.cg).
+            let read=if at<0.0 {(at*16.0).trunc()/16.0} else {at};
+            let to=((read/part).floor()+0.5)*part;
+            return ((to-at)/f64::from(size)) as f32;
+        }
+        0.0
+    };
+    [one(0,tw),one(2,th)]
 }
 
 // Translated from PPSSPP GPU/Software/Rasterizer.cpp ComputePlane. The GE
@@ -4305,15 +4344,43 @@ mod tests {
             let (a,b)=(at(10.0,20.0,0.0,0.25),at(74.0,52.0,0.5,1.0));
             let (parts,_)=sprite_uv_planes(&a,&b,through,64,64).unwrap();
             for (x,y,u,v) in [(10.0,20.0,0.0,0.25),(74.0,20.0,0.5,0.25),(10.0,52.0,0.0,1.0),(74.0,52.0,0.5,1.0)] {
-                near(on_planes(&at(x,y,9.0,9.0),&parts,through),u,v);
+                near(on_planes(&at(x,y,9.0,9.0),&parts,through,[0.0;2]),u,v);
             }
             // Bottom left to top right: s goes down the screen, t across it.
             let (a,b)=(at(10.0,52.0,0.0,0.25),at(74.0,20.0,0.5,1.0));
             let (parts,_)=sprite_uv_planes(&a,&b,through,64,64).unwrap();
             for (x,y,u,v) in [(10.0,52.0,0.0,0.25),(74.0,52.0,0.0,1.0),(10.0,20.0,0.5,0.25),(74.0,20.0,0.5,1.0)] {
-                near(on_planes(&at(x,y,9.0,9.0),&parts,through),u,v);
+                near(on_planes(&at(x,y,9.0,9.0),&parts,through,[0.0;2]),u,v);
             }
         }
+    }
+    /// Every pixel of a quick sprite reads the GE's texel, a quarter of one or
+    /// more from its edges at the PSP's size and at twice that.
+    #[test]
+    fn a_quick_sprites_pixels_are_off_the_edges_of_texels() {
+        let at=|x:f32,y:f32,u:f32,v:f32| Vertex{x,y,u,v,q:1.0,w:1.0,..ZERO_VERTEX};
+        for through in [true,false] { for off in [-0.5,-0.25,0.0,0.25,0.5f32] { for step in [0.25,0.5,1.0,2.0f32] { for turn in [false,true] {
+            let (u0,u1)=((8.0+off)/64.0,(8.0+off+16.0*step)/64.0);
+            let (a,b)=if turn { (at(10.0,36.0,u0,u0),at(26.0,20.0,u1,u1)) } else { (at(10.0,20.0,u0,u0),at(26.0,36.0,u1,u1)) };
+            let (parts,_)=sprite_uv_planes(&a,&b,through,64,64).unwrap();
+            let v=[a,b];
+            let shift=to_texel_centers(&v,&parts,through,64,64);
+            for x in 10..26 { for y in 20..36 {
+                let (dx,dy)=(x as f32-parts[1][3],y as f32-parts[3][3]);
+                for (k,s) in [(0,0),(2,1)] {
+                    let (p,r)=(parts[k],parts[k+1]);
+                    let ge=((p[0]+p[1]*dx+p[2]*dy+((r[0]+r[1]*dx+r[2]*dy)/16384.0).floor())*p[3]*64.0).floor();
+                    for near in [0.0,0.25,0.75f32] {
+                        let c=if near==0.0 {0.5} else {near};
+                        let to=on_planes(&at(x as f32+c,y as f32+c,0.0,0.0),&parts,through,shift);
+                        let texel=[to.u,to.v][s]*64.0;
+                        let edge=(texel-texel.round()).abs();
+                        assert!(step>1.0 && near!=0.0 || texel.floor()==ge && edge>step.min(1.0)*0.2,
+                            "{through} {off} {step} {turn}: {texel} for {ge}");
+                    }
+                }
+            } }
+        } } } }
     }
     #[test]
     fn a_fogged_sprite_is_two_halves() {
