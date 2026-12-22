@@ -9,7 +9,7 @@ typedef struct Ge Ge;
 /* `q` is the third texture coordinate a projective texgen gave the vertex, by
    which the other two are divided per pixel; 1 for every other draw.
    `specular` is the second colour, added once the texture has been applied. */
-typedef struct { float x, y, z; uint32_t rgba; float u, v, w, fog, q; uint32_t specular; } GeVertex;
+typedef struct { float x, y, z, w, u, v; uint32_t rgba; float fog, q; uint32_t specular; } GeVertex;
 /* A buffer the GE draws into: its address and pixel format as the GE holds
  * them, the pixels one row is apart, and the size of the region drawn in, in
  * PSP pixels. `depth` is the depth buffer's address and `depth_stride` the
@@ -86,7 +86,10 @@ enum { GE_KEPT_BYTES = 512*1024*4 };
 /* A draw is a triangle list. Vertex positions are in PSP pixels; Z is the GE's
  * 16-bit depth over 65536.
  * Callback storage expires on return. Return zero on success or a negative error. */
-typedef int (*GeDraw)(void *, const GeVertex *, uint32_t, const GeRaster *);
+/* Triangles, three vertices each. With `indices`, which only the quick mode
+   gives, each three of those name one instead, and every vertex is used. */
+typedef int (*GeDraw)(void *user, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count,
+    const GeRaster *raster);
 typedef const uint8_t *(*GeRead)(void *, uint32_t address, uint32_t bytes);
 typedef uint8_t *(*GeWrite)(void *, uint32_t address, uint32_t bytes);
 /* Read returns NULL if the full range cannot be read. The returned bytes must
@@ -134,13 +137,22 @@ int ge_run_memory(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, GeDraw
  * has of those asked for. Without it, depth never reaches guest memory.
  * `texture`, which may be NULL, says whether the backend still holds the
  * texture it was given to keep under this serial number; it holds that one at
- * least until it is given another. Without it, no texture is kept. */
+ * least until it is given another. Without it, no texture is kept.
+ * `aside`, which may be NULL, makes room for a copy of a buffer that a draw
+ * samples and draws into, and answers as `reserve` does: 1 asks for another
+ * buffer to be given up first.
+ * `forget_depth`, which may be NULL, gives up the depth behind a buffer once
+ * guest memory has its values, or with NULL the one used longest ago: 1, 0 if
+ * there was none, or an error. With it, neither `reserve` nor `aside` may give
+ * up depth on its own: a later frame may still test against it. */
 typedef struct {
     int (*reserve)(void *, const GeSurface *);
     int (*store)(void *, const GeSurface *, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch);
     void (*forget)(void *, const GeSurface *);
     int (*depth)(void *, const GeSurface *, uint32_t rows, const uint32_t **values, uint32_t *pitch);
     int (*texture)(void *, uint32_t serial);
+    int (*aside)(void *, const GeSurface *);
+    int (*forget_depth)(void *, const GeSurface *);
 } GeBuffers;
 int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
 /* Call before anything but the list touches video memory: the CPU, or a

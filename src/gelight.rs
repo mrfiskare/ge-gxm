@@ -70,13 +70,64 @@ fn row_sum(terms: &[Term]) -> f32 {
     truncate24(scale_pow2(sum as f32, lsb))
 }
 
+/// How a light's numbers are worked out: as the GE does, or for the quick mode
+/// in the console's own floats, which keep more of each.
+pub trait Arithmetic {
+    /// The products of each pair, added up.
+    fn sum<const N: usize>(terms: [(f32, f32); N]) -> f32;
+    fn times(a: f32, b: f32) -> f32;
+    fn add(a: f32, b: f32) -> f32;
+    fn cut(v: f32) -> f32;
+    fn recip(v: f32) -> f32;
+    /// Of a positive finite number.
+    fn rsqrt(v: f32) -> f32;
+    fn pow(v: f32, e: f32) -> f32;
+}
+pub struct Exact;
+impl Arithmetic for Exact {
+    #[inline(always)]
+    fn sum<const N: usize>(terms: [(f32, f32); N]) -> f32 { row_sum(&terms.map(|(a, b)| product(a, b))) }
+    #[inline(always)]
+    fn times(a: f32, b: f32) -> f32 { product_to_f24(f64::from(a) * f64::from(b)) }
+    #[inline(always)]
+    fn add(a: f32, b: f32) -> f32 { add(a, b) }
+    #[inline(always)]
+    fn cut(v: f32) -> f32 { truncate24(v) }
+    #[inline(always)]
+    fn recip(v: f32) -> f32 { recip(v) }
+    #[inline(always)]
+    fn rsqrt(v: f32) -> f32 { rsqrt(v) }
+    #[inline(always)]
+    fn pow(v: f32, e: f32) -> f32 { light_pow(v, e) }
+}
+pub struct Quick;
+impl Arithmetic for Quick {
+    #[inline(always)]
+    fn sum<const N: usize>(terms: [(f32, f32); N]) -> f32 { terms[1..].iter().fold(terms[0].0 * terms[0].1, |sum, (a, b)| sum + a * b) }
+    #[inline(always)]
+    fn times(a: f32, b: f32) -> f32 { a * b }
+    #[inline(always)]
+    fn add(a: f32, b: f32) -> f32 { a + b }
+    #[inline(always)]
+    fn cut(v: f32) -> f32 { v }
+    #[inline(always)]
+    fn recip(v: f32) -> f32 { 1.0 / v }
+    #[inline(always)]
+    fn rsqrt(v: f32) -> f32 { 1.0 / core::f32::math::sqrt(v) }
+    /// The same approximation as the GE's, on the float's bits.
+    #[inline(always)]
+    fn pow(v: f32, e: f32) -> f32 {
+        if e <= 0.0 { return 1.0 }
+        if !(v > 0.0) { return v }
+        let t = (e * (v.to_bits() as i32 - 0x3F80_0000) as f32) as i32;
+        f32::from_bits(t.saturating_add(0x3F80_0000).clamp(0, 0x7F7F_FFFF) as u32)
+    }
+}
+
 /// The GE's dot product of three float24s (`GEDot3`).
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    row_sum(&[
-        product(truncate24(a[0]), truncate24(b[0])),
-        product(truncate24(a[1]), truncate24(b[1])),
-        product(truncate24(a[2]), truncate24(b[2])),
-    ])
+#[inline(always)]
+fn dot3<A: Arithmetic>(a: [f32; 3], b: [f32; 3]) -> f32 {
+    A::sum([0, 1, 2].map(|i| (A::cut(a[i]), A::cut(b[i]))))
 }
 
 /// The GE's reciprocal square root (`GERsqrt`): a table for the exponent's
@@ -95,30 +146,32 @@ fn rsqrt(d: f32) -> f32 {
 /// `GENormalize4` of a three-vector: each component times the GE's
 /// reciprocal square root of the squared length, truncated. Returns the
 /// length (zero leaves the vector alone).
-fn normalize(v: &mut [f32; 3], d2: f32) -> f32 {
+#[inline(always)]
+fn normalize<A: Arithmetic>(v: &mut [f32; 3], d2: f32) -> f32 {
     if !(d2 > 0.0) || !d2.is_finite() {
         return 0.0;
     }
-    let r = rsqrt(d2);
+    let r = A::rsqrt(d2);
     for value in v.iter_mut() {
-        *value = row_sum(&[product(truncate24(r), truncate24(*value))]);
+        *value = A::sum([(A::cut(r), A::cut(*value))]);
     }
-    product_to_f24(f64::from(d2) * f64::from(r))
+    A::times(d2, r)
 }
 
 /// `v` normalized, a zero vector left as it is: what the GE's normalized
 /// normal texgen source takes (`GENormalize4`, whose comment in PPSSPP's
 /// TransformUnit.cpp notes it does not fall back to (0, 0, 1)).
 pub fn normalized(mut v: [f32; 3]) -> [f32; 3] {
-    let length2 = dot3(v, v);
-    normalize(&mut v, length2);
+    let length2 = dot3::<Exact>(v, v);
+    normalize::<Exact>(&mut v, length2);
     v
 }
 
 /// `v . n` for an unnormalized `n`, scaled by its reciprocal length
 /// (`GENormalDot`).
-fn normal_dot(v: [f32; 3], n: [f32; 3], n_rsqrt: f32) -> f32 {
-    product_to_f24(f64::from(dot3(v, n)) * f64::from(n_rsqrt))
+#[inline(always)]
+fn normal_dot<A: Arithmetic>(v: [f32; 3], n: [f32; 3], n_rsqrt: f32) -> f32 {
+    A::times(dot3::<A>(v, n), n_rsqrt)
 }
 
 /// The GE's lighting `pow` (`GELightPow`): Mitchell's approximation on the
@@ -264,8 +317,8 @@ impl Lights {
         // The viewer is at infinity along view space +z: the view matrix's
         // third column, normalized like the GE does (`PSPViewDirection`).
         let mut view = [ge.matrices.view[2], ge.matrices.view[5], ge.matrices.view[8]];
-        let view_length2 = dot3(view, view);
-        if normalize(&mut view, view_length2) == 0.0 {
+        let view_length2 = dot3::<Exact>(view, view);
+        if normalize::<Exact>(&mut view, view_length2) == 0.0 {
             view = [0.0, 0.0, 1.0];
         }
         state.view_direction = view;
@@ -285,8 +338,8 @@ impl Lights {
             if light.directional {
                 // A zero direction stays zero: no diffuse, and the half
                 // vector is the eye's alone.
-                let d2 = dot3(light.position, light.position);
-                normalize(&mut light.position, d2);
+                let d2 = dot3::<Exact>(light.position, light.position);
+                normalize::<Exact>(&mut light.position, d2);
             } else {
                 light.translated = core::array::from_fn(|axis| {
                     truncate24(add(light.position[axis], f32::from_bits(world_translation[axis].to_bits() ^ 0x8000_0000)))
@@ -337,7 +390,7 @@ impl Lights {
                     }
                 }
                 light.spot_direction = direction;
-                let length2 = dot3(direction, direction);
+                let length2 = dot3::<Exact>(direction, direction);
                 light.spot_rsqrt = if length2 > 0.0 && length2.is_finite() { rsqrt(length2) } else { 0.0 };
                 light.spot_cutoff = f24(0x8b + index as u8);
                 if light.spot_cutoff.is_nan() && light.spot_cutoff.is_sign_negative() {
@@ -396,36 +449,36 @@ impl Lights {
     /// (`GELightVector`): the translated light position minus the model
     /// position through the world matrix, summed like a matrix row. No
     /// world-space position is formed.
-    fn light_vector(&self, light: &Light, model: [f32; 3]) -> [f32; 3] {
+    fn light_vector<A: Arithmetic>(&self, light: &Light, model: [f32; 3]) -> [f32; 3] {
         let negate = |value: f32| f32::from_bits(value.to_bits() ^ 0x8000_0000);
         core::array::from_fn(|i| {
-            row_sum(&[
-                product(truncate24(model[0]), negate(self.world[i])),
-                product(truncate24(model[1]), negate(self.world[3 + i])),
-                product(truncate24(model[2]), negate(self.world[6 + i])),
-                product(1.0, light.translated[i]),
+            A::sum([
+                (A::cut(model[0]), negate(self.world[i])),
+                (A::cut(model[1]), negate(self.world[3 + i])),
+                (A::cut(model[2]), negate(self.world[6 + i])),
+                (1.0, light.translated[i]),
             ])
         })
     }
 
     /// The vertex normal through the world matrix, left unnormalized, and
     /// the GE's reciprocal of its length (`TransformUnit::ReadVertex`).
-    fn world_normal(&self, normal: [f32; 3]) -> ([f32; 3], f32) {
+    fn world_normal<A: Arithmetic>(&self, normal: [f32; 3]) -> ([f32; 3], f32) {
         let normal = if self.reverse_normal {
             normal.map(|value| f32::from_bits(value.to_bits() ^ 0x8000_0000))
         } else {
             normal
         };
         let mut world: [f32; 3] = core::array::from_fn(|i| {
-            row_sum(&[
-                product(truncate24(normal[0]), self.world[i]),
-                product(truncate24(normal[1]), self.world[3 + i]),
-                product(truncate24(normal[2]), self.world[6 + i]),
+            A::sum([
+                (A::cut(normal[0]), self.world[i]),
+                (A::cut(normal[1]), self.world[3 + i]),
+                (A::cut(normal[2]), self.world[6 + i]),
             ])
         });
-        let length2 = dot3(world, world);
+        let length2 = dot3::<A>(world, world);
         if length2 > 0.0 && length2.is_finite() {
-            (world, rsqrt(length2))
+            (world, A::rsqrt(length2))
         } else {
             if length2 != 0.0 {
                 world = [0.0, 0.0, 1.0];
@@ -438,34 +491,34 @@ impl Lights {
     /// the two lights `which` names: the cosine between the light and the
     /// vertex's normal, moved into 0..1 (`Lighting::GenerateLightST` and
     /// `GEShadeMapCoord`). Lighting need not be enabled.
-    pub fn shade_map(&self, which: [u32; 2], model: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
-        let (world, world_rsqrt) = self.world_normal(normal);
+    pub fn shade_map<A: Arithmetic>(&self, which: [u32; 2], model: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
+        let (world, world_rsqrt) = self.world_normal::<A>(normal);
         which.map(|which| {
             let light = &self.lights[(which & 3) as usize];
             let mut vector = if light.directional {
                 light.position
             } else {
-                self.light_vector(light, model)
+                self.light_vector::<A>(light, model)
             };
-            let length2 = dot3(vector, vector);
-            normalize(&mut vector, length2);
+            let length2 = dot3::<A>(vector, vector);
+            normalize::<A>(&mut vector, length2);
             if light.specular_type {
                 vector = core::array::from_fn(|i| {
-                    row_sum(&[product(1.0, vector[i]), product(1.0, self.view_direction[i])])
+                    A::sum([(1.0, vector[i]), (1.0, self.view_direction[i])])
                 });
-                let length2 = dot3(vector, vector);
-                normalize(&mut vector, length2);
+                let length2 = dot3::<A>(vector, vector);
+                normalize::<A>(&mut vector, length2);
             }
-            row_sum(&[product(1.0, normal_dot(vector, world, world_rsqrt)), product(1.0, 1.0)]) * 0.5
+            A::sum([(1.0, normal_dot::<A>(vector, world, world_rsqrt)), (1.0, 1.0)]) * 0.5
         })
     }
 
     /// The lit colour of a vertex: its own `colour` (`None`: the format
     /// carries none), its skinned model position and its skinned normal
     /// (`Lighting::Process`).
-    pub fn color(&self, colour: Option<u32>, model: [f32; 3], normal: [f32; 3]) -> (u32, u32) {
+    pub fn color<A: Arithmetic>(&self, colour: Option<u32>, model: [f32; 3], normal: [f32; 3]) -> (u32, u32) {
         let vertex = factor(colour.unwrap_or(0));
-        let (world_normal, normal_rsqrt) = if self.uses_normal { self.world_normal(normal) } else { ([0.0; 3], 1.0) };
+        let (world_normal, normal_rsqrt) = if self.uses_normal { self.world_normal::<A>(normal) } else { ([0.0; 3], 1.0) };
         let material_ambient = if self.colour_for_ambient { vertex } else { self.material_ambient };
         let ambient = colour_product(material_ambient, self.base_ambient);
         let mut final_colour: [i32; 4] = core::array::from_fn(|i| self.emissive[i] + ambient[i]);
@@ -479,17 +532,17 @@ impl Lights {
             let mut attenuation = 1.0f32;
             let mut spot = 1.0f32;
             if !light.directional {
-                l = self.light_vector(light, model);
+                l = self.light_vector::<A>(light, model);
                 // The quadratic term takes the squared length from the
                 // normalization, not d x d.
-                let d2 = dot3(l, l);
-                let d = normalize(&mut l, d2);
+                let d2 = dot3::<A>(l, l);
+                let d = normalize::<A>(&mut l, d2);
 
                 if d == 0.0 {
                     l = [0.0, 0.0, 1.0];
                 }
-                let den = dot3(light.attenuation, [1.0, d, d2]);
-                attenuation = if den > 0.0 { recip(den) } else { 0.0 };
+                let den = dot3::<A>(light.attenuation, [1.0, d, d2]);
+                attenuation = if den > 0.0 { A::recip(den) } else { 0.0 };
                 if !(attenuation > 0.0) {
                     attenuation = 0.0;
                 } else if attenuation > 1.0 {
@@ -497,12 +550,12 @@ impl Lights {
                 }
             }
             if light.spot {
-                let mut raw = product_to_f24(f64::from(dot3(light.spot_direction, l)) * f64::from(light.spot_rsqrt));
+                let mut raw = A::times(dot3::<A>(light.spot_direction, l), light.spot_rsqrt);
                 if raw.is_nan() {
                     raw = if raw.is_sign_negative() { 0.0 } else { 1.0 };
                 }
                 if raw >= light.spot_cutoff {
-                    spot = light_pow(raw, light.spot_exponent);
+                    spot = A::pow(raw, light.spot_exponent);
                     if spot.is_nan() {
                         spot = 0.0;
                     }
@@ -527,9 +580,9 @@ impl Lights {
             }
             let mut diffuse_factor = 0.0f32;
             if light.diffuse || light.specular {
-                diffuse_factor = normal_dot(l, world_normal, normal_rsqrt);
+                diffuse_factor = normal_dot::<A>(l, world_normal, normal_rsqrt);
                 if light.powered_diffuse {
-                    diffuse_factor = light_pow(diffuse_factor, self.specular_exponent);
+                    diffuse_factor = A::pow(diffuse_factor, self.specular_exponent);
                 }
             }
             if light.diffuse {
@@ -540,12 +593,12 @@ impl Lights {
                 }
             }
             if light.specular && diffuse_factor >= 0.0 {
-                let mut half: [f32; 3] = core::array::from_fn(|i| truncate24(add(l[i], self.view_direction[i])));
-                let half_length2 = dot3(half, half);
-                if normalize(&mut half, half_length2) == 0.0 {
+                let mut half: [f32; 3] = core::array::from_fn(|i| A::cut(A::add(l[i], self.view_direction[i])));
+                let half_length2 = dot3::<A>(half, half);
+                if normalize::<A>(&mut half, half_length2) == 0.0 {
                     half = [0.0, 0.0, 1.0];
                 }
-                let specular = light_pow(normal_dot(half, world_normal, normal_rsqrt), self.specular_exponent);
+                let specular = A::pow(normal_dot::<A>(half, world_normal, normal_rsqrt), self.specular_exponent);
                 if specular > 0.0 {
                     let material = if self.colour_for_specular { vertex } else { self.material_specular };
                     let value = scale_att_spot(scale(colour_product(light.specular_factor, material), specular));
@@ -637,3 +690,48 @@ const RSQRT: [[(i32, i32); 128]; 2] = [
         (66584, -33), (66450, -33), (66317, -33), (66185, -32), (66054, -32), (65923, -32), (65793, -32), (65664, -32),
     ],
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nativeres_core::command::Command;
+
+    /// The quick mode's lights are the GE's within a few of 255 levels.
+    #[test]
+    fn quick_lights_are_close_to_the_ge_s() {
+        let mut seed = 11u32;
+        let mut next = || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        let (mut most, mut sum, mut n) = (0, 0, 0);
+        for _ in 0..2_000 {
+            let mut ge = GeState::new();
+            let mut set = |op: u32, data: u32| { ge.set_register(Command(op << 24 | data & 0xff_ffff)); };
+            let mut some = |size: f32| ((next() >> 8) as f32 / (1 << 23) as f32 - 1.0) * size;
+            let float = |v: f32| v.to_bits() >> 8;
+            set(0x17, 1);
+            for i in 0..4 {
+                let of = |v: f32, count: u32| (v.abs() * count as f32) as u32;
+                set(0x18 + i, of(some(1.0), 3).min(1));
+                set(0x5f + i, of(some(1.0), 3) << 8 | of(some(1.0), 3));
+                for axis in 0..3 { set(0x63 + 3*i + axis, float(some(5.0))); set(0x6f + 3*i + axis, float(some(1.0))); }
+                set(0x7b + 3*i, float(1.0)); set(0x7c + 3*i, float(some(0.2).abs())); set(0x7d + 3*i, float(some(0.05).abs()));
+                set(0x87 + i, float(some(8.0).abs())); set(0x8b + i, float(-1.0));
+                for part in 0..3 { set(0x8f + 3*i + part, of(some(1.0), 0xff_ffff)); }
+            }
+            set(0x5b, float(some(20.0).abs()));
+            for op in 0x54..=0x57 { set(op, 0xc0_ffe0); }
+            set(0x3a, 0);
+            for i in 0..12 { set(0x3b, float(some(if i < 9 { 1.0 } else { 5.0 }))); }
+            set(0x3c, 0);
+            for i in 0..12 { set(0x3d, float(if i % 4 == 0 && i < 9 { 1.0 } else { 0.0 })); }
+            let lights = Lights::of(&ge, false, false).unwrap();
+            for _ in 0..10 {
+                let (model, normal) = ([some(4.0), some(4.0), some(4.0)], [some(1.0), some(1.0), some(1.0)]);
+                let (exact, quick) = (lights.color::<Exact>(None, model, normal).0, lights.color::<Quick>(None, model, normal).0);
+                for (a, b) in exact.to_le_bytes().into_iter().zip(quick.to_le_bytes()) {
+                    most = most.max(a.abs_diff(b)); sum += u32::from(a.abs_diff(b)); n += 1;
+                }
+            }
+        }
+        assert!(most <= 6 && sum < n/4, "most {most}, {sum} levels in {n}");
+    }
+}

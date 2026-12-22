@@ -92,9 +92,16 @@ typedef struct {
     uint32_t submits;
     /* Textures decoded to be kept; texture_bytes counts theirs too. */
     uint32_t textures;
+    /* Pixels in `readbacks`, and buffers given up because there was no room. */
+    uint32_t readback_pixels, evictions;
+    /* Those of the readbacks that were of depth. */
+    uint32_t depth_readbacks;
+    /* Time in the backend's draws, waits and copies for them included: the
+     * rest of a list's is the front end's. */
+    uint32_t draw_us;
 } GeGxmWork;
 void ge_gxm_work(const GeGxm *, GeGxmWork *);
-/* A clock in microseconds for wait_us, which stays 0 without one. */
+/* A clock in microseconds for wait_us and draw_us, which stay 0 without one. */
 void ge_gxm_set_clock(GeGxm *, uint32_t (*now)(void));
 /* Ends the open scene with a fragment notification without waiting on the CPU.
  * Sets *fence_out to the submitted fence sequence when non-NULL. */

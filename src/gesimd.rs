@@ -7,7 +7,7 @@
 //! gives `None` for numbers outside the plain range (not finite, denormal,
 //! an exponent that leaves a float), which the caller works out one by one.
 
-use core::simd::{num::{SimdFloat, SimdInt, SimdUint}, cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd}, Select, i32x4, u32x4, f32x4};
+use core::simd::{num::{SimdFloat, SimdInt, SimdUint}, cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd}, Select, simd_swizzle, i32x4, u32x4, f32x4};
 
 /// The exponent of no term: far below any other's.
 const NONE: i32 = -100_000;
@@ -162,6 +162,42 @@ pub fn skin(bones: &[f32; 96], weights: &[f32], position: [f32; 3], normal: Opti
     Some((out(moved), normal.map(|_| out(turned))))
 }
 
+/// `skin` in the console's own floats, which keep more than the GE's do: for
+/// the quick mode. `None` for what is no number.
+#[inline(always)]
+pub fn quick_skin(bones: &[f32; 96], weights: &[f32], position: [f32; 3], normal: Option<[f32; 3]>) -> Option<([f32; 3], Option<[f32; 3]>)> {
+    let mut sum = [f32x4::splat(0.0); 3];
+    for (weight, bone) in weights.iter().zip(bones.as_chunks::<12>().0) {
+        if *weight == 0.0 { continue }
+        let weight = f32x4::splat(*weight);
+        for (sum, part) in sum.iter_mut().zip(bone.as_chunks::<4>().0) { *sum += f32x4::from_array(*part) * weight; }
+    }
+    // Three numbers a column, four a vector.
+    let [a, b, c] = sum;
+    let columns = [a, simd_swizzle!(a, b, [3, 4, 5, 5]), simd_swizzle!(b, c, [2, 3, 4, 4]), simd_swizzle!(c, [1, 2, 3, 3])];
+    let turned = |v: [f32; 3]| columns[0]*f32x4::splat(v[0]) + columns[1]*f32x4::splat(v[1]) + columns[2]*f32x4::splat(v[2]);
+    let (at, facing) = (turned(position) + columns[3], normal.map(turned));
+    let finite = |v: f32x4| (v - v).simd_eq(f32x4::splat(0.0)).to_bitmask() & 7 == 7;
+    if !finite(at) || !facing.is_none_or(finite) { return None }
+    let three = |v: f32x4| { let v = v.to_array(); [v[0], v[1], v[2]] };
+    Some((three(at), facing.map(three)))
+}
+
+/// The smallest and largest x and y of some corners: left, top, right,
+/// bottom. One that is no number counts for nothing.
+#[inline(always)]
+pub fn reach(corners: impl Iterator<Item = [f32; 2]>) -> [f32; 4] {
+    let mut low = f32x4::splat(f32::MAX);
+    for [x, y] in corners {
+        // Right and bottom the other way round: all four look for the least.
+        let at = f32x4::from_array([x, y, x, y]);
+        let at = f32x4::from_bits(at.to_bits() ^ u32x4::from_array([0, 0, 1 << 31, 1 << 31]));
+        low = at.simd_lt(low).select(at, low);
+    }
+    let [left, top, right, bottom] = low.to_array();
+    [left, top, -right, -bottom]
+}
+
 /// A viewport's scale and centre, for x, y and z.
 #[derive(Clone, Copy)]
 pub struct Viewport { scale: u32x4, scale_exponent: u32x4, centre: u32x4, centre_exponent: u32x4 }
@@ -208,6 +244,109 @@ impl Viewport {
     }
 }
 
+/// A matrix and a viewport for four positions at a time: `Matrix::clip` and
+/// `Viewport::screen` of each, bit for bit.
+pub struct Four { mantissa: [[u32; 4]; 4], exponent: [[i32; 4]; 4], sign: [[i32; 4]; 4], scale: [u32; 4], centre: [u32; 4], off: [f32; 2] }
+
+/// Four vertices: clip coordinates, screen coordinates (x and y in the
+/// buffer, z from 0 to 1), the GE's reciprocal of w, the planes each is past
+/// (`Corner::outside`) and whether it is `plain`: in front of the near plane
+/// and well inside the GE's screen. One that is not `known` has numbers that
+/// are not all in the plain range, and nothing else said of it holds.
+pub struct Placed { pub x: [f32; 4], pub y: [f32; 4], pub z: [f32; 4], pub w: [f32; 4], pub r: [f32; 4], pub outside: [u32; 4], #[cfg_attr(not(test), allow(dead_code))] pub known: [i32; 4], pub plain: [i32; 4] }
+
+impl Four {
+    /// `off`: what is taken off x and y, in sixteenths.
+    pub fn of(matrix: &Matrix, viewport: &Viewport, off: [f32; 2]) -> Self {
+        Self { mantissa: matrix.mantissa.map(|v| v.to_array()), exponent: matrix.exponent.map(|v| v.to_array()),
+            sign: matrix.sign.map(|v| v.to_array()), scale: viewport.scale.to_array(), centre: viewport.centre.to_array(), off }
+    }
+
+    #[inline(always)]
+    pub fn place(&self, position: [[f32; 4]; 3], depth_clip_off: bool) -> Placed {
+        type M = core::simd::Mask<i32, 4>;
+        let zero = u32x4::splat(0);
+        let field = |v: u32x4| v >> 23 & u32x4::splat(255);
+        let v = position.map(|v| f32x4::from_array(v).to_bits());
+        let fields = v.map(field);
+        let mut plain = M::splat(true);
+        for e in fields { plain &= e.simd_ne(u32x4::splat(255)); }
+        let there = fields.map(|e| e.simd_ne(zero));
+        let mantissas: [u32x4; 3] = core::array::from_fn(|k| there[k].select(v[k] >> 8 & u32x4::splat(0x7fff) | u32x4::splat(0x8000), zero));
+        let exponents: [i32x4; 3] = core::array::from_fn(|k| there[k].select(fields[k].cast::<i32>(), i32x4::splat(NONE)));
+        let signs = v.map(|v| v.cast::<i32>() >> 31);
+        // As `Matrix::row`, a coordinate at a time.
+        let mut clip = [zero; 4];
+        let mut clip_exponent = [zero; 4];
+        for c in 0..4 {
+            let term = |k: usize| ((u32x4::splat(self.mantissa[k][c]) * mantissas[k]) >> 15,
+                i32x4::splat(self.exponent[k][c]) + exponents[k], i32x4::splat(self.sign[k][c]) ^ signs[k]);
+            let terms = [term(0), term(1), term(2), (u32x4::splat(self.mantissa[3][c]),
+                i32x4::splat(self.exponent[3][c].saturating_add(127)), i32x4::splat(self.sign[3][c]))];
+            let top = terms[0].1.simd_max(terms[1].1).simd_max(terms[2].1.simd_max(terms[3].1));
+            let cut = |(m, e, sign): (u32x4, i32x4, i32x4)| {
+                let m = (m >> (top - e).simd_min(i32x4::splat(31)).cast::<u32>()).cast::<i32>();
+                (m ^ sign) - sign
+            };
+            let sum = cut(terms[0]) + cut(terms[1]) + (cut(terms[2]) + cut(terms[3]));
+            let nothing = sum.simd_eq(i32x4::splat(0));
+            let a = sum.abs().cast::<u32>();
+            let leading = nothing.select(zero, a.leading_zeros());
+            let exponent = top - leading.cast::<i32>() + i32x4::splat(158);
+            plain &= exponent.simd_gt(i32x4::splat(0)) & exponent.simd_lt(i32x4::splat(255)) | nothing;
+            let out = sum.cast::<u32>() & u32x4::splat(0x8000_0000) | exponent.cast::<u32>() << 23
+                | (a << leading) >> 8 & u32x4::splat(0x7f_ff00);
+            clip[c] = nothing.select(zero, out);
+            clip_exponent[c] = nothing.select(zero, exponent.cast::<u32>());
+        }
+        let known = plain;
+        let [cx, cy, cz, cw] = clip.map(f32x4::from_bits);
+        let bit = |past: M, bit: i32| past.to_simd() & i32x4::splat(bit);
+        let outside = (bit(cx.simd_gt(cw), 1) | bit((-cx).simd_gt(cw), 2) | bit(cy.simd_gt(cw), 4)
+            | bit((-cy).simd_gt(cw), 8) | bit(cz.simd_gt(cw), 16) | bit((-cz).simd_gt(cw), 32)).cast::<u32>();
+        let outside = known.select(outside, zero);
+        // `ge_math::recip`, for a w whose reciprocal is a normal number.
+        plain &= (clip_exponent[3] - u32x4::splat(20)).simd_lt(u32x4::splat(210)) & cw.simd_gt(f32x4::splat(0.0)) & cz.simd_ge(-cw);
+        let index = clip[3] >> 8 & u32x4::splat(0x7fff);
+        let entry = (index >> 8).to_array().map(|i| nativeres_core::ge_math::RECIP[i as usize & 127]);
+        let (b, m) = (i32x4::from_array(entry.map(|e| e.0)), i32x4::from_array(entry.map(|e| e.1)));
+        let q = (b * i32x4::splat(64) + i32x4::splat(63) + m * (index & u32x4::splat(255)).cast::<i32>()) >> 7;
+        let r = q.cast::<f32>().to_bits() + ((u32x4::splat(111) - clip_exponent[3]) << 23);
+        plain &= (r & u32x4::splat(255)).simd_eq(zero);
+        let r_exponent = field(r);
+        // As `Viewport::screen`, a coordinate at a time.
+        let mut at = [f32x4::splat(0.0); 3];
+        for k in 0..3 {
+            let (over_w, first) = product(clip[k], clip_exponent[k], r, r_exponent);
+            let (a, ea) = product(over_w, first, u32x4::splat(self.scale[k]), u32x4::splat(self.scale[k] >> 23 & 255));
+            let (b, eb) = (u32x4::splat(self.centre[k]), u32x4::splat(self.centre[k] >> 23 & 255));
+            let top = ea.simd_max(eb);
+            let cut = |v: u32x4, e: u32x4| {
+                let n = top - e + u32x4::splat(8);
+                let kept = u32x4::splat(!0) << n.simd_min(u32x4::splat(31));
+                v & n.simd_lt(u32x4::splat(24)).select(kept, u32x4::splat(0x8000_0000))
+            };
+            let sum = f32x4::from_bits(cut(a, ea)) + f32x4::from_bits(cut(b, eb));
+            let large = (top - u32x4::splat(33)).simd_lt(u32x4::splat(221));
+            let nothing = clip_exponent[k].simd_eq(zero);
+            plain &= normal(first) & normal(ea) & large | nothing & normal(eb);
+            at[k] = nothing.select(f32x4::from_bits(b), sum);
+        }
+        // Away from the ends of the GE's screen, where it is only a matter of
+        // rounding whether a corner is on it.
+        for v in &at[..2] { plain &= v.simd_ge(f32x4::splat(1.0)) & v.simd_le(f32x4::splat(4094.0)); }
+        if depth_clip_off { plain &= at[2].simd_ge(f32x4::splat(0.0)) & at[2].simd_lt(f32x4::splat(65536.0)); }
+        let place = |k: usize| {
+            // Positive where it is plain, so this rounds down.
+            let whole = (at[k] * f32x4::splat(16.0)).cast::<i32>().cast::<f32>();
+            ((whole - f32x4::splat(self.off[k])) * f32x4::splat(1.0/16.0)).to_array()
+        };
+        let depth = at[2].simd_max(f32x4::splat(0.0)).simd_min(f32x4::splat(65535.0)).cast::<i32>().cast::<f32>() * f32x4::splat(1.0/65536.0);
+        Placed { x: place(0), y: place(1), z: depth.to_array(), w: cw.to_array(), r: f32x4::from_bits(r).to_array(),
+            outside: outside.to_array(), known: known.to_simd().to_array(), plain: plain.to_simd().to_array() }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +372,26 @@ mod tests {
             }
         }
         fn float24(&mut self) -> f32 { ge_math::truncate24(self.float()) }
+    }
+
+    /// The quick mode's floats give the GE's numbers but for its rounding,
+    /// which cuts each step to 16 bits.
+    #[test]
+    fn quick_bones_are_close_to_the_ge_s() {
+        let mut r = Random(7);
+        let mut some = |size: f32| ge_math::truncate24(((r.next() >> 8) as f32 / (1 << 23) as f32 - 1.0) * size);
+        for _ in 0..20_000 {
+            let bones: [f32; 96] = core::array::from_fn(|i| some(if i % 12 < 9 { 1.0 } else { 20.0 }));
+            let weights: [f32; 8] = core::array::from_fn(|_| some(1.0).abs());
+            let (position, normal) = ([some(50.0), some(50.0), some(50.0)], [some(1.0), some(1.0), some(1.0)]);
+            let exact = skin(&bones, &weights, position, Some(normal)).unwrap();
+            let quick = quick_skin(&bones, &weights, position, Some(normal)).unwrap();
+            for i in 0..3 {
+                assert!((exact.0[i] - quick.0[i]).abs() < 0.5, "{exact:?} {quick:?}");
+                assert!((exact.1.unwrap()[i] - quick.1.unwrap()[i]).abs() < 0.01, "{exact:?} {quick:?}");
+            }
+        }
+        assert!(quick_skin(&[f32::INFINITY; 96], &[1.0], [1.0; 3], None).is_none());
     }
 
     #[test]
@@ -309,5 +468,40 @@ mod tests {
             }
         }
         assert!(plain > 100_000, "{plain}");
+    }
+
+    #[test]
+    fn four_at_a_time_are_the_same_as_one() {
+        let (mut random, mut plain, mut known) = (Random(0x0f0f_1234_9e37_79b9), 0, 0);
+        for round in 0..60_000 {
+            // A game's matrix, or any.
+            let m: [f32; 16] = if round & 3 == 0 { core::array::from_fn(|_| random.float24()) } else {
+                let mut some = |size: f32| ge_math::truncate24(((random.next() >> 8) as f32 / (1 << 23) as f32 - 1.0) * size);
+                core::array::from_fn(|i| if i < 12 { some(2.0) } else if i == 15 { 4.0 + some(5.0) } else { some(3.0) })
+            };
+            let (scale, centre) = ([240.0, -136.0, -32767.0].map(ge_math::truncate24), [2048.0, 2048.0, [32767.0, 0.0][round & 1]].map(ge_math::truncate24));
+            let (Some(matrix), Some(viewport)) = (Matrix::of(&m), Viewport::of(scale, centre)) else { continue };
+            let position: [[f32; 4]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| match random.next() & 31 {
+                0 => random.float(), 1 => 0.0, _ => ((random.next() >> 8) as f32 / (1 << 23) as f32 - 1.0) * 2.0 }));
+            let four = Four::of(&matrix, &viewport, [1808.0*16.0, 1912.0*16.0]).place(position, round & 2 == 0);
+            for i in 0..4 {
+                let clip = matrix.clip([0, 1, 2].map(|k| position[k][i]));
+                if four.known[i] == 0 { assert_eq!((four.outside[i], four.plain[i]), (0, 0)); continue }
+                let [x, y, z, w] = clip.unwrap();
+                known += 1;
+                let corner = crate::geclip::Corner { v: nativeres_core::transform::ClipVertex { x, y, z, w, ..Default::default() }, ..Default::default() };
+                assert_eq!((four.w[i].to_bits(), four.outside[i]), (w.to_bits(), corner.outside()));
+                if four.plain[i] == 0 { continue }
+                plain += 1;
+                let r = ge_math::recip(w);
+                let at = viewport.screen([x, y, z], r).unwrap();
+                assert!(w > 0.0 && corner.v.visible());
+                assert_eq!(four.r[i].to_bits(), r.to_bits());
+                assert_eq!(four.x[i], (ge_math::floor(at[0]*16.0) - 1808.0*16.0)/16.0);
+                assert_eq!(four.y[i], (ge_math::floor(at[1]*16.0) - 1912.0*16.0)/16.0);
+                assert_eq!(four.z[i], at[2].clamp(0.0, 65535.0) as u32 as f32/65536.0);
+            }
+        }
+        assert!(plain > 50_000 && known > 100_000, "{plain} {known}");
     }
 }

@@ -103,13 +103,12 @@ const Depth *surfaces_depth_at(const Surfaces *s, uint32_t address, uint32_t str
     return NULL;
 }
 
-/* Gives up the depth surface wanted longest ago. Its values are lost: only a
- * list that uses more depth buffers than there is room for can tell. */
-static int drop_depth(Surfaces *s) {
+int surfaces_forget_depth(Surfaces *s, const GeSurface *of) {
     Depth *oldest = NULL;
     for (unsigned i = 0; i < DEPTHS; ++i) {
         Depth *d = &s->depths[i];
-        if (d->bytes && (!oldest || d->wanted < oldest->wanted)) oldest = d;
+        if (!d->bytes || (of && (d->address != of->depth || d->stride != of->depth_stride))) continue;
+        if (!oldest || d->wanted < oldest->wanted) oldest = d;
     }
     if (!oldest) return 0;
     oldest->bytes = 0;
@@ -170,6 +169,10 @@ Color *surfaces_shade(Surfaces *s, const GeSurface *want) {
     return make_color(s, c, want) ? NULL : c;
 }
 
+int surfaces_reserve_shade(Surfaces *s, const GeSurface *of) {
+    return !surfaces_shade(s, of);
+}
+
 int surfaces_reserve(Surfaces *s, const GeSurface *want) {
     if (!want->stride || want->stride > 1024 || !want->height || want->height > 1024) return -45;
     for (;;) {
@@ -180,9 +183,9 @@ int surfaces_reserve(Surfaces *s, const GeSurface *want) {
         if (rc != 1) return rc;
         /* The copy can be made again. */
         if (s->shade.bytes) { s->shade.bytes = 0; continue; }
-        /* Depth that no draw wants now goes first; then it is up to the
-         * caller, whose pixels have to be kept. */
-        if (!drop_depth(s)) return 1;
+        /* The rest is up to the caller: a later frame may count on any
+         * pixels and any depth, so they have to be kept. */
+        return 1;
     }
 }
 
@@ -223,7 +226,12 @@ SceGxmRenderTarget *surfaces_shape(Surfaces *s, uint32_t width, uint32_t height)
     return oldest->target;
 }
 
-void surfaces_destroy(Surfaces *s) {
+void surfaces_drop_shapes(Surfaces *s) {
     for (unsigned i = 0; i < SHAPES; ++i) if (s->shapes[i].target) sceGxmDestroyRenderTarget(s->shapes[i].target);
+    memset(s->shapes, 0, sizeof s->shapes);
+}
+
+void surfaces_destroy(Surfaces *s) {
+    surfaces_drop_shapes(s);
     memset(s, 0, sizeof *s);
 }
