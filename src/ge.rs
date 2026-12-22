@@ -706,7 +706,28 @@ struct Scratch {
     vcache_keys: [u32; 64],
     vcache_vals: [Node; 64],
     nodes: [Node; 6],
+    vertices: Held,
 }
+/// A copy of what the host read.
+struct Held { bytes: *mut u8, room: usize }
+impl Held {
+    /// The copy lasts until the next one. Its lifetime is the caller's to keep:
+    /// a draw makes one, and holds the rest of `Scratch` meanwhile.
+    fn copy<'a>(&mut self, from: *const u8, size: usize) -> Option<&'a [u8]> {
+        if size > self.room {
+            let room = size.next_power_of_two().max(4096);
+            let bytes = unsafe { malloc(room) }.cast::<u8>();
+            if bytes.is_null() { return None }
+            unsafe { free(self.bytes.cast()); }
+            (self.bytes, self.room) = (bytes, room);
+        }
+        unsafe {
+            self.bytes.copy_from_nonoverlapping(from, size);
+            Some(slice::from_raw_parts(self.bytes, size))
+        }
+    }
+}
+impl Drop for Held { fn drop(&mut self) { unsafe { free(self.bytes.cast()); } } }
 impl Scratch {
     const fn new() -> Self {
         Self {
@@ -715,6 +736,7 @@ impl Scratch {
             vcache_keys: [u32::MAX; 64],
             vcache_vals: [Node::ZERO; 64],
             nodes: [Node::ZERO; 6],
+            vertices: Held { bytes: core::ptr::null_mut(), room: 0 },
         }
     }
 }
@@ -2284,7 +2306,9 @@ impl Visitor<'_> {
             let phys = physical(ge.vertex_address);
             if total > 0 && (phys as usize).checked_add(total).is_some_and(|e| e <= 0x1000_0000) {
                 let p = (self.read)(self.user, phys, total as u32);
-                if !p.is_null() { Some(unsafe { slice::from_raw_parts(p, total) }) } else { None }
+                // The host may put what it reads next, a texture, in the
+                // same place.
+                if p.is_null() { None } else { Some(self.scratch.vertices.copy(p, total).ok_or(-6)?) }
             } else { None }
         } else { None };
         let fast_vtype = if given.is_none() && f.morph_count() == 1 && !f.has_weights() { f.0 & 0x00ff_e7ff } else { u32::MAX };
@@ -4108,6 +4132,49 @@ mod tests {
             assert_eq!(unsafe { ge_run_buffers(ge, 0, 1<<20, Some(Self::read), Some(Self::write), &buffers, Some(Self::draw), (self as *mut Self).cast()) }, 0,
                 "fault {:08x}", ge.fault);
         }
+    }
+
+    /// What a read gave is only there until the next one: a host may put
+    /// everything it reads together in one place.
+    #[test]
+    fn vertices_outlive_the_texture_read_between_them() {
+        struct Host { ram: Vec<u8>, given: Vec<u8>, passing: bool, corners: Vec<[u32;5]> }
+        extern "C" fn read_p(p: *mut c_void, at: u32, n: u32) -> *const u8 {
+            let host = unsafe { &mut *p.cast::<Host>() };
+            let from = (at - BASE) as usize;
+            if !host.passing { return host.ram[from..].as_ptr() }
+            host.given.fill(0xee);
+            host.given[..n as usize].copy_from_slice(&host.ram[from..from+n as usize]);
+            host.given.as_ptr()
+        }
+        extern "C" fn draw_p(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+            let host = unsafe { &mut *p.cast::<Host>() };
+            assert_ne!(unsafe { (*r).texture_width }, 0);
+            for v in unsafe { slice::from_raw_parts(v, n as usize) } { host.corners.push([v.x, v.y, v.z, v.u, v.v].map(f32::to_bits)); }
+            0
+        }
+        // A line of 40 letters, sprites from one 128 by 64 texture.
+        let draw = |passing| {
+            let mut host = Host { ram: vec![0x55;0x1_0000], given: vec![0;0x1_0000], passing, corners: vec![] };
+            for i in 0..40u16 {
+                let corner = |k: u16| [8*(i%16)+8*k, 8*k, 10*i+8*k, 100+8*k, 5];
+                for (k, v) in corner(0).into_iter().chain(corner(1)).enumerate() {
+                    let at = 0x1000 + i as usize*20 + 2*k;
+                    host.ram[at..at+2].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            let words = [0x1008_0000u32,0x9c00_0000,0x9d04_0200,0xd200_0003,0xd400_0000,0xd500_0000|271<<10|479,0x1600_0000|271<<10|479,
+                0x1e00_0001,0x1280_0102|0x80_0000,0x0100_1000,0xa000_4000,0xa808_0080,0xb800_0607,0xc300_0003,0xc700_0101,0xc900_0103,0xcb00_0000,
+                0x0406_0000|80,0x0f00_0000,0x0c00_0000];
+            for (i, w) in words.iter().enumerate() { host.ram[4*i..4*i+4].copy_from_slice(&w.to_le_bytes()); }
+            let mut ge = Ge::new();
+            assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+            assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(read_p), Some(draw_p), (&mut host as *mut Host).cast()) }, 0, "{:08x}", ge.fault);
+            host.corners
+        };
+        let steady = draw(false);
+        assert_eq!(steady.len(), 240);
+        assert!(draw(true) == steady);
     }
 
     /// Kept textures look as decoded ones do, whatever changes between draws
