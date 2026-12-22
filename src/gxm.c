@@ -967,29 +967,10 @@ static int end_copy(GeGxm *g, unsigned width, unsigned height, int rc) {
     return rc;
 }
 
-/* Exact pixel-copy quad (preserves exact row-band boundaries for self-sampled
- * cache copies in copy_aside_rows). */
-static int copy_quad_rows(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned height, float u, float v,
-                         unsigned row0, unsigned row1) {
-    /* ge.rs Raster::load. */
-    float pixel[PIXEL][4] = {
-        [0] = {width, height, 6, 0}, [1] = {3, 1, 1, 0}, [12] = {0, 0.5f, -1, 0}, [13] = {-0.5f, 255.5f, 1, 255},
-        [14] = {-1, 256, 1, 0}, [15] = {-1, 0, 0, 0}, [23] = {1, 1, 0, 0}, [24] = {3, 0, 0, 0},
-        [33] = {0, 0, 1024, 1024}};
-    void *f;
-    int rc = sceGxmSetFragmentTexture(g->ctx, 0, t);
-    sceGxmSetVertexProgram(g->ctx, g->vs[3]);
-    sceGxmSetFragmentProgram(g->ctx, g->fs[7]);
-    if (!rc) rc = sceGxmSetVertexUniformBuffer(g->ctx, 1, g->arena + INDEX_BYTES);
-    if (!rc) rc = uniforms(g, 7, &f);
-    for (unsigned i = 0; i < PIXEL && !rc; ++i)
-        memcpy((float *)f + g->pixel_slots[0][i], pixel[i], 16);
-    return rc ? rc : quad_rows(g, 3, width, row0, row1, u, v*row0/height, v*row1/height);
-}
-/* Fast full-surface RGBA copy quad for CPU readback (`copy_out`). Uses the
- * single-instruction tint fragment shader with COLOR_MASK_ALL (~65 ms faster
- * per 960x544 readback pass). */
-static int copy_quad(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned height, float u, float v) {
+/* Copies rows [row0, row1) of the texture `t`, `height` PSP rows tall, as they
+ * are: with the single-instruction tint fragment shader and COLOR_MASK_ALL,
+ * which takes some 65 ms less for 960x544 than pixel_f.cg on a console. */
+static int copy_quad(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned height, unsigned row0, unsigned row1) {
     static const float white[4] = {1, 1, 1, 1};
     void *f;
     int rc = sceGxmSetFragmentTexture(g->ctx, 0, t);
@@ -997,7 +978,7 @@ static int copy_quad(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned 
     sceGxmSetFragmentProgram(g->ctx, g->fs[13]);
     if (!rc) rc = uniforms(g, 13, &f);
     if (!rc) rc = sceGxmSetUniformDataF(f, g->tint, 0, 4, white);
-    return rc ? rc : quad_rows(g, 1, width, 0, height, u, 0, v);
+    return rc ? rc : quad_rows(g, 1, width, row0, row1, 1, (float)row0/height, (float)row1/height);
 }
 
 /* The part of its buffer a draw covers: the first column and row, and those
@@ -1123,7 +1104,7 @@ static int copy_aside_rows(GeGxm *g, const GeSurface *of, uint32_t row0, uint32_
     if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
     /* Region clipping works in 32-pixel tiles and would overwrite cached rows
      * next to this band. Restrict the copy geometry to the exact rows. */
-    if (!rc) rc = copy_quad_rows(g, &t, from->is.stride, from->is.height, 1, 1, row0, row1);
+    if (!rc) rc = copy_quad(g, &t, from->is.stride, from->is.height, row0, row1);
     int ended = split(g);
     if (rc || ended) return rc ? rc : ended;
     g->aside.valid = 1;
@@ -1157,7 +1138,7 @@ static int copy_out(GeGxm *g, const GeSurface *from, unsigned row, unsigned widt
     if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
     if (!rc) rc = sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
     if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
-    if (!rc) rc = copy_quad(g, &t, width, height, 1, 1);
+    if (!rc) rc = copy_quad(g, &t, width, height, 0, height);
     return end_copy(g, width, height, rc);
 }
 
