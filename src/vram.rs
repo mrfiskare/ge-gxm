@@ -11,7 +11,7 @@
 //! memory. Both go through the buffer's own pixel format, so a buffer read in
 //! another format, at another stride or through another buffer that overlaps
 //! it sees what a PSP has there.
-use crate::{Raster, Surface, Vertex, Read, Write, Draw};
+use crate::{Raster, Surface, Vertex, Read, Write, Draw, texels::{TextureCache, NO_LINE}};
 use core::ffi::c_void;
 use core::slice;
 
@@ -187,6 +187,9 @@ pub(crate) struct Vram {
     reserves: u32,
     /// Counts the times what guest memory holds here changed.
     written: u32,
+    /// Here because it has to have read what it is behind with before any of
+    /// this memory changes.
+    pub(crate) texels: TextureCache,
 }
 
 impl Surface {
@@ -270,7 +273,7 @@ fn decode(format: u32, v: u32) -> u32 {
 }
 
 impl Vram {
-    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0 } }
+    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0, texels: TextureCache::new() } }
 
     pub(crate) fn written(&self) -> u32 { self.written }
     pub(crate) fn note_written(&mut self) { self.written = self.written.wrapping_add(1); }
@@ -444,6 +447,7 @@ impl Vram {
         Ok(())
     }
     fn store_depth(&mut self, host: &Host, index: usize) -> Result<(),i32> {
+        self.texels.settle(host);
         let Deep { surface: s, layout, .. } = self.deep[index];
         let mine = index as u8 + 1;
         let dirty = mine | NEWER;
@@ -708,6 +712,7 @@ impl Vram {
     /// longer than the rows, and games go on to the next ones, strip by strip.
     fn store(&mut self, host: &Host, index: usize) -> Result<(),i32> {
         let (Some(buffers), Some(write)) = (host.buffers, host.write) else { return Ok(()) };
+        self.texels.settle(host);
         let s = self.held[index].surface;
         let mine = index as u8+1 | NEWER;
         let (bpp, pitch, base) = (s.bpp(), s.pitch(), s.offset());
@@ -760,6 +765,20 @@ impl Vram {
         Ok(())
     }
 
+    /// Whether these bytes can be read in one go and are what a draw samples:
+    /// no buffer has newer ones, and the GE's texture cache no older ones.
+    pub(crate) fn plain(&self, address: u32, len: u32, host: &Host) -> bool {
+        let in_vram = address < 0x0800_0000;
+        if in_vram && (address&0x1f_ffff)+len > VRAM || self.layout(address).is_some() || self.newer(address,len) { return false }
+        let (from,to) = (TextureCache::place(address),TextureCache::place(address)+len);
+        self.texels.lines.iter().zip(&self.texels.cache).all(|(&line,held)| {
+            if line == NO_LINE || line >= to || line+128 <= from { return true }
+            let (low,high) = (line.max(from),(line+128).min(to));
+            let bytes = (host.read)(host.user,low,high-low);
+            !bytes.is_null() && unsafe { slice::from_raw_parts(bytes,(high-low) as usize) }.iter().zip((low-line) as usize..)
+                .all(|(&byte,at)| held.valid>>at&1 == 0 || held.bytes[at] == byte)
+        })
+    }
     /// Makes guest memory hold the newest of these bytes, for something that
     /// reads them there. The address may be in any mirror and run past the
     /// end of video memory.
@@ -1324,6 +1343,45 @@ mod tests {
             assert_eq!(screen.stores, 1, "read {read}");
             unsafe { ge_destroy(ge); }
         }
+    }
+    /// What the GE's texture cache read before a buffer drawn over it went back
+    /// to memory, it still gives until the list flushes it: also where the
+    /// backend had the texture and nothing read those bytes.
+    #[test]
+    fn a_kept_texture_stays_in_the_cache_when_a_buffer_is_written_over_it() {
+        extern "C" fn kept(_: *mut c_void, _: u32) -> i32 { 1 }
+        extern "C" fn first_texel(p: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
+            let (s, r) = unsafe { (&mut *p.cast::<Screen>(), &*r) };
+            if r.target.address == 0x0410_0000 { s.ram[0xfffc..].copy_from_slice(&unsafe { r.texture.cast::<u32>().read() }.to_le_bytes()); }
+            else { s.at(&r.target).1.fill(0xff33_3333); }
+            0
+        }
+        let calls = Buffers { texture: Some(kept), ..CALLS };
+        let (mut screen, ge) = (Screen::new(), ge_create());
+        screen.vram[0x20000..0x21000].fill(0x11);
+        let mut run = |list: &mut List| {
+            list.words.extend([0x0f000000, 0x0c000000]);
+            for (i, w) in list.words.iter().enumerate() { screen.ram[i*4..i*4+4].copy_from_slice(&w.to_le_bytes()); }
+            for (i, w) in list.data.iter().enumerate() { screen.ram[0x8000+i*4..0x8004+i*4].copy_from_slice(&w.to_le_bytes()); }
+            unsafe {
+                assert_eq!(ge_start(ge, 0x0800_0000), 0);
+                assert_eq!(ge_run_buffers(ge, 0, 1<<20, Some(read), Some(write), &calls, Some(first_texel), screen.user()), 0);
+            }
+            (screen.stores, u32::from_le_bytes(screen.ram[0xfffc..].try_into().unwrap()))
+        };
+        run(List::new().buffer(0x100000, 512, 3).texture([0,0,16,16], 0x0402_0000, 16, 3, 0x404));
+        for flush in [false, true] {
+            let mut list = List::new();
+            list.buffer(0x100000, 512, 3).texture([0,0,16,16], 0x0402_0000, 16, 3, 0x404)
+                .buffer(0x20000, 512, 3).rect([0,0,480,32], 0xff33_3333)
+                // Written back for a palette in it.
+                .words.extend([0xb0020000, 0xb1040000, 0xc4000001]);
+            list.buffer(0x100000, 512, 3).texture([0,0,16,16], 0x0402_0000, 32, 0, 0x404);
+            if !flush { let last = list.words.iter().rposition(|&w| w == 0xcb000000).unwrap(); list.words.remove(last); }
+            let (stores, texel) = run(&mut list);
+            assert_eq!((stores, texel), if flush { (2, 0xff31_659c) } else { (1, 0xff10_208c) }, "flush {flush} {texel:x}");
+        }
+        unsafe { ge_destroy(ge); }
     }
     #[test]
     fn what_is_drawn_from_a_texture_over_its_own_buffer_is_kept() {

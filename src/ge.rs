@@ -9,10 +9,12 @@ mod gelight;
 mod gesimd;
 mod mesh;
 mod vram;
+mod texels;
 mod list;
 
 use core::{ffi::c_void, slice};
 use vram::{Host, Vram, Buffers};
+use texels::TextureCache;
 use list::{List, Walked};
 use nativeres_core::{texture,patch,line,near_cut,ge_math,frame,transform::ClipVertex,vertex::VertexBytes};
 use nativeres_core::{command::{op, Command},
@@ -125,16 +127,6 @@ struct Textures {
     capacity: usize,
     raw: *mut u8,
     raw_capacity: usize,
-    cache: [TextureCacheLine;64],
-    /// Which address each line holds, or `NO_LINE`, and when it was last
-    /// used: apart from the bytes, as every read searches them.
-    lines: [u32;64],
-    used: [u32;64],
-    tick: u32,
-    /// What the texture cache should have read since, for kept textures, whose
-    /// bytes nothing read: address and length, the oldest first (`settle`).
-    owed: [(u32,u32);OWED],
-    owing: usize,
     /// Counts decodes, so a backend can tell new texels at one address from
     /// the same ones it already holds.
     serial: u32,
@@ -184,19 +176,12 @@ impl Decoded {
         out
     }
 }
-#[derive(Clone,Copy)]
-struct TextureCacheLine { valid:u128, bytes:[u8;128] }
-impl TextureCacheLine { const EMPTY:Self=Self{valid:0,bytes:[0;128]}; }
-/// How many reads the texture cache can be behind with.
-const OWED: usize = 32;
-/// No address: a line that holds nothing.
-const NO_LINE:u32=u32::MAX;
 impl Textures {
     const fn new() -> Self { Self { primitive: 0, flush: 1, palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
-        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],lines:[NO_LINE;64],used:[0;64],tick:0,owed:[(0,0);OWED],owing:0,serial:0,opaque:None,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0),
+        raw:core::ptr::null_mut(),raw_capacity:0,serial:0,opaque:None,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0),
         bytes:None,kept:kept::Kept::new(),keeps:false,indexed:false,colors:[0;256] } }
 
-    fn flush(&mut self) { self.lines.fill(NO_LINE); self.used.fill(0); self.tick=0; self.owing=0; self.last=None; self.flush=self.flush.wrapping_add(1).max(1); }
+    fn flush(&mut self) { self.last=None; self.flush=self.flush.wrapping_add(1).max(1); }
     /// Whether every texel of a texture of one level, as decoded last, is
     /// opaque.
     fn opaque(&mut self, texels: *const u8, count: usize) -> bool {
@@ -212,127 +197,6 @@ impl Textures {
         self.opaque = Some((self.serial,opaque));
         opaque
     }
-    /// Drops cached texture lines overlapping physical VRAM `[lo, hi)` so a
-    /// self-aliasing draw re-decodes freshly written target bytes.
-    fn invalidate_range(&mut self, lo: u32, hi: u32) {
-        self.last = None;
-        for (line, used) in self.lines.iter_mut().zip(&mut self.used) {
-            if *line != NO_LINE && *line & 0x3f80_0000 == 0x0400_0000 {
-                let off = *line & (vram::VRAM - 1);
-                if off < hi && off + 128 > lo { (*line, *used) = (NO_LINE, 0); }
-            }
-        }
-    }
-    /// Has the texture cache hold what a kept texture was read from, as if it
-    /// had been read again. Ordinary memory changes under a list only by a
-    /// transfer, so that much can wait: most lists flush the cache before.
-    fn touch(&mut self, sources: &[(u32,u32)], host: &Host) {
-        for &(address,len) in sources {
-            let source = (Self::place(address),len);
-            // Only its last read decides which lines stay.
-            if let Some(i) = self.owed[..self.owing].iter().position(|&owed| owed == source) {
-                self.owed.copy_within(i+1..self.owing,i);
-                self.owing -= 1;
-            } else if self.owing == OWED {
-                let first = self.staying(OWED).0;
-                self.owed.copy_within(first..,0);
-                self.owing -= first;
-                if first == 0 { self.settle(host); }
-            }
-            self.owed[self.owing] = source;
-            self.owing += 1;
-        }
-        if sources.iter().any(|s| s.0 < 0x0800_0000) { self.settle(host); }
-    }
-    /// Of a long row of reads only the last lines stay: 64, and two may share
-    /// one where one texture or level ends and the next starts. The first of
-    /// `owing` reads that leaves any, and how many lines of it to pass over.
-    fn staying(&self, owing: usize) -> (usize,u32) {
-        let mut first = owing;
-        let mut lines = 0;
-        while first > 0 && lines < 64+OWED as u32 {
-            first -= 1;
-            let (address,len) = self.owed[first];
-            lines += (address%128+len).div_ceil(128);
-        }
-        (first, lines.saturating_sub(64+OWED as u32))
-    }
-    /// Reads what the texture cache is behind with. To be called before the
-    /// cache is used and before the memory behind it may change.
-    fn settle(&mut self, host: &Host) {
-        let owing = core::mem::take(&mut self.owing);
-        if owing == 0 || self.settle_long(self.owed[owing-1], host) { return }
-        let (first, mut skip) = self.staying(owing);
-        for i in first..owing {
-            let (address,len) = self.owed[i];
-            let from = if skip == 0 { 0 } else { (skip*128-address%128).min(len) };
-            skip = 0;
-            let bytes = (host.read)(host.user,address+from,len-from);
-            if bytes.is_null() || from == len { continue }
-            let mut out = [0;128];
-            for part in unsafe { slice::from_raw_parts(bytes,(len-from) as usize) }.chunks(128).enumerate() {
-                self.cache_read(address+from+128*part.0 as u32,part.1,&mut out[..part.1.len()]);
-            }
-        }
-    }
-    /// The same after a read that leaves no line of any before it, and whether
-    /// this was one: the cache then holds its last 64 lines, all as memory is.
-    fn settle_long(&mut self, (address,len): (u32,u32), host: &Host) -> bool {
-        const LINES: u32 = 64;
-        if len < (LINES+1)*128 { return false }
-        let last = (address+len-1)&!127;
-        let first = last-(LINES-1)*128;
-        let bytes = (host.read)(host.user,first,address+len-first);
-        if bytes.is_null() { return false }
-        let bytes = unsafe { slice::from_raw_parts(bytes,(address+len-first) as usize) };
-        // What follows it in its last line may have been read before.
-        let mut end = self.lines.iter().position(|&line| line == last).map_or(TextureCacheLine::EMPTY, |slot| self.cache[slot]);
-        let (whole, rest) = bytes.split_at((last-first) as usize);
-        end.bytes[..rest.len()].copy_from_slice(rest);
-        end.valid |= !0u128>>(128-rest.len());
-        for (i, line) in whole.chunks_exact(128).enumerate() {
-            self.cache[i].bytes.copy_from_slice(line);
-            self.cache[i].valid = !0;
-        }
-        self.cache[LINES as usize-1] = end;
-        for i in 0..LINES { (self.lines[i as usize], self.used[i as usize]) = (first+i*128, i+1); }
-        self.tick = LINES;
-        true
-    }
-    /// These bytes of memory as the texture cache gives them: what a line
-    /// already holds of them, however old, and the rest from memory.
-    fn cache_read(&mut self,address:u32,bytes:&[u8],out:&mut [u8]) {
-        out.copy_from_slice(bytes);
-        let mut i=0;
-        while i<bytes.len() {
-            let a=address+i as u32;
-            let (base,from)=(a&!127,(a&127) as usize);
-            let n=(128-from).min(bytes.len()-i);
-            // The line for this address, or else the one unused for longest;
-            // an empty one has never been used.
-            let held=self.lines.iter().fold(false,|held,&line|held|(line==base));
-            let slot=if held { self.lines.iter().position(|&line|line==base) } else { None }.unwrap_or_else(|| {
-                let oldest=self.used.iter().fold(u32::MAX,|oldest,&used|oldest.min(used));
-                let slot=self.used.iter().position(|&used|used==oldest).unwrap_or(0);
-                self.lines[slot]=base;
-                self.cache[slot].valid=0;
-                slot
-            });
-            self.tick=self.tick.wrapping_add(1);
-            self.used[slot]=self.tick;
-            let line=&mut self.cache[slot];
-            let wanted=(!0u128>>(128-n))<<from;
-            let held=line.valid&wanted;
-            if held==0 { line.bytes[from..from+n].copy_from_slice(&bytes[i..i+n]); }
-            else if held==wanted { out[i..i+n].copy_from_slice(&line.bytes[from..from+n]); }
-            else { for j in 0..n {
-                if held>>(from+j)&1!=0 { out[i+j]=line.bytes[from+j]; } else { line.bytes[from+j]=bytes[i+j]; }
-            } }
-            line.valid|=wanted;
-            i+=n;
-        }
-    }
-
     fn load(&mut self, ge: &GeState, d: u32, mem: &mut impl PspMemory) -> i32 {
         let blocks = if d & 127 == 64 { 64 } else { d & 63 };
         if blocks == 0 { return 0; }
@@ -392,14 +256,14 @@ impl Textures {
             let fresh = entry.seen.0 == now.0 && (!in_vram || entry.seen.1 == now.1 && !sources.iter().any(|&(at,len)| vram.newer(at,len)));
             if !fresh {
                 // Every entry with this key was read from the same places.
-                if bytes.is_none() { bytes = Some(self.digest_of(sources, vram, host)); }
+                if bytes.is_none() { bytes = Some(Self::digest_of(sources, vram, host)); }
                 let entry = self.kept.entry(i);
                 if bytes != Some(Some(entry.bytes)) { continue }
                 entry.seen = now;
             }
             let entry = *self.kept.entry(i);
             if held(host.user, entry.serial) == 0 { break }
-            self.touch(&entry.sources.0[..entry.sources.1], host);
+            vram.texels.touch(&entry.sources.0[..entry.sources.1], host);
             (self.serial, self.declared, self.sizes, self.sources) = (entry.serial, entry.declared, entry.sizes, entry.sources);
             (self.keeps, self.indexed) = (true, entry.indexed);
             self.opaque = Some((entry.serial, entry.opaque));
@@ -436,34 +300,18 @@ impl Textures {
         let words = (entries.start>>half) as usize..((entries.end>>half) as usize).min(512);
         kept::digest_words(kept::EMPTY, &self.palette[words])
     }
-    /// Whether these bytes can be read in one go and are what a draw samples:
-    /// no buffer has newer ones, and the GE's texture cache no older ones.
-    fn plain(&self, address: u32, len: u32, vram: &Vram, host: &Host) -> bool {
-        let in_vram = address < 0x0800_0000;
-        if in_vram && (address&0x1f_ffff)+len > vram::VRAM || vram.layout(address).is_some() || vram.newer(address,len) { return false }
-        let (from,to) = (Self::place(address),Self::place(address)+len);
-        self.lines.iter().zip(&self.cache).all(|(&line,held)| {
-            if line == NO_LINE || line >= to || line+128 <= from { return true }
-            let (low,high) = (line.max(from),(line+128).min(to));
-            let bytes = (host.read)(host.user,low,high-low);
-            !bytes.is_null() && unsafe { slice::from_raw_parts(bytes,(high-low) as usize) }.iter().zip((low-line) as usize..)
-                .all(|(&byte,at)| held.valid>>at&1 == 0 || held.bytes[at] == byte)
-        })
-    }
-    /// Where the texture cache and guest memory have this address.
-    fn place(address: u32) -> u32 { if address < 0x0800_0000 { 0x0400_0000 | address&0x1f_ffff } else { address } }
-    fn digest_of(&mut self, sources: &[(u32,u32)], vram: &Vram, host: &Host) -> Option<kept::Digest> {
+    fn digest_of(sources: &[(u32,u32)], vram: &mut Vram, host: &Host) -> Option<kept::Digest> {
         // What the cache is behind with is as memory has it. Reading it can
         // only take away lines that are not.
-        let plain = |textures: &Self| sources.iter().all(|&(address,len)| textures.plain(address,len,vram,host));
-        if !plain(self) {
-            if self.owing == 0 { return None }
-            self.settle(host);
-            if !plain(self) { return None }
+        let plain = |vram: &Vram| sources.iter().all(|&(address,len)| vram.plain(address,len,host));
+        if !plain(vram) {
+            if vram.texels.owing == 0 { return None }
+            vram.texels.settle(host);
+            if !plain(vram) { return None }
         }
         let mut sums = kept::EMPTY;
         for &(address,len) in sources {
-            let bytes = (host.read)(host.user,Self::place(address),len);
+            let bytes = (host.read)(host.user,TextureCache::place(address),len);
             if bytes.is_null() { return None }
             sums = kept::digest(sums, unsafe { slice::from_raw_parts(bytes,len as usize) });
         }
@@ -589,13 +437,13 @@ impl Textures {
             unsafe{free(self.raw.cast())};self.raw=p;self.raw_capacity=len as usize;
         }
         let raw=unsafe{slice::from_raw_parts_mut(self.raw,len as usize)};
-        self.settle(host);
+        vram.texels.settle(host);
         vram.clean(host,address,len)?;
         let (sources, count) = &mut self.sources;
         if let Some(source) = sources.get_mut(*count) { *source = (address,len); *count += 1; }
         let in_vram=address<0x0800_0000;
         let layout=vram.layout(address);
-        if self.bytes.is_some() && !self.plain(address,len,vram,host) { self.bytes=None; }
+        if self.bytes.is_some() && !vram.plain(address,len,host) { self.bytes=None; }
         let mut done=0u32;
         while done<len {
             let at=if in_vram {0x0400_0000 | (address+done)&0x1f_ffff} else {address+done};
@@ -608,7 +456,7 @@ impl Textures {
             let src=(host.read)(host.user,at,part);
             if src.is_null() { return Err(-3); }
             let original=unsafe{slice::from_raw_parts(src,part as usize)};
-            self.cache_read(at,original,&mut raw[done as usize..(done+part) as usize]);
+            vram.texels.read(at,original,&mut raw[done as usize..(done+part) as usize]);
             done+=part;
         }
         self.bytes=self.bytes.map(|sums| kept::digest(sums,raw));
@@ -1476,7 +1324,7 @@ impl Visitor<'_> {
         } else if opcode==0xf7 {
             self.vertex_register(c.0, ge, mem).err().unwrap_or(0)
         } else if opcode==0xcb {
-            self.textures.flush(); 0
+            self.textures.flush(); self.vram.texels.flush(); 0
         } else if opcode == op::TRANSFER_START {
             self.transfer(c.data(), ge).err().unwrap_or(0)
         } else if opcode == 0x07 {
@@ -1711,7 +1559,7 @@ impl Visitor<'_> {
         Ok(())
     }
     fn transfer(&mut self, mode: u32, ge: &GeState) -> Result<(), i32> {
-        self.textures.settle(&self.host);
+        self.vram.texels.settle(&self.host);
         self.textures.last = None;
         // Only what it writes changes: video memory, or else anything.
         if physical((ge.used(0xb4) & !15) | (ge.used(0xb5) & 0xff0000) << 8) < 0x0800_0000 { self.vram.note_written(); }
@@ -2538,8 +2386,9 @@ impl Visitor<'_> {
         // triangles that need nothing of their own.
         let mut submit = |v: &[Vertex], rs: &[f32], order: &[u16], sprite: Option<([[f32;4];6],f32)>| -> Result<(), i32> {
             if let Some((lo, hi)) = invalidate_next.take() {
-                textures.settle(&host);
-                textures.invalidate_range(lo, hi);
+                vram.texels.settle(&host);
+                vram.texels.invalidate_range(lo, hi);
+                textures.last = None;
                 texture_dirty.set(true);
             }
             let reach = gesimd::reach(v.iter().map(|v| [v.x,v.y]));
@@ -4745,7 +4594,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, reach: f32::MAX, texture_dirty: true };
     let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
     // Once this returns, the game may change its memory.
-    visitor.textures.settle(&visitor.host);
+    visitor.vram.texels.settle(&visitor.host);
     ge.on_screen = visitor.on_screen;
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }
     match result {
@@ -5032,12 +4881,12 @@ mod tests {
             places.push((at,len));
             at += len.next_multiple_of(128);
         }
-        let held = |textures: &Textures| {
-            let mut lines: Vec<_> = (0..64).filter(|&i| textures.lines[i] != NO_LINE).map(|i| (textures.used[i], textures.lines[i], textures.cache[i])).collect();
+        let held = |textures: &TextureCache| {
+            let mut lines: Vec<_> = (0..64).filter(|&i| textures.lines[i] != texels::NO_LINE).map(|i| (textures.used[i], textures.lines[i], textures.cache[i])).collect();
             lines.sort_by_key(|line| line.0);
             lines.iter().map(|&(_, at, line)| (at, line.valid, (0..128).map(|i| if line.valid>>i&1 != 0 { line.bytes[i] } else { 0 }).collect::<Vec<_>>())).collect::<Vec<_>>()
         };
-        let (mut late, mut early) = (Box::new(Textures::new()), Box::new(Textures::new()));
+        let (mut late, mut early) = (Box::new(TextureCache::new()), Box::new(TextureCache::new()));
         for round in 0..2000 {
             if next(10) == 0 { late.flush(); early.flush(); }
             let few = 1 + next(places.len() as u32) as usize;
@@ -5045,7 +4894,7 @@ mod tests {
                 let (address,len) = places[next(few as u32) as usize];
                 late.touch(&[(address,len)], &host);
                 let mut out = vec![0;len as usize];
-                early.cache_read(address, unsafe { slice::from_raw_parts(Sampler::read(user,address,len),len as usize) }, &mut out);
+                early.read(address, unsafe { slice::from_raw_parts(Sampler::read(user,address,len),len as usize) }, &mut out);
             }
             late.settle(&host);
             assert!(held(&late) == held(&early), "round {round}");
@@ -5740,7 +5589,7 @@ mod tests {
         let mut lines: Vec<Line> = Vec::new();
         let (mut memory, mut tick, mut seed) = (vec![0u8; 0x8000], 0, 1u32);
         let mut next = |n: u32| { seed ^= seed<<13; seed ^= seed>>17; seed ^= seed<<5; seed%n };
-        let mut textures = Textures::new();
+        let mut textures = TextureCache::new();
         let mut stale = 0;
         for round in 0..4000 {
             if round%500 == 499 { textures.flush(); lines.clear(); }
@@ -5749,7 +5598,7 @@ mod tests {
             let n = 1 + if round%7 == 0 { next(0x8000-from) } else { next(600) };
             let bytes = &memory[from as usize..(from+n) as usize];
             let mut out = vec![0; n as usize];
-            textures.cache_read(0x0800_0000+from, bytes, &mut out);
+            textures.read(0x0800_0000+from, bytes, &mut out);
             for (i, &byte) in bytes.iter().enumerate() {
                 let a = 0x0800_0000 + from + i as u32;
                 let slot = lines.iter().position(|l| l.address == a&!127).unwrap_or_else(|| {
@@ -6845,16 +6694,16 @@ mod tests {
 
     #[test]
     fn texture_cache_keeps_read_blocks_until_texflush() {
-        let mut cache=Textures::new();
+        let mut cache=TextureCache::new();
         let first=[1u8;256]; let second=[2u8;256]; let mut out=[0u8;256];
-        cache.cache_read(0x0400_1000,&first,&mut out);
+        cache.read(0x0400_1000,&first,&mut out);
         assert_eq!(out,first);
-        cache.cache_read(0x0400_1000,&second,&mut out);
+        cache.read(0x0400_1000,&second,&mut out);
         assert_eq!(out,first);
         cache.flush();
-        cache.cache_read(0x0400_1000,&second,&mut out);
+        cache.read(0x0400_1000,&second,&mut out);
         assert_eq!(out,second);
-        cache.cache_read(0x0400_1080,&first,&mut out);
+        cache.read(0x0400_1080,&first,&mut out);
         assert_eq!(&out[..128],&second[128..]);
         assert_eq!(&out[128..],&first[128..]);
     }
