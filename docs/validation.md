@@ -1,5 +1,49 @@
 # Validation
 
+## Kept textures that stay (against `8d23714`)
+
+Measured on a PC, 22 December 2026. **Not run on a Vita yet.** `src/room.rs` decides which kept textures make room,
+and checking that one is unchanged reads less.
+
+The input is 1,167 recordings of `hrydgard/ppsspp-framedumps`. Each was replayed as the same frame several times in a
+row, with 6 MiB for kept textures and 16 MiB for buffers as in the fork, through the real front end and `gxm.c` over a
+GXM that draws nothing. 1,101 of them run to their end; the other 66 stop at the same error before and after.
+
+| Fourth frame, all 1,101 together | Before | After |
+|---|---:|---:|
+| Textures decoded again | 26,589 | 11,534 |
+| Texels uploaded, MiB | 5,285 | 5,060 |
+| Waits for the GPU | 35,648 | 35,678 |
+| Scenes | 28,648 | 28,678 |
+
+- 106 recordings decode fewer textures and 6 decode more: five by 2 to 4, OutRun 2006 `13012 _0001` by 9 (164 to 173).
+  The two GTA Liberty City Stories frames of `15149` go from 1,526 and 1,520 to none. Gran Turismo stays above 900: it
+  needs 12 to 22 MiB.
+- 23 recordings end more scenes early to make room, 30 in all.
+- **Same texels:** the texels of every texture bound, in order, are the same in all 1,167 recordings over three frames,
+  and none is overwritten before its scene is finished. For this both revisions were built to clear the space beside
+  narrower mip levels, which no draw samples. A repeated frame does not change its textures; the host tests do.
+- **Instructions on x86-64** (callgrind), four frames: 0.90 of before as geometric mean over 29 recordings, every
+  fortieth. Rockman Dash takes half; none takes more. Those with the largest gain hold thousands of pauses in their
+  list, which the recording format adds, so a game gains less there. Over 18 recordings picked because their number of
+  decodes changed: 0.86, from 0.70 to 0.99.
+- **ARM instructions** of one frame (Vita target under `qemu-arm`), in thousands:
+
+| Recording | Before | After |
+|---|---:|---:|
+| `14861 ULES00718` | 99,531 | 63,571 |
+| `16131 ULUS10446` | 88,238 | 63,012 |
+| Ridge Racer `ULUS10001` | 108,514 | 94,178 |
+| `17213 ULJM05287` | 1,507 | 1,402 |
+| Hot Pixel `15826` | 2,846 | 2,788 |
+| `15232 ULJM05252` | 13,308 | 13,175 |
+| Ghost in the Shell `12519` | 19,108 | 18,989 |
+
+- **Built-in suite:** 310/310 in Vita3K 4691 on Linux with llvmpipe. The corpus was not drawn there again.
+- **Host:** 102 GE tests pass, and the Python tests.
+- The front end's table of known textures takes 139 KiB instead of 70.
+- `gecheck.vpk` SHA-256: `e2e0f81e1e3611a1112b76cdc9b4fd0e944c0af752553ca87e44c4d37dd1b33e`.
+
 ## Compatibility fixes on `d9167b7`
 
 Tested in Vita3K 4691 on Linux with llvmpipe, a software Vulkan driver, on 22 December 2026, and at `c178bab`

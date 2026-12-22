@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "room.h"
 #include "surfaces.h"
 #include "shader_bytes.h"
 #include <math.h>
@@ -27,10 +28,9 @@ static const struct { const char *name; float value[4]; } blend_state[] = {
     {"uWrite", {1,1,1,0}}, {"uStencilTest", {-1,256,1,0}}, {"uStencilWrite", {0}},
 };
 static const unsigned fast_pixel_index[11] = {0, 1, 19, 20, 21, 22, 23, 27, 28, 25, 26};
-/* A texture kept from one frame to the next: where it lies, how much room it
- * takes, and the last scene that samples it. */
-typedef struct { uint32_t serial, at, size, used; } Texture;
-enum { TEXTURES = 256, PALETTE_BYTES = 256*4, FRAGMENTS = 20 };
+/* A texture kept from one frame to the next. */
+typedef GeHeld Texture;
+enum { PALETTE_BYTES = 256*4, FRAGMENTS = 20 };
 struct GeGxm {
     SceGxmContext *ctx;
     SceGxmShaderPatcher *patch;
@@ -57,9 +57,8 @@ struct GeGxm {
     const uint8_t *last_texture;
     uint32_t last_serial;
     float last_size_w, last_size_h, inv_size_w, inv_size_h;
-    /* The kept textures, the oldest first, in a ring over their memory: the
-     * oldest makes room for a new one. */
-    struct { uint8_t *memory; uint32_t bytes, end; unsigned first, count, last; Texture of[TEXTURES]; } kept;
+    /* The kept textures. */
+    struct { uint8_t *memory; uint32_t bytes; GeRoom *room; } kept;
     Surfaces surfaces;
     /* What pixels leave through: they are drawn into this surface, which
      * nothing samples, and then copied to memory the CPU reads. Copying a
@@ -267,40 +266,18 @@ static inline int arena_alloc(GeGxm *g, uint32_t size, uint32_t align, uint32_t 
     }
 }
 
-static Texture *kept_texture(GeGxm *g, uint32_t serial) {
-    if (g->kept.last < g->kept.count) {
-        Texture *t = &g->kept.of[(g->kept.first + g->kept.last) % TEXTURES];
-        if (t->serial == serial) return t;
-    }
-    for (unsigned i = g->kept.count; i-- > 0;) {
-        Texture *t = &g->kept.of[(g->kept.first + i) % TEXTURES];
-        if (t->serial == serial) { g->kept.last = i; return t; }
-    }
-    return NULL;
-}
-/* Where `size` bytes fit beside the textures that are there, or -1. */
-static int64_t kept_room(GeGxm *g, uint32_t size) {
-    if (!g->kept.count) return 0;
-    if (g->kept.count == TEXTURES) return -1;
-    uint32_t oldest = g->kept.of[g->kept.first].at, end = g->kept.end;
-    /* Where the two meet, the memory is full. */
-    if (end <= oldest) return oldest - end >= size ? (int64_t)end : -1;
-    if (g->kept.bytes - end >= size) return end;
-    return oldest >= size ? 0 : -1;
-}
 static int split(GeGxm *g);
 /* The texture of this draw, put with the others if it is new. May end the
  * open scene, where it samples the one that makes room. */
 static int keep(GeGxm *g, const GeRaster *r, Texture **out) {
-    Texture *t = kept_texture(g, r->texture_serial);
+    Texture *t = ge_room_find(g->kept.room, r->texture_serial);
     if (!t) {
         uint32_t texel = r->palette ? 1 : 4, width = r->texture_width, pitch = width < 8 ? 8 : width;
         uint32_t before = r->palette ? PALETTE_BYTES : 0;
         uint32_t size = (before + pitch*r->texture_height*texel + 63u) & ~63u;
-        if (size > g->kept.bytes) return -6;
-        int64_t at;
-        while ((at = kept_room(g, size)) < 0) {
-            uint32_t used = g->kept.of[g->kept.first].used;
+        int taken;
+        while ((taken = ge_room_take(g->kept.room, r->texture_serial, size, *g->completion, &t)) > 0) {
+            uint32_t used = t->used;
             if (!fence_done(*g->completion, used)) {
                 /* The open scene's own number is the next one. */
                 int rc = g->open && used == g->sequence + 1 ? split(g) : 0;
@@ -310,18 +287,13 @@ static int keep(GeGxm *g, const GeRaster *r, Texture **out) {
                 if (g->clock) g->work.wait_us += g->clock() - from;
                 if (rc) return rc;
             }
-            g->kept.first = (g->kept.first + 1) % TEXTURES;
-            --g->kept.count;
         }
-        uint8_t *to = g->kept.memory + at;
+        if (taken) return taken;
+        uint8_t *to = g->kept.memory + t->at;
         if (before) memcpy(to, r->palette, before);
         to += before;
         if (pitch == width) memcpy(to, r->texture, pitch*r->texture_height*texel);
         else for (unsigned y = 0; y < r->texture_height; ++y) memcpy(to + y*pitch*texel, r->texture + y*width*texel, width*texel);
-        g->kept.end = (uint32_t)at + size;
-        g->kept.last = g->kept.count;
-        t = &g->kept.of[(g->kept.first + g->kept.count++) % TEXTURES];
-        *t = (Texture){.serial = r->texture_serial, .at = (uint32_t)at, .size = size};
         g->work.texture_bytes += size;
         ++g->work.textures;
     }
@@ -336,6 +308,7 @@ void ge_gxm_destroy(GeGxm *g) {
     for (unsigned i = 0; i < sizeof(g->vs)/sizeof(g->vs[0]); ++i)
         if (g->vs[i]) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->vs[i]);
     surfaces_destroy(&g->surfaces);
+    ge_room_destroy(g->kept.room);
     while (g->registered) sceGxmShaderPatcherUnregisterProgram(g->patch, g->ids[--g->registered]);
     free(g);
 }
@@ -374,6 +347,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
      * them: a console refuses to end the scene with any other address. */
     g->completion = sceGxmGetNotificationRegion();
     if (!g->completion) { rc = -5; goto fail; }
+    if (g->kept.memory && !(g->kept.room = ge_room_create(g->kept.bytes, GE_KEPT_BYTES + PALETTE_BYTES))) { rc = -6; goto fail; }
     rc = sceGxmColorSurfaceInit(&g->copy, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
         SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, GE_GXM_READBACK_STRIDE,
         GE_GXM_READBACK_ROWS, GE_GXM_READBACK_STRIDE, memory->buffers);
@@ -748,7 +722,7 @@ void ge_gxm_set_notification(GeGxm *g, volatile uint32_t *slot) {
     g->completion = slot;
     g->sequence = 0;
     *g->completion = 0;
-    for (unsigned i = 0; i < TEXTURES; ++i) g->kept.of[i].used = 0;
+    if (g->kept.room) ge_room_idle(g->kept.room);
     recycle(g);
 }
 
@@ -1113,6 +1087,7 @@ int ge_gxm_begin(GeGxm *g, unsigned s) {
         if (g->completion) arena_release(g, *g->completion);
     }
     g->scale = g->surfaces.scale = s;
+    if (g->kept.room) ge_room_frame(g->kept.room);
     memset(&g->work, 0, sizeof g->work);
     memset(&g->first, 0, sizeof g->first);
     return rc;
@@ -1171,7 +1146,7 @@ static int depth_rows(void *p, const GeSurface *of, uint32_t rows, const uint32_
     return rc < 0 ? rc : rc ? 0 : (int)(height < rows ? height : rows);
 }
 static int texture_held(void *p, uint32_t serial) {
-    return kept_texture(((Submission *)p)->g, serial) != NULL;
+    return ge_room_find(((Submission *)p)->g->kept.room, serial) != NULL;
 }
 static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL};
 static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held};

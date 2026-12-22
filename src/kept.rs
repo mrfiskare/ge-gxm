@@ -47,21 +47,29 @@ pub(crate) struct Entry {
     pub seen: (u32,u32),
 }
 
-const COUNT: usize = 256;
+/// How many textures are known: a frame of a large scene has a few hundred.
+pub(crate) const COUNT: usize = 512;
 pub(crate) struct Kept {
     entries: *mut Entry,
     /// `Key::short` of each entry, 0 for none, and when it was last used.
     short: [u32;COUNT],
     used: [u32;COUNT],
     tick: u32,
+    /// The tick when guest memory last may have changed and the time before.
+    frames: [u32;2],
+    /// Which entry goes next where all are in use.
+    turn: usize,
     /// Counts the times guest memory may have changed.
     pub now: u32,
     /// What the caller last named its memory (`ge_memory`), 0 for nothing.
     pub memory: u32,
 }
 impl Kept {
-    pub(crate) const fn new() -> Self { Self { entries: core::ptr::null_mut(), short: [0;COUNT], used: [0;COUNT], tick: 0, now: 1, memory: 0 } }
-    pub(crate) fn changed(&mut self) { self.now = self.now.wrapping_add(1); }
+    pub(crate) const fn new() -> Self { Self { entries: core::ptr::null_mut(), short: [0;COUNT], used: [0;COUNT], tick: 0, frames: [0;2], turn: 0, now: 1, memory: 0 } }
+    pub(crate) fn changed(&mut self) {
+        self.now = self.now.wrapping_add(1);
+        self.frames = [self.frames[1], self.tick];
+    }
     /// The first entry from `from` on for this key: where it is.
     pub(crate) fn next(&self, key: &Key, from: usize) -> Option<usize> {
         let short = key.short();
@@ -74,6 +82,8 @@ impl Kept {
         unsafe { &mut *self.entries.add(at) }
     }
     /// In place of the one for the same bytes, or the one unused for longest.
+    /// Where that one was used only a frame ago, there are more than can be
+    /// kept, and all taking turns would keep none: then only a quarter do.
     pub(crate) fn insert(&mut self, entry: Entry) {
         if self.entries.is_null() {
             self.entries = unsafe { malloc(COUNT*core::mem::size_of::<Entry>()) }.cast();
@@ -84,7 +94,13 @@ impl Kept {
             if unsafe { (*self.entries.add(i)).bytes == entry.bytes } { break }
             same = self.next(&entry.key, i+1);
         }
-        let at = same.unwrap_or_else(|| (0..COUNT).max_by_key(|&i| if self.short[i] == 0 { u32::MAX } else { self.tick.wrapping_sub(self.used[i]) }).unwrap_or(0));
+        let at = same.unwrap_or_else(|| {
+            let age = |i: usize| if self.short[i] == 0 { u32::MAX } else { self.tick.wrapping_sub(self.used[i]) };
+            let oldest = (0..COUNT).max_by_key(|&i| age(i)).unwrap_or(0);
+            if age(oldest) >= self.tick.wrapping_sub(self.frames[0]) { return oldest }
+            self.turn = (self.turn+1)%(COUNT/4);
+            self.turn
+        });
         self.short[at] = entry.key.short();
         self.tick = self.tick.wrapping_add(1);
         self.used[at] = self.tick;
