@@ -20,7 +20,20 @@ CPU submit includes the front end.
 | `grid16` | exact | 7.7 | 9.2 | 90.3 | 99.8 |
 | `grid16` | quick | 4.5 | 4.9 | 8.3 | 13.3 |
 
-These are synthetic scenes. No game frame has been timed with it yet.
+These are synthetic scenes. Seven recorded game frames were replayed on the same Vita that day at 960x544, before the
+sprite fix in `157be14`. The times are for replaying a whole recording, in ms, so they are not frame rates:
+
+| Recording | GPU wait, exact | GPU wait, quick | CPU, exact | CPU, quick |
+|---|---:|---:|---:|---:|
+| God Eater | 1,994 | 89 | 429 | 385 |
+| Dante's Inferno | 24,660 | 8,478 | 4,950 | 2,424 |
+| God of War | 6,740 | 1,340 | 2,394 | 1,682 |
+| Jak and Daxter | 3,575 | 543 | 4,246 | 3,235 |
+| GTA | 2,916 | 113 | 4,430 | 1,895 |
+| SOCOM | 1,990 | 91 | 1,254 | 1,092 |
+| ATV Offroad | 2,943 | 85 | 1,871 | 1,352 |
+
+No quick program was refused in 21 replays, and the exact pictures were those of Vita3K in all seven.
 
 In Vita3K 4691, on `c704535` with this mode:
 
@@ -31,8 +44,12 @@ In Vita3K 4691, on `c704535` with this mode:
 
 Known differences:
 
-- A buffer that was drawn and is sampled with a linear filter glows too much (God Eater, Dante's Inferno, God of War).
-  The suite case of the same kind passes on a Vita and fails in Vita3K, so this may not be there on a console.
+- Blur passes glow too much, on a Vita as in Vita3K. The GE rounds each half of a blend down and the GPU rounds to the
+  nearest, which adds up over the passes. On the Vita the average is 31 of 255 levels too bright in God Eater, 26 in
+  Dante's Inferno and 5 in God of War.
+- SOCOM showed thin lines on a Vita at 480x272, where a point sample falls on the edge of a texel. Vita3K does not show
+  them. `157be14` removes SOCOM's wrong colours at 960x544 in Vita3K (472 of 510 blocks differed, now none); the lines
+  have not been looked at on a Vita since.
 - Mip levels are GXM's choice: the ground of ATV Offroad is closer in two recordings and too blurred in two.
 - 16-bit buffers are not rounded or dithered, and what is blended many times adds up to another shade.
 - Levels that are not each half the size of the one before, and textures that are not kept, use the largest level.
