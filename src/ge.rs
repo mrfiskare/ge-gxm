@@ -663,8 +663,9 @@ fn put_in_order(order: &mut [u16], owners: &mut [u16], named: &mut usize, at: co
 struct Whole<'a> { vertices: &'a [u8], triangles: &'a [u16], at: [f32; 4] }
 /// How far the room for the parts of some PRIMs is used: the bytes of indices,
 /// the triangles, the addresses of the vertices to read next, which place
-/// among the vertices the first of those takes, and which part it is for.
-struct Packing { indices: u32, triangles: u32, start: u32, end: u32, at: u32, first: usize }
+/// among the vertices the first of those takes, which part it is for, and how
+/// many they are.
+struct Packing { indices: u32, triangles: u32, start: u32, end: u32, at: u32, first: usize, noted: u32 }
 impl Packing {
     const VERTICES: u32 = 128 << 10;
     const INDICES: u32 = 32 << 10;
@@ -1801,6 +1802,17 @@ impl Visitor<'_> {
         true
     }
 
+    /// Whether this PRIM could be added to those that wait.
+    pub(crate) fn joins(&mut self, c: Command, ge: &GeState) -> bool {
+        let (prim, count, at) = (c.data() >> 16 & 7, c.data() & 65535, self.scratch.waiting);
+        if at == 0 || at == mesh::Piece::MOST || !matches!(prim, 3..=5) || count < 3 { return false }
+        self.scratch.pieces[at] = mesh::Piece { prim, count, vertices: ge.vertex_address, indices: ge.index_address };
+        self.scratch.waiting += 1;
+        self.scratch.word = c.0;
+        self.kept.previous_prim = prim;
+        true
+    }
+
     /// Whether PRIMs wait that this command may not run before.
     fn holds_up(&self, c: Command, ge: &GeState) -> bool {
         self.scratch.waiting != 0 && match c.opcode() {
@@ -1858,7 +1870,7 @@ impl Visitor<'_> {
         let (mut i, mut from) = (0, 0);
         while i < count {
             let mut n = 0;
-            let mut packing = Packing { indices: 0, triangles: 0, start: 0, end: 0, at: 0, first: 0 };
+            let mut packing = Packing { indices: 0, triangles: 0, start: 0, end: 0, at: 0, first: 0, noted: 0 };
             while i < count && n < self.scratch.parts.len() {
                 let piece = self.scratch.pieces[i];
                 let (part, triangles) = piece.part(from, index_size, stride);
@@ -1920,14 +1932,18 @@ impl Visitor<'_> {
         let size = vertices*stride;
         let Some(address) = low.checked_mul(stride).and_then(|at| piece.vertices.checked_add(at)) else { return Ok(part) };
         let address = physical(address);
-        let next = address >= packing.start && address <= packing.end && (address - packing.start) % stride == 0;
-        if !next {
-            self.close(n, packing, stride)?;
-            (packing.start, packing.end, packing.first) = (address, address, n);
-        }
-        part.first = packing.at + (address - packing.start)/stride;
+        // (The console has no division: nearly all start where the last ended.)
+        let after = if address == packing.end { packing.noted }
+            else if address >= packing.start && address < packing.end && (address - packing.start) % stride == 0 { (address - packing.start)/stride }
+            else {
+                self.close(n, packing, stride)?;
+                (packing.start, packing.end, packing.first, packing.noted) = (address, address, n, 0);
+                0
+            };
+        part.first = packing.at + after;
         (part.low, part.vertices) = (low, vertices);
         packing.end = packing.end.max(address + size);
+        packing.noted = packing.noted.max(after + vertices);
         packing.triangles += triangles;
         Ok(part)
     }
@@ -1941,14 +1957,14 @@ impl Visitor<'_> {
         if p.is_null() {
             // Each of them by itself then, the way that says which one it is.
             for part in &mut self.scratch.parts[packing.first..n] { part.vertices = 0; }
-            (packing.start, packing.end) = (0, 0);
+            (packing.start, packing.end, packing.noted) = (0, 0, 0);
             return Ok(())
         }
         let Some(room) = self.scratch.packed.room(Packing::ROOM) else { return Err(-6) };
         let at = (packing.at*stride) as usize;
         unsafe { room[at..][..size as usize].as_mut_ptr().copy_from_nonoverlapping(p, size as usize); }
-        packing.at += size/stride;
-        (packing.start, packing.end) = (0, 0);
+        packing.at += packing.noted;
+        (packing.start, packing.end, packing.noted) = (0, 0, 0);
         Ok(())
     }
 
@@ -1957,12 +1973,25 @@ impl Visitor<'_> {
         let (f, layout) = (ge.vertex_format(), ge.vertex_layout());
         let Some(packed) = self.scratch.packed.room(Packing::ROOM) else { return };
         let parts = &mut self.scratch.parts[..n];
+        let around = |first: u32, n: u32| {
+            let at = &packed[first as usize*stride..];
+            let n = n as usize;
+            let bounds = mesh::Bounds::of(f, at[layout.position_offset as usize..].as_ptr(), stride, n);
+            if !f.has_weights() { bounds } else { bounds.and_then(|b| b.skinned(f, &ge.matrices.bones, at.as_ptr(), stride, n)) }
+        };
+        // Mostly all of them are on the screen: then one look is enough.
+        if parts.iter().all(|part| part.vertices != 0) {
+            let (first, last) = parts.iter().fold((u32::MAX, 0), |(first, last), part| (first.min(part.first), last.max(part.first + part.vertices)));
+            if let Some(bounds) = around(first, last - first) {
+                let all = view.verdict(&bounds);
+                if all != mesh::Verdict::Unsure {
+                    for part in parts { part.verdict = all; }
+                    return
+                }
+            }
+        }
         for part in parts.iter_mut().filter(|part| part.vertices != 0) {
-            let at = &packed[part.first as usize*stride..];
-            let (n, position) = (part.vertices as usize, layout.position_offset as usize);
-            let bounds = mesh::Bounds::of(f, at[position..].as_ptr(), stride, n);
-            let bounds = if !f.has_weights() { bounds } else { bounds.and_then(|b| b.skinned(f, &ge.matrices.bones, at.as_ptr(), stride, n)) };
-            match bounds { Some(b) => part.bounds = b, None => part.vertices = 0 }
+            match around(part.first, part.vertices) { Some(b) => part.bounds = b, None => part.vertices = 0 }
         }
         // Small ones that lie together are asked for at once.
         let mut from = 0;
