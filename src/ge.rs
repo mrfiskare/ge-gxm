@@ -1035,11 +1035,16 @@ impl Side {
     }
 }
 
+const NO_TILE: [(*const u8, usize); 2] = [(core::ptr::null(), 0); 2];
+
 struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, host: Host, vram: &'a mut Vram, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
     kept: &'a mut Kept, carried: &'a mut Carried,
     scratch: &'a mut Scratch, derived: &'a mut Derived,
     /// Whether the normals drawn now are a patch's own.
     generated_normals: bool,
+    /// The vertices and the indices of the curve's tile being drawn, and how
+    /// many bytes they are.
+    tile: [(*const u8, usize); 2],
     on_screen: bool,
     /// The rightmost place a corner of the primitive under way was at.
     reach: f32,
@@ -1553,13 +1558,20 @@ impl Visitor<'_> {
                 }
             }
             let mut view = patch::CurveMemory { inner:mem, vertices:&vertices,indices:&indices };
-            // (Not `primitive`: these vertices are only there while they are drawn.)
             if ge.used(0x37)==2 {
                 state.set_register(Command(0x12000000|(format & !0x1800)));
                 self.draw(n as u32,&state,&mut view,None)?;
             } else {
                 let kind=if ge.used(0x37)==1 {1} else {3};
-                self.draw(kind<<16|elements as u32,&state,&mut view,None)?;
+                let data=kind<<16|elements as u32;
+                if self.waits(data,&state) {
+                    // Drawn at once: these vertices are only there while they are.
+                    let bytes=|words: &[u32]| (words.as_ptr().cast::<u8>(),4*words.len());
+                    self.tile=[bytes(view.vertices),bytes(view.indices)];
+                    let code=self.draw_waiting(&mut state,&mut view);
+                    self.tile=NO_TILE;
+                    if code!=0 { return Err(code) }
+                } else { self.draw(data,&state,&mut view,None)?; }
             }
         }
         self.generated_normals = false;
@@ -1872,6 +1884,16 @@ impl Visitor<'_> {
         Ok(())
     }
 
+    /// Guest memory, or the tile of a curve that is being drawn.
+    fn look(&self, address: u32, bytes: u32) -> *const u8 {
+        for ((words, size), base) in self.tile.into_iter().zip([patch::VERTEX_BASE, patch::INDEX_BASE]) {
+            if let Some(at) = address.checked_sub(base) {
+                if at as usize + bytes as usize <= size { return unsafe { words.add(at as usize) } }
+            }
+        }
+        (self.read)(self.user, address, bytes)
+    }
+
     /// Reads a part's indices and notes its vertices, which `close` reads with
     /// those of the parts that lie next to them.
     fn gather(&mut self, n: usize, piece: &mesh::Piece, triangles: u32, index_size: u32, stride: u32, packing: &mut Packing) -> Result<mesh::Part, i32> {
@@ -1881,7 +1903,7 @@ impl Visitor<'_> {
         if index_size != 0 {
             let bytes = piece.count*index_size;
             self.vram.clean(&self.host, piece.indices, bytes)?;
-            let p = (self.read)(self.user, physical(piece.indices), bytes);
+            let p = self.look(physical(piece.indices), bytes);
             let Some(room) = self.scratch.packed_indices.room(Packing::INDICES as usize) else { return Err(-6) };
             if p.is_null() { return Ok(part) }
             part.indices = packing.indices;
@@ -1915,7 +1937,7 @@ impl Visitor<'_> {
         let size = packing.end - packing.start;
         if size == 0 { return Ok(()) }
         self.vram.clean(&self.host, packing.start, size)?;
-        let p = (self.read)(self.user, packing.start, size);
+        let p = self.look(packing.start, size);
         if p.is_null() {
             // Each of them by itself then, the way that says which one it is.
             for part in &mut self.scratch.parts[packing.first..n] { part.vertices = 0; }
@@ -2389,7 +2411,7 @@ impl Visitor<'_> {
                     combined: &derived.combined, scale: vp_scale, centre: vp_center, off: vp_off,
                     uv_scale, uv_off, material: mat_color, fog: fog.then_some((&derived.view_world, fog_end, fog_slope)),
                     lights: lighting, lit: lit_enabled, texgen, source: texgen_src, projective, which: [first, second],
-                    texcoord: self.carried.texcoord, normal: self.carried.normal, zero_normal: self.carried.zero_normal,
+                    texcoord: self.carried.texcoord, normal: self.carried.normal, zero_normal: if self.generated_normals { 0.0 } else { self.carried.zero_normal },
                     cull: if cull_enabled { 1 + cull_ccw as u32 } else { 0 } }, &mut self.scratch.uniforms) };
             raster.mesh = &mesh;
         }
@@ -2618,15 +2640,21 @@ impl Visitor<'_> {
                 return Ok(());
             }
             if !generic && !textured && !read && prim>=3 && prim<=5 && (fog || shade_smooth) {
-                for tri in v.chunks_exact(3) {
-                    if !fog && tri[0].rgba==tri[1].rgba && tri[0].rgba==tri[2].rgba {
+                // Those of one colour go together, any other has planes of its own.
+                let even = |t: &[Vertex]| !fog && t[0].rgba==t[1].rgba && t[0].rgba==t[2].rgba;
+                let mut rest = v;
+                while rest.len() >= 3 {
+                    let n = 3*rest.chunks_exact(3).take_while(|t| even(t)).count().max(1);
+                    let (these, others) = rest.split_at(n);
+                    rest = others;
+                    if even(these) {
                         raster.shader=0;
                     } else {
-                        let Some(p)=color_planes([tri[0],tri[1],tri[2]],fog) else { continue };
+                        let Some(p)=color_planes([these[0],these[1],these[2]],fog) else { continue };
                         raster.planes=p;
                         raster.shader=2;
                     }
-                    let code=(self.draw)(self.user, tri.as_ptr(), 3, core::ptr::null(), 0, &raster);
+                    let code=(self.draw)(self.user, these.as_ptr(), n as u32, core::ptr::null(), 0, &raster);
                     if code!=0 { return Err(if code<0 {code} else {-5}); }
                 }
                 return Ok(());
@@ -4610,7 +4638,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     if ge.textures.kept.memory == 0 { ge.textures.kept.changed(); }
     let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
-    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, reach: f32::MAX, texture_dirty: true };
+    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, tile: NO_TILE, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, reach: f32::MAX, texture_dirty: true };
     let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
     // Once this returns, the game may change its memory.
     visitor.vram.texels.settle(&visitor.host);

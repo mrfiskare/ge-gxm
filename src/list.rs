@@ -102,6 +102,7 @@ impl List {
             let command = Command(word);
             let data = command.data();
             let mut next = pc.wrapping_add(4);
+            if visitor.holds_up(command, ge) && visitor.draw_waiting(ge, mem) != 0 { return Walked::Failed }
             // Nine in ten commands set a register and do nothing else.
             if ONLY_A_REGISTER[command.opcode() as usize] {
                 ge.set_plain_register(command);
@@ -110,7 +111,6 @@ impl List {
                 continue
             }
             let mut end = None;
-            if visitor.holds_up(command, ge) && visitor.draw_waiting(ge, mem) != 0 { return Walked::Failed }
             match command.opcode() {
                 op::JUMP => {
                     let target = ge.relative_address(data & !3);
