@@ -772,13 +772,13 @@ int ge_gxm_present_surface(GeGxm *g, uint32_t display_address,
     *data = NULL; *width = 0; *height = 0; *stride = 0;
     Color *color = display_address ? surfaces_color_by_address(&g->surfaces, display_address) : NULL;
     if (!color && g->first.stride) color = surfaces_color(&g->surfaces, &g->first);
-    if (!color) return -25;
+    if (!color) return -24;
     uint32_t w = color->is.width * g->scale;
     uint32_t h = color->is.height * g->scale;
     uint32_t s = color->is.stride * g->scale;
     if (w > 960) w = 960;
     if (h > 544) h = 544;
-    if (!w || !h || s < w) return -25;
+    if (!w || !h || s < w) return -24;
     *data = sceGxmColorSurfaceGetData(&color->surface);
     *width = w;
     *height = h;
@@ -811,6 +811,14 @@ static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
     return quad_rows(g, vs, x, 0, y, u, 0, v);
 }
 
+/* A render target of this size, between scenes. A console may have no memory
+ * for one more: the others make room then, once the GPU is done with them. */
+static SceGxmRenderTarget *render_target(GeGxm *g, uint32_t width, uint32_t height) {
+    SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, width, height);
+    if (shape || end(g)) return shape;
+    surfaces_drop_shapes(&g->surfaces);
+    return surfaces_shape(&g->surfaces, width, height);
+}
 /* Opens a scene on a buffer the front end has reserved. Its depth buffer may
  * have made room for another since: draws that use none do without. */
 static int begin(GeGxm *g, const GeSurface *target) {
@@ -818,14 +826,14 @@ static int begin(GeGxm *g, const GeSurface *target) {
     if (rc) return rc;
     Color *color = surfaces_color(&g->surfaces, target);
     Depth *depth = surfaces_deep(target) ? surfaces_depth(&g->surfaces, target) : NULL;
-    if (!color) return -25;
+    if (!color) return -24;
     uint32_t w = color->is.stride*g->scale, h = color->is.height*g->scale;
     if (!surfaces_shape_exists(&g->surfaces, w, h)) {
         rc = end(g);
         if (rc) return rc;
     }
-    SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, w, h);
-    if (!shape) return -25;
+    SceGxmRenderTarget *shape = render_target(g, w, h);
+    if (!shape) return -26;
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, depth ? &depth->surface : NULL);
     if (rc) return rc;
     g->open = 1;
@@ -855,8 +863,8 @@ static int begin_copy(GeGxm *g) {
         if (rc) return rc;
     }
     ++g->work.readbacks;
-    SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, GE_GXM_READBACK_STRIDE, GE_GXM_READBACK_ROWS);
-    if (!shape) return -25;
+    SceGxmRenderTarget *shape = render_target(g, GE_GXM_READBACK_STRIDE, GE_GXM_READBACK_ROWS);
+    if (!shape) return -26;
     int rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &g->copy, NULL);
     if (rc) return rc;
     g->open = 1;
@@ -1008,7 +1016,8 @@ static int copy_aside_rows(GeGxm *g, const GeSurface *of, uint32_t row0, uint32_
     }
     Color *to = surfaces_shade(&g->surfaces, of);
     const Color *from = surfaces_color(&g->surfaces, of);
-    if (!to || !from) return -25;
+    if (!from) return -24;
+    if (!to) return -25;
     if (row1 > from->is.height) row1 = from->is.height;
     if (row0 >= row1) return 0;
     uint32_t width = to->is.stride*g->scale, height = from->is.height*g->scale;
@@ -1018,8 +1027,8 @@ static int copy_aside_rows(GeGxm *g, const GeSurface *of, uint32_t row0, uint32_
         if (rc) return rc;
     }
     ++g->work.copies;
-    SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, width, to->is.height*g->scale);
-    if (!shape) return -25;
+    SceGxmRenderTarget *shape = render_target(g, width, to->is.height*g->scale);
+    if (!shape) return -26;
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &to->surface, NULL);
     if (rc) return rc;
     g->open = 1;
@@ -1060,7 +1069,7 @@ static int copy_out(GeGxm *g, const GeSurface *from, unsigned row, unsigned widt
     int rc = split(g);
     if (rc) return rc;
     const Color *color = surfaces_color(&g->surfaces, from);
-    if (!color || width > GE_GXM_READBACK_STRIDE || height > GE_GXM_READBACK_ROWS) return -25;
+    if (!color || width > GE_GXM_READBACK_STRIDE || height > GE_GXM_READBACK_ROWS) return -24;
     rc = begin_copy(g);
     if (rc) return rc;
     uint32_t pitch = color->is.stride*g->scale;
@@ -1173,8 +1182,18 @@ static int depth_rows(void *p, const GeSurface *of, uint32_t rows, const uint32_
 static int texture_held(void *p, uint32_t serial) {
     return kept_texture(((Submission *)p)->g, serial) != NULL;
 }
-static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL};
-static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held};
+static int room_aside(void *p, const GeSurface *of) {
+    GeGxm *g = ((Submission *)p)->g;
+    const Color *c = &g->surfaces.shade;
+    if (c->bytes && c->is.stride == of->stride && c->is.height >= of->height) return 0;
+    int rc = split(g);
+    if (rc) return rc;
+    /* What the old copy held is gone with it. */
+    g->aside.valid = 0; g->aside.full = 0; g->aside.cached_flush = 0; g->aside.cached_bands = 0;
+    return surfaces_reserve_shade(&g->surfaces, of);
+}
+static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL, room_aside};
+static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held, room_aside};
 static const GeBuffers *calls(const GeGxm *g) { return g->kept.memory ? &keeping_calls : &buffer_calls; }
 
 /* Whether the region clip alone makes the scissor: it leaves whole tiles of 32
@@ -1262,7 +1281,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         if (!rc && (uniform > g->ring.most_uniforms || draws > g->ring.most_draws)) rc = begin(g, &r->target);
         if (rc) return rc;
     }
-    if (g->bare && (r->depth_test || r->depth_write)) return -25;
+    if (g->bare && (r->depth_test || r->depth_write)) return -27;
     uint32_t bytes = count * sizeof(*vertices);
     if (count > INDEX_COUNT) return -47;
     ++g->work.draws;
@@ -1664,7 +1683,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             /* The pixels are read where they lie, at the row and column of
              * the buffer the texture starts at. */
             const Color *color = aside ? aside : surfaces_color(&g->surfaces, &r->source);
-            if (!color) return -25;
+            if (!color) return -24;
             const uint32_t *drawn = sceGxmColorSurfaceGetData(&color->surface);
             uint32_t pitch = color->is.stride*g->scale;
             rc = sceGxmTextureInitLinearStrided(&t,

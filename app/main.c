@@ -37,7 +37,8 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic nor", "logic equiv", "logic inverted", "logic or reverse", "logic or inverted", "logic nand",
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
     "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush", "clamped doubled specular blend", "textured depth range", "mirrored depth texture self-aliasing", "self-sampled texture 8-row cache bands", "masked writes in framebuffer feedback",
-    "batched triangles past 256 and state breaks", "batched per-triangle params and linear depth", "indexed u8 u16 strips fans and vertex reuse", "framebuffer feedback around batched draws", "arena wraparound under batching", "kept texture after a readback"};
+    "batched triangles past 256 and state breaks", "batched per-triangle params and linear depth", "indexed u8 u16 strips fans and vertex reuse", "framebuffer feedback around batched draws", "arena wraparound under batching", "kept texture after a readback",
+    "own buffer sampled with no room left"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -1300,6 +1301,33 @@ static void fixture(unsigned mode) {
         ram[cursor++]=0x080008; vertex(320,192,10000,0xffffffff);
         cmd(0x04, 6 << 16 | 2);
     }
+    if (mode==155) {
+        /* 27 screen-wide buffers fill the memory for them at twice the PSP's
+         * resolution. The last one is then sampled by a draw into itself,
+         * which takes a copy of it: an older buffer has to make room. */
+        cmd(0x1e, 0); cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4);
+        for (unsigned format=0; format<3; ++format) for (unsigned i=0; i<9; ++i) {
+            cmd(0xd2, format); cmd(0x9c, 0x88000 + i*0x22000);
+            rect(0, 0, 64, 64, 10000, format==2 && i==8 ? 0xff00ff00u : 0xff0000ffu);
+        }
+        cmd(0xa0, 0x88000 + 8*0x22000); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0607);
+        cmd(0xc3, 2); cmd(0xc6, 0); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        cmd(0xcb, 0); cmd(0x1e, 1);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        ram[cursor++] = 0; vertex(64, 0, 10000, 0xffffffff);
+        ram[cursor++] = 64<<16 | 64; vertex(128, 64, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+        /* The buffer shown had to make room too. Its pixels are in memory now,
+         * and what is read back here is only what was drawn since. */
+        cmd(0xd2, 3); cmd(0x9c, 0); cmd(0x1e, 0);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4);
+        rect(0, 0, 480, 272, 10000, BLUE);
+        cmd(0x1e, 1); cmd(0xcb, 0);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+        ram[cursor++] = 0; vertex(0, 0, 10000, 0xffffffff);
+        ram[cursor++] = 64<<16 | 128; vertex(128, 64, 10000, 0xffffffff);
+        cmd(0x04, 6 << 16 | 2);
+    }
     if (mode==90 || mode==91) {
         /* A line and a point take their texels from the coordinates their
          * vertices hold: a line walks them along it as it does the colour
@@ -1968,6 +1996,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         return BLUE;
     }
     if (mode==154) return x>=64 && x<320 && y>=64 && y<192 ? GREEN : BLUE;
+    if (mode==155) return x<128 && y<64 ? 0x0000ff00u : BLUE;
     if (mode==142) return y>=64 && y<128 ? GREEN : BLUE;
     if (mode==143) return x<64 && y<64 ? (x<32 ? 0x00636363u : 0x00c6c6c6u) : BLUE;
     if (mode==134) return x<256 && y<128 ? GREEN : BLUE;

@@ -74,6 +74,7 @@ pub struct Buffers {
     pub(crate) forget: extern "C" fn(*mut c_void, *const Surface),
     pub(crate) depth: Option<extern "C" fn(*mut c_void, *const Surface, u32, *mut *const u32, *mut u32) -> i32>,
     pub(crate) texture: Option<extern "C" fn(*mut c_void, u32) -> i32>,
+    pub(crate) aside: Option<extern "C" fn(*mut c_void, *const Surface) -> i32>,
 }
 
 /// The callbacks one submission came with.
@@ -263,6 +264,21 @@ impl Vram {
             }
             if code < 0 { return Err(code) }
             if self.held.iter().enumerate().all(|(i,h)| !h.live || Some(i) == keep) { return Err(-25) }
+            self.evict_oldest(host)?;
+        }
+    }
+    /// Has the backend make room for a copy of a buffer that is about to be
+    /// sampled and drawn into, giving up others until it can.
+    pub(crate) fn reserve_aside(&mut self, host: &Host, index: usize) -> Result<(),i32> {
+        let Some(aside) = host.buffers.and_then(|b| b.aside) else { return Ok(()) };
+        self.held[index].wanted = self.clock;
+        loop {
+            let code = aside(host.user, &self.held[index].surface);
+            // It may have given up depth another buffer goes on with.
+            self.reserves = self.reserves.wrapping_add(1);
+            self.held[index].settled = self.reserves;
+            if code <= 0 { return if code == 0 { Ok(()) } else { Err(code) } }
+            if self.held.iter().enumerate().all(|(i,h)| !h.live || i == index) { return Err(-25) }
             self.evict_oldest(host)?;
         }
     }
@@ -963,7 +979,7 @@ mod tests {
         unsafe { *values = held.as_ptr(); *pitch = 1024; }
         rows as i32
     }
-    const CALLS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None };
+    const CALLS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None, aside: None };
 
     struct List { words: Vec<u32>, data: Vec<u32> }
     impl List {

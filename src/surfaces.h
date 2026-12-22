@@ -54,6 +54,11 @@ Depth *surfaces_depth(Surfaces *, const GeSurface *);
 const Depth *surfaces_depth_at(const Surfaces *, uint32_t address, uint32_t stride);
 /* Somewhere to copy this buffer to, or NULL if there is no room. */
 Color *surfaces_shade(Surfaces *, const GeSurface *);
+/* Makes that room, giving up depth other than this buffer's own: 0, or 1 if
+ * it takes another buffer's. */
+int surfaces_reserve_shade(Surfaces *, const GeSurface *);
 SceGxmRenderTarget *surfaces_shape(Surfaces *, uint32_t width, uint32_t height);
+/* Gives up every render target, none of which may be in use. */
+void surfaces_drop_shapes(Surfaces *);
 int surfaces_shape_exists(const Surfaces *, uint32_t width, uint32_t height);
 #endif

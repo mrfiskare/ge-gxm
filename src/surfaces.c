@@ -104,11 +104,13 @@ const Depth *surfaces_depth_at(const Surfaces *s, uint32_t address, uint32_t str
 }
 
 /* Gives up the depth surface wanted longest ago. Its values are lost: only a
- * list that uses more depth buffers than there is room for can tell. */
-static int drop_depth(Surfaces *s) {
+ * list that uses more depth buffers than there is room for can tell. `keep`,
+ * if there is one, names a buffer whose depth stays. */
+static int drop_depth(Surfaces *s, const GeSurface *keep) {
     Depth *oldest = NULL;
     for (unsigned i = 0; i < DEPTHS; ++i) {
         Depth *d = &s->depths[i];
+        if (keep && surfaces_deep(keep) && d->address == keep->depth && d->stride == keep->depth_stride) continue;
         if (d->bytes && (!oldest || d->wanted < oldest->wanted)) oldest = d;
     }
     if (!oldest) return 0;
@@ -170,6 +172,12 @@ Color *surfaces_shade(Surfaces *s, const GeSurface *want) {
     return make_color(s, c, want) ? NULL : c;
 }
 
+int surfaces_reserve_shade(Surfaces *s, const GeSurface *of) {
+    while (!surfaces_shade(s, of))
+        if (!drop_depth(s, of)) return 1;
+    return 0;
+}
+
 int surfaces_reserve(Surfaces *s, const GeSurface *want) {
     if (!want->stride || want->stride > 1024 || !want->height || want->height > 1024) return -45;
     for (;;) {
@@ -182,7 +190,7 @@ int surfaces_reserve(Surfaces *s, const GeSurface *want) {
         if (s->shade.bytes) { s->shade.bytes = 0; continue; }
         /* Depth that no draw wants now goes first; then it is up to the
          * caller, whose pixels have to be kept. */
-        if (!drop_depth(s)) return 1;
+        if (!drop_depth(s, NULL)) return 1;
     }
 }
 
@@ -223,7 +231,12 @@ SceGxmRenderTarget *surfaces_shape(Surfaces *s, uint32_t width, uint32_t height)
     return oldest->target;
 }
 
-void surfaces_destroy(Surfaces *s) {
+void surfaces_drop_shapes(Surfaces *s) {
     for (unsigned i = 0; i < SHAPES; ++i) if (s->shapes[i].target) sceGxmDestroyRenderTarget(s->shapes[i].target);
+    memset(s->shapes, 0, sizeof s->shapes);
+}
+
+void surfaces_destroy(Surfaces *s) {
+    surfaces_drop_shapes(s);
     memset(s, 0, sizeof *s);
 }

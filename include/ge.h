@@ -134,13 +134,17 @@ int ge_run_memory(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, GeDraw
  * has of those asked for. Without it, depth never reaches guest memory.
  * `texture`, which may be NULL, says whether the backend still holds the
  * texture it was given to keep under this serial number; it holds that one at
- * least until it is given another. Without it, no texture is kept. */
+ * least until it is given another. Without it, no texture is kept.
+ * `aside`, which may be NULL, makes room for a copy of a buffer that a draw
+ * samples and draws into, and answers as `reserve` does: 1 asks for another
+ * buffer to be given up first. */
 typedef struct {
     int (*reserve)(void *, const GeSurface *);
     int (*store)(void *, const GeSurface *, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch);
     void (*forget)(void *, const GeSurface *);
     int (*depth)(void *, const GeSurface *, uint32_t rows, const uint32_t **values, uint32_t *pitch);
     int (*texture)(void *, uint32_t serial);
+    int (*aside)(void *, const GeSurface *);
 } GeBuffers;
 int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
 /* Call before anything but the list touches video memory: the CPU, or a
