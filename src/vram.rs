@@ -654,7 +654,7 @@ impl Vram {
                     n += 6;
                 }
                 if n == batch.len() || (r[1] == r[3] && n != 0) {
-                    let code = draw(host.user, batch.as_ptr(), n as u32, &raster);
+                    let code = draw(host.user, batch.as_ptr(), n as u32, core::ptr::null(), 0, &raster);
                     n = 0;
                     if code != 0 { return Err(if code < 0 {code} else {-5}) }
                 }
@@ -959,7 +959,7 @@ impl Vram {
                     corner(r[2],r[1]), corner(r[2],r[3]), corner(r[0],r[3])]);
                 n += 6;
                 if n == batch.len() || r[1] == r[3] {
-                    let code = draw(host.user, batch.as_ptr(), n as u32, &raster);
+                    let code = draw(host.user, batch.as_ptr(), n as u32, core::ptr::null(), 0, &raster);
                     n = 0;
                     if code != 0 { return Err(if code < 0 {code} else {-5}) }
                 }
@@ -1047,7 +1047,7 @@ mod tests {
         let (s, what) = unsafe { (&mut *p.cast::<Screen>(), *what) };
         s.held.retain(|h| !h.0.same(&what));
     }
-    extern "C" fn draw(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+    extern "C" fn draw(p: *mut c_void, v: *const Vertex, n: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
         let (s, v, r) = unsafe { (&mut *p.cast::<Screen>(), slice::from_raw_parts(v, n as usize), &*r) };
         assert!(r.depth_test == 0 && r.depth_write == 0 || s.deep.contains(&r.target.depth), "depth without a surface: {:x}", r.target.depth);
         if r.shader == 4 {

@@ -253,7 +253,7 @@ pub struct Four { mantissa: [[u32; 4]; 4], exponent: [[i32; 4]; 4], sign: [[i32;
 /// (`Corner::outside`) and whether it is `plain`: in front of the near plane
 /// and well inside the GE's screen. One that is not `known` has numbers that
 /// are not all in the plain range, and nothing else said of it holds.
-pub struct Placed { pub x: [f32; 4], pub y: [f32; 4], pub z: [f32; 4], pub w: [f32; 4], pub r: [f32; 4], pub outside: [u32; 4], pub known: [i32; 4], pub plain: [i32; 4] }
+pub struct Placed { pub x: [f32; 4], pub y: [f32; 4], pub z: [f32; 4], pub w: [f32; 4], pub r: [f32; 4], pub outside: [u32; 4], #[cfg_attr(not(test), allow(dead_code))] pub known: [i32; 4], pub plain: [i32; 4] }
 
 impl Four {
     /// `off`: what is taken off x and y, in sixteenths.

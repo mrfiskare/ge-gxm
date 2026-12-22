@@ -111,7 +111,7 @@ fn frame_bits(format: u32) -> [f32;4] {
 
 type Read = extern "C" fn(*mut c_void, u32, u32) -> *const u8;
 type Write = extern "C" fn(*mut c_void, u32, u32) -> *mut u8;
-type Draw = extern "C" fn(*mut c_void, *const Vertex, u32, *const Raster) -> i32;
+type Draw = extern "C" fn(*mut c_void, *const Vertex, u32, *const u16, u32, *const Raster) -> i32;
 
 struct Textures {
     /// Counts primitives, for the backend.
@@ -747,6 +747,10 @@ impl Derived {
 struct Scratch {
     batch: [Vertex; 192],
     batch_r: [f32; 192],
+    /// Of a mesh: the vertices of each triangle in `batch`, and which of the
+    /// mesh's each one there is.
+    order: [u16; 768],
+    owners: [u16; 192],
     vcache_keys: [u32; 64],
     vcache_vals: [Node; 64],
     nodes: [Node; 6],
@@ -757,7 +761,11 @@ struct Scratch {
 /// A mesh's vertices, transformed four at a time before its triangles are put
 /// together (`Mesh::of`). What a corner takes with it is worked out for the
 /// ones that are drawn.
-struct Mesh<'a> { vertices: &'a mut [Vertex], r: &'a mut [f32], flags: &'a mut [u8] }
+struct Mesh<'a> {
+    vertices: &'a mut [Vertex], r: &'a mut [f32], flags: &'a mut [u8],
+    /// Where in the batch each was put last, which its owner there confirms.
+    places: &'a mut [u8],
+}
 impl Mesh<'_> {
     /// The planes the vertex is past.
     const OUTSIDE: u8 = 63;
@@ -767,6 +775,14 @@ impl Mesh<'_> {
     const DONE: u8 = 128;
     /// More vertices than any mesh of a game's; larger ones go one by one.
     const MOST: usize = 8192;
+}
+/// Vertices of the batch that were put there one by one, in the order of a
+/// mesh's: each is only its own triangle's.
+fn put_in_order(order: &mut [u16], owners: &mut [u16], named: &mut usize, at: core::ops::Range<usize>) {
+    for k in at {
+        (order[*named], owners[k]) = (k as u16, u16::MAX);
+        *named += 1;
+    }
 }
 /// A copy of what the host read.
 struct Held { bytes: *mut u8, room: usize }
@@ -792,7 +808,7 @@ impl Held {
     /// `copy`, until the next one.
     fn mesh<'a>(&mut self, n: usize) -> Option<Mesh<'a>> {
         let n = n.next_multiple_of(4);
-        let size = n*(core::mem::size_of::<Vertex>() + 4 + 1);
+        let size = n*(core::mem::size_of::<Vertex>() + 4 + 1 + 1);
         if size > self.room {
             let room = size.next_power_of_two().max(4096);
             // Any bytes are a vertex, but they have to be some.
@@ -804,7 +820,8 @@ impl Held {
         unsafe {
             let r = self.bytes.add(n*core::mem::size_of::<Vertex>());
             Some(Mesh { vertices: slice::from_raw_parts_mut(self.bytes.cast(), n),
-                r: slice::from_raw_parts_mut(r.cast(), n), flags: slice::from_raw_parts_mut(r.add(4*n), n) })
+                r: slice::from_raw_parts_mut(r.cast(), n), flags: slice::from_raw_parts_mut(r.add(4*n), n),
+                places: slice::from_raw_parts_mut(r.add(5*n), n) })
         }
     }
 }
@@ -814,6 +831,8 @@ impl Scratch {
         Self {
             batch: [ZERO_VERTEX; 192],
             batch_r: [0.0; 192],
+            order: [0; 768],
+            owners: [0; 192],
             vcache_keys: [u32::MAX; 64],
             vcache_vals: [Node::ZERO; 64],
             nodes: [Node::ZERO; 6],
@@ -2133,8 +2152,13 @@ impl Visitor<'_> {
         let invalidate_next = core::cell::Cell::new(None::<(u32, u32)>);
         let (vram, host, textures) = (&mut *self.vram, self.host, &mut *self.textures);
         // In the quick mode a depth range matters only where it cuts.
-        let in_range = |v: &[Vertex]| !depth_range || v.iter().all(|v| v.z*DEPTHS >= minz as f32 && v.z*DEPTHS < maxz as f32 + 1.0);
-        let mut submit = |v: &[Vertex], rs: &[f32], sprite: Option<([[f32;4];6],f32)>| -> Result<(), i32> {
+        let inside = |v: &Vertex| v.z*DEPTHS >= minz as f32 && v.z*DEPTHS < maxz as f32 + 1.0;
+        let in_range = |v: &[Vertex]| !depth_range || v.iter().all(inside);
+        let in_range_each = |v: &[&Vertex; 3]| v.iter().all(|v| inside(v));
+        // `order` names the vertices of each triangle, or is empty where they
+        // follow each other. Only a mesh of the quick mode has one, and only for
+        // triangles that need nothing of their own.
+        let mut submit = |v: &[Vertex], rs: &[f32], order: &[u16], sprite: Option<([[f32;4];6],f32)>| -> Result<(), i32> {
             if let Some((lo, hi)) = invalidate_next.take() {
                 textures.settle(&host);
                 textures.invalidate_range(lo, hi);
@@ -2269,7 +2293,7 @@ impl Visitor<'_> {
                     for v in v.chunks(6) {
                         let mut corners=[ZERO_VERTEX;6];
                         for (to,from) in corners.iter_mut().zip(v) { *to=on_planes(from,&parts,through,shift); }
-                        let code=(self.draw)(self.user,corners.as_ptr(),v.len() as u32,&raster);
+                        let code=(self.draw)(self.user, corners.as_ptr(), v.len() as u32, core::ptr::null(), 0, &raster);
                         if code!=0 { return Err(if code<0 {code} else {-5}); }
                     }
                     return Ok(());
@@ -2281,10 +2305,17 @@ impl Visitor<'_> {
                     raster.pixel[27..29].copy_from_slice(&parts[4..]);
                     (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient,scale);
                     [raster.pixel[25],raster.pixel[26]]=depth_plane(&v[..3]);
-                    let code=(self.draw)(self.user,v.as_ptr(),v.len() as u32,&raster);
+                    let code=(self.draw)(self.user, v.as_ptr(), v.len() as u32, core::ptr::null(), 0, &raster);
                     return if code==0 { Ok(()) } else { Err(if code<0 {code} else {-5}) };
                 }
                 stage.set(5);
+                if !order.is_empty() {
+                    let kept = (raster.texture_levels,raster.pixel[0],raster.pixel[2][3],raster.pixel[5][3],raster.pixel[6][3]);
+                    raster.whole(whole,levels,quick_level,tw,th,projective);
+                    let code=(self.draw)(self.user,v.as_ptr(),v.len() as u32,order.as_ptr(),order.len() as u32,&raster);
+                    (raster.texture_levels,raster.pixel[0],raster.pixel[2][3],raster.pixel[5][3],raster.pixel[6][3]) = kept;
+                    return if code==0 { Ok(()) } else { Err(if code<0 {code} else {-5}) };
+                }
                 let skip_edges = through || (raster.texture_levels <= 1 && (raster.filter & 1) == ((raster.filter >> 8) & 1));
                 let need_lod = !(raster.texture_levels <= 1 && (raster.filter & 1) == ((raster.filter >> 8) & 1));
                 let need_gradient = need_lod && level_mode == 0;
@@ -2308,7 +2339,7 @@ impl Visitor<'_> {
                     if n > 0 {
                         let kept = (raster.texture_levels,raster.pixel[0],raster.pixel[2][3],raster.pixel[5][3],raster.pixel[6][3]);
                         raster.whole(whole,levels,quick_level,tw,th,projective);
-                        let code=(self.draw)(self.user,tri.as_ptr(),n as u32*3,&raster);
+                        let code=(self.draw)(self.user, tri.as_ptr(), n as u32*3, core::ptr::null(), 0, &raster);
                         if code!=0 { return Err(if code<0 {code} else {-5}); }
                         (raster.texture_levels,raster.pixel[0],raster.pixel[2][3],raster.pixel[5][3],raster.pixel[6][3]) = kept;
                         next += n;
@@ -2342,7 +2373,7 @@ impl Visitor<'_> {
                     if write_edges {
                         raster.pixel[30..33].copy_from_slice(&edge_functions(tri));
                     }
-                    let code=(self.draw)(self.user,tri.as_ptr(),3,&raster);
+                    let code=(self.draw)(self.user, tri.as_ptr(), 3, core::ptr::null(), 0, &raster);
                     if code!=0 { return Err(if code<0 {code} else {-5}); }
                 }
                 return Ok(());
@@ -2356,12 +2387,20 @@ impl Visitor<'_> {
                         raster.planes=p;
                         raster.shader=2;
                     }
-                    let code=(self.draw)(self.user,tri.as_ptr(),3,&raster);
+                    let code=(self.draw)(self.user, tri.as_ptr(), 3, core::ptr::null(), 0, &raster);
                     if code!=0 { return Err(if code<0 {code} else {-5}); }
                 }
                 return Ok(());
             }
             stage.set(5);
+            if !order.is_empty() {
+                let range = (raster.pixel[5][3],raster.pixel[6][3]);
+                (raster.pixel[5][3],raster.pixel[6][3]) = (0.0,0.0);
+                [raster.pixel[25],raster.pixel[26]] = [[0.0;4];2];
+                let code = (self.draw)(self.user, v.as_ptr(), v.len() as u32, order.as_ptr(), order.len() as u32, &raster);
+                (raster.pixel[5][3],raster.pixel[6][3]) = range;
+                return if code == 0 { Ok(()) } else { Err(if code < 0 { code } else { -5 }) };
+            }
             // Triangles at one depth go together; a sloping one has a plane.
             let mut rest = v;
             while !rest.is_empty() {
@@ -2377,7 +2416,7 @@ impl Visitor<'_> {
                     n = 3*rest.chunks_exact(3).take_while(|t| level(t)).count().max(1);
                     [raster.pixel[25],raster.pixel[26]] = depth_plane(&rest[..3]);
                 }
-                let code = (self.draw)(self.user, rest.as_ptr(), n as u32, &raster);
+                let code = (self.draw)(self.user, rest.as_ptr(), n as u32, core::ptr::null(), 0, &raster);
                 if code != 0 { return Err(if code < 0 { code } else { -5 }) }
                 (raster.pixel[5][3],raster.pixel[6][3]) = range;
                 rest = &rest[n..];
@@ -2610,6 +2649,7 @@ impl Visitor<'_> {
         let use_vcache = given.is_none() && idx_fmt != IndexFormat::None && (3..=5).contains(&prim);
         let batch = &mut self.scratch.batch;
         let batch_r = &mut self.scratch.batch_r;
+        let (order, owners) = (&mut self.scratch.order, &mut self.scratch.owners);
         let vcache_keys = &mut self.scratch.vcache_keys;
         let vcache_vals = &mut self.scratch.vcache_vals;
         if use_vcache {
@@ -2690,6 +2730,7 @@ impl Visitor<'_> {
         // The exceptional edges of very tall triangles are only looked for in
         // draws that may have them (`TallEdges`).
         let tall = !textured && !fog && !second;
+        let in_order = mesh.is_some();
         let nodes = &mut self.scratch.nodes;
         // Which vertex each node is: its index, or its place in a list that
         // has none.
@@ -2715,7 +2756,7 @@ impl Visitor<'_> {
                     | u32::from(PspMemory::read_u16(mem, ge.index_address + 4 * i + 2).ok_or(-3)?) << 16,
             })
         };
-        let mut n = 0;
+        let (mut n, mut named) = (0, 0);
         let z_range = |z: f32| {
             let depth = (z * DEPTHS) as u32;
             through || (minz..=maxz).contains(&depth)
@@ -2728,7 +2769,7 @@ impl Visitor<'_> {
                 let at = |x: i32, y: i32| Vertex { x: x as f32, y: y as f32, ..v };
                 batch[n..n+6].copy_from_slice(&[at(x,y), at(r,y), at(x,b), at(r,y), at(r,b), at(x,b)]);
                 n += 6;
-                if n == batch.len() { result = submit(&batch[..], &[], None); n = 0; }
+                if n == batch.len() { result = submit(&batch[..], &[], &[], None); n = 0; }
             };
             let clip = transformed && clip_enabled;
             let drawn = |v: &Vertex, c: &geclip::Corner| v.z >= 0.0 &&
@@ -2812,7 +2853,7 @@ impl Visitor<'_> {
                 }
             }
             result?;
-            if n != 0 { submit(&batch[..n], &[], None)?; }
+            if n != 0 { submit(&batch[..n], &[], &[], None)?; }
             drop(submit);
             self.texture_dirty = texture_dirty.get();
             return Ok(0);
@@ -2855,7 +2896,7 @@ impl Visitor<'_> {
                     let q=Vertex{x:b.x,y:b.y,u:q.u,v:q.v,q:q.q,..b};
                     let low=Vertex{x:a.x,y:b.y,u:a.u,v:b.v,q:a.q,..b};
                     let high=Vertex{x:b.x,y:a.y,u:b.u,v:a.v,q:b.q,..b};
-                    submit(&[p,high,low,high,q,low],&[],None)?;
+                    submit(&[p,high,low,high,q,low],&[], &[], None)?;
                     continue;
                 }
                 let x0 = a.x.min(b.x).max(f32::from(left));
@@ -2877,7 +2918,7 @@ impl Visitor<'_> {
                 if textured {
                     let parts = sprite_uv_planes(&a, &b, through, tw, th);
                     let sprite_planes = Some(parts.unwrap_or(([[0.0; 4]; 6], 0.0)));
-                    if n != 0 { submit(&batch[..n], &batch_r[..n], None)?; n = 0; }
+                    if n != 0 { submit(&batch[..n], &batch_r[..n], &[], None)?; n = 0; }
                     // Case A: Direct cache-sized (<= 8 KiB) self-sampled
                     // sprite. On real PSP hardware, each 8-row texture cache
                     // band fills lazily on first read, so a top-to-bottom draw
@@ -2916,14 +2957,14 @@ impl Visitor<'_> {
                                     let p1 = Vertex { x: x1, y: py, u: u1, v: pv, ..b };
                                     let p2 = Vertex { x: x0, y: cy, u: u0, v: cv, ..b };
                                     let p3 = Vertex { x: x1, y: cy, u: u1, v: cv, ..b };
-                                    submit(&[p0, p1, p2, p1, p3, p2], &[], sprite_planes)?;
+                                    submit(&[p0, p1, p2, p1, p3, p2], &[], &[], sprite_planes)?;
                                     (py, pv) = (cy, cv);
                                 }
                                 let p0 = Vertex { x: x0, y: py, u: u0, v: pv, ..b };
                                 let p1 = Vertex { x: x1, y: py, u: u1, v: pv, ..b };
                                 let p2 = Vertex { x: x0, y: y1, u: u0, v: v1, ..b };
                                 let p3 = Vertex { x: x1, y: y1, u: u1, v: v1, ..b };
-                                submit(&[p0, p1, p2, p1, p3, p2], &[], sprite_planes)?;
+                                submit(&[p0, p1, p2, p1, p3, p2], &[], &[], sprite_planes)?;
                                 wrote_target = true;
                                 continue;
                             }
@@ -2969,7 +3010,7 @@ impl Visitor<'_> {
                                         let p1 = Vertex { x: x1, y: run_y0, u: u1, v: rv0, ..b };
                                         let p2 = Vertex { x: x0, y: ry1, u: u0, v: rv1, ..b };
                                         let p3 = Vertex { x: x1, y: ry1, u: u1, v: rv1, ..b };
-                                        submit(&[p0, p1, p2, p1, p3, p2], &[], sprite_planes)?;
+                                        submit(&[p0, p1, p2, p1, p3, p2], &[], &[], sprite_planes)?;
                                         wrote_target = true;
                                         run_y0 = ry1;
                                     }
@@ -2986,20 +3027,20 @@ impl Visitor<'_> {
                                     let p1 = Vertex { x: x1, y: run_y0, u: u1, v: rv0, ..b };
                                     let p2 = Vertex { x: x0, y: y1, u: u0, v: v1, ..b };
                                     let p3 = Vertex { x: x1, y: y1, u: u1, v: v1, ..b };
-                                    submit(&[p0, p1, p2, p1, p3, p2], &[], sprite_planes)?;
+                                    submit(&[p0, p1, p2, p1, p3, p2], &[], &[], sprite_planes)?;
                                     wrote_target = true;
                                 }
                                 continue;
                             }
                         }
                     }
-                    submit(&[tl, tr, bl, tr, br, bl], &[], sprite_planes)?;
+                    submit(&[tl, tr, bl, tr, br, bl], &[], &[], sprite_planes)?;
                     wrote_target = true;
                     continue;
                 }
                 batch[n..n+6].copy_from_slice(&[tl, tr, bl, tr, br, bl]);
                 n += 6;
-                if n == batch.len() { submit(&batch[..], &batch_r[..], None)?; n = 0; }
+                if n == batch.len() { submit(&batch[..], &batch_r[..], &[], None)?; n = 0; }
                 }
             } else {
                 if let Some((mesh, first, buf, _)) = &mut mesh {
@@ -3020,6 +3061,12 @@ impl Visitor<'_> {
                             let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
                             if area == 0.0 || (area > 0.0) != cull_ccw { continue }
                         }
+                        // One the depth range may cut has uniforms of its own.
+                        let alone = depth_range && !in_range_each(&[a, b, c]);
+                        if alone && n != 0 || n + 3 > batch.len() || named + 3 > order.len() {
+                            submit(&batch[..n], &[], &order[..named], None)?;
+                            (n, named) = (0, 0);
+                        }
                         for (k, slot) in slots.into_iter().enumerate() {
                             if flags[k] & Mesh::DONE == 0 && mesh.flags[slot] & Mesh::DONE == 0 {
                                 let Shade { color, specular, uv, q, fog } = shade_in_mesh(buf, slot)?;
@@ -3027,14 +3074,26 @@ impl Visitor<'_> {
                                 (v.rgba, v.specular, v.u, v.v, v.q, v.fog) = (color, specular, uv[0], uv[1], q, fog);
                                 mesh.flags[slot] |= Mesh::DONE;
                             }
-                            (batch[n + k], batch_r[n + k]) = (mesh.vertices[slot], mesh.r[slot]);
+                            // A flat triangle's vertices have its colour, and
+                            // are nobody else's.
+                            let place = usize::from(mesh.places[slot]);
+                            let place = if !flat && !alone && place < n && usize::from(owners[place]) == slot { place } else {
+                                batch[n] = mesh.vertices[slot];
+                                (owners[n], mesh.places[slot]) = (slot as u16, n as u8);
+                                n += 1;
+                                n - 1
+                            };
+                            order[named] = place as u16;
+                            named += 1;
                         }
                         if flat {
-                            let (rgba, specular) = (batch[n + 2].rgba, batch[n + 2].specular);
-                            for v in &mut batch[n..n + 2] { (v.rgba, v.specular) = (rgba, specular); }
+                            let (rgba, specular) = (batch[n - 1].rgba, batch[n - 1].specular);
+                            for v in &mut batch[n - 3..n - 1] { (v.rgba, v.specular) = (rgba, specular); }
                         }
-                        n += 3;
-                        if n == batch.len() { submit(&batch[..], &batch_r[..], None)?; n = 0; }
+                        if alone {
+                            submit(&batch[..3], &slots.map(|k| mesh.r[k]), &[], None)?;
+                            (n, named) = (0, 0);
+                        }
                         continue
                     }
                     for (k, corner) in corners.into_iter().enumerate() { get_into(mem, corner, &mut nodes[k])?; }
@@ -3097,21 +3156,31 @@ impl Visitor<'_> {
                                     if x0 >= x1 { continue; }
                                     let at = |x: i64, y: u16| Vertex { x: x as f32, y: y as f32, rgba: if flat { c.v.rgba } else { a.rgba }, ..*a };
                                     let (p, q, r, s) = (at(x0, y), at(x1, y), at(x0, y+1), at(x1, y+1));
-                                    if n + 6 > batch.len() { submit(&batch[..n], &batch_r[..n], None)?; n = 0; }
+                                    if n + 6 > batch.len() || in_order && named + 6 > order.len() {
+                                        submit(&batch[..n], &batch_r[..n], &order[..named], None)?;
+                                        (n, named) = (0, 0);
+                                    }
                                     batch[n..n+6].copy_from_slice(&[p, q, r, q, s, r]);
+                                    if in_order { put_in_order(order, owners, &mut named, n..n + 6); }
                                     n += 6;
                                 }
                             }
                             return Ok(());
                         }
                     }
+                    let alone = in_order && depth_range && !in_range_each(&tri);
+                    if n + 3 > batch.len() || in_order && named + 3 > order.len() || alone && n != 0 {
+                        submit(&batch[..n], &batch_r[..n], &order[..named], None)?;
+                        (n, named) = (0, 0);
+                    }
                     for k in 0..3 {
                         batch[n + k] = *tri[k];
                         batch_r[n + k] = tr[k];
                         if flat { (batch[n + k].rgba, batch[n + k].specular) = (c.v.rgba, c.v.specular); }
                     }
+                    if alone { return submit(&batch[..3], &batch_r[..3], &[], None); }
+                    if in_order { put_in_order(order, owners, &mut named, n..n + 3); }
                     n += 3;
-                    if n == batch.len() { submit(&batch[..], &batch_r[..], None)?; n = 0; }
                     Ok(())
                 };
                 // (One past the near plane may be cut off below.)
@@ -3147,7 +3216,7 @@ impl Visitor<'_> {
             }
         }
         if n != 0 {
-            submit(&batch[..n], &batch_r[..n], None)?;
+            submit(&batch[..n], &batch_r[..n], &order[..named], None)?;
         }
         drop(submit);
         self.texture_dirty = texture_dirty.get();
@@ -4320,7 +4389,7 @@ mod tests {
         let Some(start) = addr.checked_sub(r.base).map(|a| a as usize) else { return core::ptr::null_mut() };
         r.ram.get_mut(start..start + n as usize).map_or(core::ptr::null_mut(), |s| s.as_mut_ptr())
     }
-    extern "C" fn draw(p: *mut c_void, v: *const Vertex, n: u32, _: *const Raster) -> i32 {
+    extern "C" fn draw(p: *mut c_void, v: *const Vertex, n: u32, _: *const u16, _: u32, _: *const Raster) -> i32 {
         unsafe { (&mut *p.cast::<Rig>()).draws.extend_from_slice(slice::from_raw_parts(v, n as usize)); }
         0
     }
@@ -4343,7 +4412,7 @@ mod tests {
             0
         }
         extern "C" fn held(p: *mut c_void, serial: u32) -> i32 { unsafe { (*p.cast::<Self>()).kept.contains_key(&serial) as i32 } }
-        extern "C" fn draw(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+        extern "C" fn draw(p: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             let (host, r) = unsafe { (&mut *p.cast::<Self>(), &*r) };
             if r.primitive == 0 || r.texture.is_null() { return 0 }
             let count = (r.texture_width*r.texture_height) as usize;
@@ -4401,7 +4470,7 @@ mod tests {
             host.given[..n as usize].copy_from_slice(&host.ram[from..from+n as usize]);
             host.given.as_ptr()
         }
-        extern "C" fn draw_p(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+        extern "C" fn draw_p(p: *mut c_void, v: *const Vertex, n: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             let host = unsafe { &mut *p.cast::<Host>() };
             assert_ne!(unsafe { (*r).texture_width }, 0);
             for v in unsafe { slice::from_raw_parts(v, n as usize) } { host.corners.push([v.x, v.y, v.z, v.u, v.v].map(f32::to_bits)); }
@@ -4592,7 +4661,7 @@ mod tests {
             let rig = if addr < BASE { &mut host.vram } else { &mut host.rig };
             write((rig as *mut Rig).cast(), addr, n)
         }
-        extern "C" fn draw_h(_: *mut c_void, _: *const Vertex, _: u32, _: *const Raster) -> i32 { 0 }
+        extern "C" fn draw_h(_: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, _: *const Raster) -> i32 { 0 }
         extern "C" fn reserve(p: *mut c_void, s: *const Surface) -> i32 {
             unsafe { (*p.cast::<Host>()).heights.push((*s).height) };
             0
@@ -4758,6 +4827,52 @@ mod tests {
         assert!(TallEdges::of([p(2.0,0.0),p(12.0,12.0),p(2.0,272.0)]).is_none());
     }
 
+    /// In the quick mode a mesh's vertices go to the backend once each, however
+    /// many triangles they are of, and the triangles are the same.
+    #[test]
+    fn a_quick_mesh_names_its_vertices() {
+        type Seen = (Rig, Vec<[[f32;2];3]>, usize);
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 {
+            write(unsafe { &raw mut (*p.cast::<Seen>()).0 }.cast(), address, n)
+        }
+        extern "C" fn triangles(p: *mut c_void, v: *const Vertex, n: u32, order: *const u16, count: u32, _: *const Raster) -> i32 {
+            let seen = unsafe { &mut *p.cast::<Seen>() };
+            let v = unsafe { slice::from_raw_parts(v, n as usize) };
+            let order = if order.is_null() { (0..n as u16).collect() } else { unsafe { slice::from_raw_parts(order, count as usize) }.to_vec() };
+            seen.1.extend(order.chunks(3).map(|t| [0, 1, 2].map(|k| [v[t[k] as usize].x, v[t[k] as usize].y])));
+            seen.2 += v.len();
+            0
+        }
+        // A strip of 8 by 1 squares, and one that is longer than a batch.
+        for squares in [8u32, 200] {
+            let run = |quick: i32| {
+                let mut seen: Seen = (Rig::new(), Vec::new(), 0);
+                let mut list = vec![0x9c00_0000, 0x9d04_0200, 0xd400_0000, 0xd500_0000 | 271<<10 | 479, 0x1500_0000, 0x1600_0000 | 271<<10 | 479,
+                    0xd600_0000, 0xd700_ffff, 0x4243_7000, 0x43c3_0800, 0x4446_fffe, 0x4545_0000, 0x4645_0000, 0x4746_fffe,
+                    0x4c00_0000 | (2048-240)*16, 0x4d00_0000 | (2048-136)*16, 0x5000_0001];
+                for (at, rows, columns) in [(0x3a, 4, 3), (0x3c, 4, 3), (0x3e, 4, 4)] {
+                    list.push(at << 24);
+                    for i in 0..rows*columns { list.push((at+1) << 24 | if i/columns == i%columns { 0x3f_8000 } else { 0 }); }
+                }
+                list.extend([0x1200_0000 | 3<<7 | 7<<2, 0x1000_0000 | (BASE+0x400)>>8 & 0xf_0000, 0x0100_0000 | (BASE+0x400) & 0xff_ffff,
+                    0x0400_0000 | 4<<16 | 2*(squares+1), 0x0f00_0000, 0x0c00_0000]);
+                seen.0.words(0, &list);
+                let corners: Vec<u32> = (0..2*(squares+1)).flat_map(|i| [0xff00_ff00, ((i/2) as f32/squares as f32 - 0.5).to_bits(),
+                    ((i%2) as f32*0.5 - 0.25).to_bits(), 0]).collect();
+                seen.0.words(0x400, &corners);
+                let mut ge = Ge::new();
+                unsafe { ge_quick(&mut ge, quick); }
+                assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+                assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(triangles), (&raw mut seen).cast()) }, 0);
+                (seen.1, seen.2)
+            };
+            let ((one, each), (named, once)) = (run(0), run(1));
+            assert_eq!((one.len(), each), (2*squares as usize, 6*squares as usize));
+            assert_eq!(one, named);
+            // A batch takes 192, and the next starts with two of them again.
+            assert!(once <= 2*(squares as usize+1) + 2*(squares as usize/95 + 1), "{once}");
+        }
+    }
     /// The GE draws a sprite whose corners differ in fog as two halves, each
     /// with the other corner's.
     #[test]
@@ -4879,7 +4994,7 @@ mod tests {
     /// own edge, needs none.
     #[test]
     fn a_scissor_inside_a_tile_takes_the_shader_that_cuts() {
-        extern "C" fn shaders(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+        extern "C" fn shaders(p: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             unsafe { (*p.cast::<(Rig,Vec<u32>)>()).1.push((*r).shader); }
             0
         }
@@ -4932,7 +5047,7 @@ mod tests {
     #[test]
     fn a_texture_format_past_the_last_is_empty() {
         let mut seen = 0u32;
-        extern "C" fn texels(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+        extern "C" fn texels(p: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             let (seen, r) = unsafe { (&mut (*p.cast::<(Rig,&mut u32)>()).1, &*r) };
             let texels = unsafe { slice::from_raw_parts(r.texture.cast::<u32>(), (r.texture_width*r.texture_height) as usize) };
             assert!(texels.iter().all(|&t| t == 0));
@@ -4959,7 +5074,7 @@ mod tests {
     /// of the second their own.
     #[test]
     fn a_texture_is_decoded_again_when_its_alpha_starts_to_count() {
-        extern "C" fn texels(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+        extern "C" fn texels(p: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             unsafe { (*p.cast::<(Rig,Vec<u32>)>()).1.push((*r).texture.cast::<u32>().read()) };
             0
         }
@@ -4981,7 +5096,7 @@ mod tests {
     /// The low four bits of the color and depth buffer's addresses do nothing.
     #[test]
     fn a_buffer_starts_at_a_whole_sixteen_bytes() {
-        extern "C" fn targets(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+        extern "C" fn targets(p: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             unsafe { let to = (*r).target; (*p.cast::<(Rig,Vec<(u32,u32)>)>()).1.push((to.address, to.depth)); }
             0
         }
@@ -5001,7 +5116,7 @@ mod tests {
     /// Runs a list and keeps each draw's vertices and a copy of its raster.
     fn rasters(rig: Rig, list: &[u32]) -> Vec<(Vec<Vertex>,Raster)> {
         type Kept = (Rig,Vec<(Vec<Vertex>,Raster)>);
-        extern "C" fn keep(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+        extern "C" fn keep(p: *mut c_void, v: *const Vertex, n: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             unsafe { (*p.cast::<Kept>()).1.push((slice::from_raw_parts(v, n as usize).to_vec(), core::ptr::read(r))); }
             0
         }
@@ -5123,10 +5238,10 @@ mod tests {
     struct Seen { rig: Rig, texel: u32 }
     fn watch(rig: Rig, list: &[u32]) -> Seen {
         extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 { write(unsafe { &raw mut (*p.cast::<Seen>()).rig }.cast(), address, n) }
-        extern "C" fn drawn(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+        extern "C" fn drawn(p: *mut c_void, v: *const Vertex, n: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             let (seen, r) = unsafe { (&mut *p.cast::<Seen>(), &*r) };
             if !r.texture.is_null() { seen.texel = unsafe { r.texture.cast::<u32>().read_unaligned() }; }
-            draw((&raw mut seen.rig).cast(), v, n, r)
+            draw((&raw mut seen.rig).cast(), v, n, core::ptr::null(), 0, r)
         }
         let mut seen = Seen { rig, texel: 0 };
         seen.rig.words(0, list);
@@ -5238,7 +5353,7 @@ mod tests {
     /// next strip's say another.
     #[test]
     fn triangles_say_which_primitive_they_are_of() {
-        extern "C" fn counts(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+        extern "C" fn counts(p: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             unsafe { (*p.cast::<(Rig,Vec<u32>)>()).1.push((*r).primitive); }
             0
         }
@@ -5265,7 +5380,7 @@ mod tests {
     #[test]
     fn self_sampled_texture_flush_tracks_cache_size() {
         type Seen = (Rig, Vec<(u32,u32)>);
-        extern "C" fn capture(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+        extern "C" fn capture(p: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             let r = unsafe { &*r };
             if r.primitive != 0 && (r.source.address != 0 || !r.texture.is_null()) {
                 unsafe { (*p.cast::<Seen>()).1.push((r.source.address, r.texture_flush)); }
@@ -5522,7 +5637,7 @@ mod tests {
     fn mip_levels_have_sizes_of_their_own() {
         struct Levels { rig: Rig, seen: Option<(u32,u32,u32,[f32;4],Vec<u32>)> }
         extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 { write(unsafe { &raw mut (*p.cast::<Levels>()).rig }.cast(), address, n) }
-        extern "C" fn drawn(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+        extern "C" fn drawn(p: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             let (p, r) = unsafe { (&mut *p.cast::<Levels>(), &*r) };
             if r.texture_levels > 1 {
                 let texels = unsafe { slice::from_raw_parts(r.texture.cast::<u32>(), (r.texture_width*r.texture_height) as usize) };
@@ -5578,7 +5693,7 @@ mod tests {
 
     #[test]
     fn the_stencil_counts_in_the_steps_its_format_holds() {
-        extern "C" fn counts(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+        extern "C" fn counts(p: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             unsafe { (*p.cast::<(Rig,Vec<(f32,f32)>)>()).1.push(((*r).pixel[15][2], (*r).pixel[18][3])); }
             0
         }
@@ -5680,7 +5795,7 @@ mod tests {
     /// name, and the kind of primitive a later draw can continue.
     #[test]
     fn a_stall_keeps_the_drawn_buffers_and_the_last_primitive() {
-        extern "C" fn record(p: *mut c_void, _: *const Vertex, n: u32, r: *const Raster) -> i32 {
+        extern "C" fn record(p: *mut c_void, _: *const Vertex, n: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             unsafe { (&mut *p.cast::<(Rig,Vec<(u32,u32)>)>()).1.push((n,(*r).source.address)); }
             0
         }
@@ -5734,7 +5849,7 @@ mod tests {
     /// and the scissor reaches past the screen.
     #[test]
     fn bits_the_ge_does_not_use_change_nothing() {
-        extern "C" fn record(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+        extern "C" fn record(p: *mut c_void, v: *const Vertex, n: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             let seen = unsafe { &mut (*p.cast::<(Rig,Vec<(u32,u32,[u32;4],f32)>)>()).1 };
             unsafe { seen.push(((*r).clear, (*r).depth_write, (*r).scissor, (*v.add(n as usize-1)).x)); }
             0
@@ -5764,7 +5879,7 @@ mod tests {
     /// end of video memory reads on into the next mirror of it.
     #[test]
     fn a_texture_past_the_end_of_video_memory_reads_its_mirror() {
-        extern "C" fn record(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+        extern "C" fn record(p: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             let (_, texels) = unsafe { &mut *p.cast::<(Vec<u8>,Vec<u32>)>() };
             let r = unsafe { &*r };
             texels.extend_from_slice(unsafe { slice::from_raw_parts(r.texture.cast::<u32>(), (r.texture_width*r.texture_height) as usize) });
@@ -6049,7 +6164,7 @@ mod tests {
     extern "C" fn probe_write(p: *mut c_void, addr: u32, n: u32) -> *mut u8 {
         probe_read(p, addr, n) as *mut u8
     }
-    extern "C" fn probe_draw(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+    extern "C" fn probe_draw(p: *mut c_void, v: *const Vertex, n: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
         let probe = unsafe { &mut *p.cast::<Probe>() };
         let raster = unsafe { &*r };
         probe.draws.push((unsafe { slice::from_raw_parts(v, n as usize) }.to_vec(), raster.shader, raster.clear,
@@ -6219,7 +6334,7 @@ mod tests {
             }, |s| s.as_mut_ptr())
         }
         // TRACE=first-last prints those draws.
-        extern "C" fn draw(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+        extern "C" fn draw(p: *mut c_void, v: *const Vertex, n: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             let (replay, r) = unsafe { (&mut *p.cast::<Replay>(), &*r) };
             replay.draws += 1;
             if replay.trace.0 <= replay.draws && replay.draws <= replay.trace.1 {
@@ -6367,7 +6482,7 @@ mod tests {
         extern "C" fn read_cap(p: *mut c_void, addr: u32, n: u32) -> *const u8 {
             read(unsafe { &mut (*p.cast::<Capture>()).rig as *mut Rig }.cast(), addr, n)
         }
-        extern "C" fn draw_cap(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+        extern "C" fn draw_cap(p: *mut c_void, v: *const Vertex, n: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             let cap = unsafe { &mut *p.cast::<Capture>() };
             let r = unsafe { &*r };
             cap.rasters.push((r.shader, r.pixel, unsafe { slice::from_raw_parts(v, n as usize).to_vec() }));
@@ -6488,7 +6603,7 @@ mod tests {
             0
         }
         extern "C" fn forget_m(_p: *mut c_void, _s: *const Surface) {}
-        extern "C" fn draw_m(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+        extern "C" fn draw_m(p: *mut c_void, v: *const Vertex, n: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             let m = unsafe { &mut *p.cast::<MirrorRig>() };
             let (vs, r) = (unsafe { slice::from_raw_parts(v, n as usize) }, unsafe { &*r });
             let (mut y0, mut y1) = (f32::MAX, f32::MIN);
@@ -6568,7 +6683,7 @@ mod tests {
         extern "C" fn reserve_c(_p: *mut c_void, _s: *const Surface) -> i32 { 0 }
         extern "C" fn store_c(_p: *mut c_void, _s: *const Surface, _r: u32, _n: u32, _out: *mut *const u32, _pitch: *mut u32) -> i32 { 0 }
         extern "C" fn forget_c(_p: *mut c_void, _s: *const Surface) {}
-        extern "C" fn draw_c(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+        extern "C" fn draw_c(p: *mut c_void, v: *const Vertex, n: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
             let c = unsafe { &mut *p.cast::<Cap>() };
             let (vs, r) = (unsafe { slice::from_raw_parts(v, n as usize) }, unsafe { &*r });
             if r.primitive == 0 || r.texture_flush == 0 { return 0 }
@@ -6849,7 +6964,7 @@ mod tests {
                 let off = (a & 0x00ff_ffff) as usize;
                 if off + n as usize <= c.rig.ram.len() { unsafe { c.rig.ram.as_ptr().add(off) } } else { core::ptr::null() }
             }
-            extern "C" fn dr2(u: *mut c_void, v: *const Vertex, n: u32, _: *const Raster) -> i32 {
+            extern "C" fn dr2(u: *mut c_void, v: *const Vertex, n: u32, _: *const u16, _: u32, _: *const Raster) -> i32 {
                 let c = unsafe { &mut *(u as *mut Ctx) };
                 for tri in unsafe { core::slice::from_raw_parts(v, n as usize) }.chunks_exact(3) {
                     c.drawn.push([

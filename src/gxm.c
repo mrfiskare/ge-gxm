@@ -2069,18 +2069,27 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     return sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, order, indices ? index_count : count);
 }
 
+static int timed_draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
+    GeGxm *g = ((Submission *)p)->g;
+    if (!g->clock) return draw(p, vertices, count, indices, index_count, r);
+    uint32_t from = g->clock();
+    int rc = draw(p, vertices, count, indices, index_count, r);
+    g->work.draw_us += g->clock() - from;
+    return rc;
+}
+
 int ge_gxm_run(GeGxm *g, Ge *ge, uint32_t stall, uint32_t budget, GeRead read, void *user) {
     return ge_gxm_run_memory(g, ge, stall, budget, read, NULL, user);
 }
 int ge_gxm_run_memory(GeGxm *g, Ge *ge, uint32_t stall, uint32_t budget, GeRead read, GeWrite write, void *user) {
     if (!g || !read) return -1;
     Submission s = {g, read, write, user};
-    return ge_run_buffers(ge, stall, budget, read_guest, write ? write_guest : NULL, write ? calls(g) : NULL, draw, &s);
+    return ge_run_buffers(ge, stall, budget, read_guest, write ? write_guest : NULL, write ? calls(g) : NULL, timed_draw, &s);
 }
 int ge_gxm_show(GeGxm *g, Ge *ge, uint32_t address, uint32_t stride, uint32_t format, GeRead read, GeWrite write, void *user) {
     if (!g || !read || !write) return -1;
     Submission s = {g, read, write, user};
-    return ge_show(ge, address, stride, format, read_guest, write_guest, calls(g), draw, &s);
+    return ge_show(ge, address, stride, format, read_guest, write_guest, calls(g), timed_draw, &s);
 }
 int ge_gxm_sync(GeGxm *g, Ge *ge, uint32_t address, uint32_t bytes, int writing, GeRead read, GeWrite write, void *user) {
     if (!g || !read || !write) return -1;

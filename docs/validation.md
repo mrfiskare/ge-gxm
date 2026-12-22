@@ -49,6 +49,24 @@ The suite passes 310/310 with quick off and differs in the same 33 cases with it
 Those runs and counts had the pending glow correction on both sides. 12,000 random lists with overlapping buffers gave
 the same output too.
 
+On the Vita, with those three savings and without (`aa4d5d6` against `b755796`), the second drawing of one recorded
+frame at 2x and 333 MHz, each build run once, in ms:
+
+| Recording | Front end | Whole frame |
+| --- | ---: | ---: |
+| God Eater Burst | 283 to 147 | 400 to 263 |
+| God of War | 1,039 to 722 | 1,535 to 1,216 |
+| Jak and Daxter | 2,462 to 1,999 | 3,030 to 2,563 |
+| GTA | 1,082 to 883 | 1,809 to 1,609 |
+
+After that a mesh's vertices are transformed four at a time before its triangles are put together, with the same
+24-bit arithmetic, and only those of drawn triangles are lit and coloured. The backend gets each vertex once, with the
+triangles' indices. A plain drawn vertex takes about 45% fewer Arm instructions in the front end than at `8ae09a7`
+(counted under `qemu-arm`), a culled one fewer still. Over 12,000 random lists in quick mode, the triangles that can
+reach the scissor, their vertices and their raster state are the same as at `8ae09a7`, bit for bit. What differs is
+bookkeeping: which uniforms of an earlier triangle are left over, and how often a texture is decoded. The suite passes
+312/312 in Vita3K 4691 with quick off. These two have not run on a Vita, and the suite not yet with quick on.
+
 On the Vita, at 333 MHz and 960x544, the 14 pictures are identical too. Second drawing of the same recording, in ms:
 
 | Recording | Front end | Change | Whole frame |
