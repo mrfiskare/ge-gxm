@@ -13,20 +13,30 @@ The base was replayed in the same setup, since llvmpipe gives other depths than 
 
 No colour verdict got worse and no depth buffer got further from its reference; 14 depth buffers got closer. Of the
 frames that passed before, three have more differing pixels: NBA Live 10 `6614 ULES01310_0004` (179 to 200) and two
-others by one and two. Four of the 23 frames that now pass are not evidence of a fix: Rockman Dash (`11443
-ULJM05037_0001`, `13910 ULJM05037_0001`) and Silent Hill Origins (`ULES00869_0014`, `_0016`) also change with the
-order of the replay.
+others by one and two.
 
-| What the GE does | Frames that pass now |
+Of the 23 frames that now pass, 12 were drawn wrong by the renderer:
+
+| What the GE does | Frames |
 |---|---|
-| A texture decoded while its alpha did not count is read again once it does | Patlabor `16992`, `17061` (exact) |
-| The low four bits of a buffer's address do nothing | Ultimate Ghosts'n Goblins `12981`, `20728` |
-| Drawing past a buffer's right edge goes on one row below | Tokimeki Memorial 4 and Symphony of the Night (close to exact) |
+| A texture decoded while its alpha did not count is read again once it does | Patlabor `16992`, `17061` (both exact) |
+| The low four bits of a buffer's address do nothing | Ultimate Ghosts'n Goblins `12981 _0002`, `20728` |
 | Generated texture coordinates add up in 24 bits | Colin McRae Dirt 2 `13012 _0002` |
 | Coordinates of a textured line are divided by q at every pixel | `16131 ULUS10094_0003` |
-| A sprite's first column is up to nine sixteenths past its left edge | Gran Turismo fonts `14144`, `15802` (exact) |
-| Huge texture coordinates still draw | MLB `9308` |
-| A slope keeps the GE's whole depths where an alpha test cannot fail | The Force Unleashed `9572`, `20148` |
+| A sprite's first column is up to nine sixteenths past its left edge | Gran Turismo `14144`, `15802` (both exact) |
+| Coordinates too large for the shader's floats still draw | MLB `9308 _0001`, `_0002` |
+| A slope keeps the GE's whole depths where no alpha test can fail | The Force Unleashed `9572`, `20148` |
+
+Drawing past a buffer's right edge, which goes on one row below, made no wrong frame pass; it made Tokimeki
+Memorial 4 and Symphony of the Night exact. The other 11 say nothing about the renderer on a console:
+
+- Three were Vita3K's: it leaves out a tile whose first pixel is the region clip's end (Juiced 2 `7295 _0001`,
+  Initial D `8326 ULJM95001`, both frames). They fail again without that one change.
+- Four were the recording converter's: a texture recorded with too few bytes was filled up with zeros
+  (`16131 ULUS10581_0002`, Ridge Racer 2 `20839 _0002`, Need for Speed Carbon `21780`, MLB `9308 _0003`). They fail
+  again with the old converter.
+- Four change with the order of the replay: Rockman Dash (`11443 ULJM05037_0001`, `13910 ULJM05037_0001`) and Silent
+  Hill Origins (`ULES00869_0014`, `_0016`).
 
 - **Built-in suite:** 308/308. **PSP probes:** 105/107; `pixel-14` and `pixel-15` differ, as before.
 - **Host:** 88 GE tests and 10 Python tests pass.
