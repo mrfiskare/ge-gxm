@@ -392,7 +392,7 @@ impl Vram {
     /// Gives up a buffer, its pixels back in guest memory.
     fn evict(&mut self, host: &Host, index: usize) -> Result<(),i32> {
         let s = self.held[index].surface;
-        self.store(host, index, 0..BLOCKS)?;
+        self.store(host, index)?;
         let mine = index as u8+1;
         for owner in &mut self.owner { if *owner & !NEWER == mine { *owner = 0; } }
         self.held[index].live = false;
@@ -529,7 +529,6 @@ impl Vram {
         let (base, pitch) = (target.depth & (VRAM-1), target.depth_stride*2);
         let mut dirty_depths = 0u8;
         let mut dirty_owners = 0u32;
-        let (mut low, mut high) = (usize::MAX, 0usize);
         for y in rect[1]..rect[3] {
             let row_base = base + y*pitch;
             let from = (row_base + rect[0]*2) & !(Layout::RUN-1);
@@ -546,8 +545,6 @@ impl Vram {
                 let owner = self.owner[block];
                 if owner & NEWER != 0 && (writes || s & !NEWER != mine) {
                     dirty_owners |= 1u32 << ((owner & !NEWER) - 1);
-                    low = low.min(block);
-                    high = high.max(block + 1);
                 }
                 off += Layout::RUN;
             }
@@ -555,10 +552,8 @@ impl Vram {
         for d in 0..DEEP {
             if dirty_depths & (1 << d) != 0 { self.store_depth(host, d)?; }
         }
-        if low < high {
-            for c in 0..MAX {
-                if dirty_owners & (1u32 << c) != 0 { self.store(host, c, low..high)?; }
-            }
+        for c in 0..MAX {
+            if dirty_owners & (1u32 << c) != 0 { self.store(host, c)?; }
         }
         let mut missing = [0u32; (VRAM/Layout::RUN/32) as usize];
         let (mut first_row, mut last_row) = (u32::MAX, 0u32);
@@ -679,16 +674,18 @@ impl Vram {
         result
     }
 
-    /// Writes back what this buffer has newer in these blocks.
-    fn store(&mut self, host: &Host, index: usize, range: core::ops::Range<usize>) -> Result<(),i32> {
+    /// Writes back all this buffer has newer, also where only a few rows are
+    /// asked for: each time the GPU has to finish first, which takes far
+    /// longer than the rows, and games go on to the next ones, strip by strip.
+    fn store(&mut self, host: &Host, index: usize) -> Result<(),i32> {
         let (Some(buffers), Some(write)) = (host.buffers, host.write) else { return Ok(()) };
         let s = self.held[index].surface;
         let mine = index as u8+1 | NEWER;
         let (bpp, pitch, base) = (s.bpp(), s.pitch(), s.offset());
         let size = (pitch*s.height).min(VRAM-base);
         // A backend that has no such pixels leaves guest memory as it is.
-        let mut block = range.start.max((base/BLOCK) as usize);
-        let end = range.end.min((base+size).div_ceil(BLOCK) as usize);
+        let mut block = (base/BLOCK) as usize;
+        let end = (base+size).div_ceil(BLOCK) as usize;
         while block < end {
             if self.owner[block] != mine { block += 1; continue }
             let inside = |block: usize| ((block as u32*BLOCK).max(base)-base, ((block as u32+1)*BLOCK).min(base+size)-base);
@@ -750,7 +747,7 @@ impl Vram {
             let mut block = range.start;
             while block < range.end {
                 let owner = vram.owner[block];
-                if owner & NEWER != 0 { vram.store(host, (owner & !NEWER) as usize-1, block..range.end)?; }
+                if owner & NEWER != 0 { vram.store(host, (owner & !NEWER) as usize-1)?; }
                 // A host that takes no pixels back leaves the block as it is.
                 block += 1;
             }
@@ -859,14 +856,13 @@ impl Vram {
         let mine = index as u8+1;
         let mut missing = [0u32;BLOCKS/32];
         let (mut first, mut last) = (usize::MAX, 0);
-        let end = Self::blocks(s.offset(), (s.pitch()*(rect[3]-1) + rect[2]*s.bpp()).min(VRAM-s.offset())).end;
         let mut bumped = false;
         for range in self.spans(&s, &rect) {
             for block in range {
                 let owner = self.owner[block];
                 if owner & !NEWER != mine {
                     if self.deeper(block..block+1) { self.surface_depth(host, block..block+1)?; }
-                    if owner & NEWER != 0 { self.store(host, (owner & !NEWER) as usize-1, block..end)?; }
+                    if owner & NEWER != 0 { self.store(host, (owner & !NEWER) as usize-1)?; }
                     if owner != 0 { bumped = true; }
                     self.owner[block] = mine;
                     missing[block/32] |= 1<<(block%32);
@@ -1246,6 +1242,25 @@ mod tests {
             .buffer(0x100000, 512, 3).texture([0,0,64,64], 0x0401_0000, 1024, 0, 0x606), &mut screen);
         // 0xf808 is red 8, green 0, blue 31 and 0x8010 red 16, green 0, blue 16.
         assert_eq!((screen.word(0x100000), screen.word(0x100004)), (0xffff_0042, 0xff84_0084));
+    }
+    /// A buffer used on as another format, or read as one, strip by strip,
+    /// goes back to memory once and not for each strip.
+    #[test]
+    fn strips_of_a_drawn_buffer_are_written_back_together() {
+        for read in [false, true] {
+            let mut screen = Screen::new();
+            let ge = ge_create();
+            let mut list = List::new();
+            list.buffer(0x20000, 512, 3).rect([0,0,480,128], 0xff123456);
+            if read { list.buffer(0x100000, 512, 3); } else { list.buffer(0x20000, 1024, 0); }
+            for y in (0..128).step_by(16) {
+                if read { list.texture([0,y,64,y+16], 0x0402_0000 + y*2048, 1024, 0, 0x40a); }
+                else { list.rect([0,y,64,y+16], 0xff0000ff); }
+            }
+            list.run(&mut screen, ge);
+            assert_eq!(screen.stores, 1, "read {read}");
+            unsafe { ge_destroy(ge); }
+        }
     }
     #[test]
     fn what_is_drawn_from_a_texture_over_its_own_buffer_is_kept() {
