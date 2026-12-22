@@ -137,7 +137,11 @@ int ge_run_memory(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, GeDraw
  * least until it is given another. Without it, no texture is kept.
  * `aside`, which may be NULL, makes room for a copy of a buffer that a draw
  * samples and draws into, and answers as `reserve` does: 1 asks for another
- * buffer to be given up first. */
+ * buffer to be given up first.
+ * `forget_depth`, which may be NULL, gives up the depth behind a buffer once
+ * guest memory has its values, or with NULL the one used longest ago: 1, 0 if
+ * there was none, or an error. With it, neither `reserve` nor `aside` may give
+ * up depth on its own: a later frame may still test against it. */
 typedef struct {
     int (*reserve)(void *, const GeSurface *);
     int (*store)(void *, const GeSurface *, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch);
@@ -145,6 +149,7 @@ typedef struct {
     int (*depth)(void *, const GeSurface *, uint32_t rows, const uint32_t **values, uint32_t *pitch);
     int (*texture)(void *, uint32_t serial);
     int (*aside)(void *, const GeSurface *);
+    int (*forget_depth)(void *, const GeSurface *);
 } GeBuffers;
 int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
 /* Call before anything but the list touches video memory: the CPU, or a

@@ -44,6 +44,9 @@ typedef struct {
 /* Room for a buffer and its depth, if it has one: 0, 1 if there is none, or an error. */
 int surfaces_reserve(Surfaces *, const GeSurface *);
 void surfaces_forget(Surfaces *, const GeSurface *);
+/* Gives up the depth behind this buffer, or with NULL the one wanted longest
+ * ago: 1, or 0 if there is none. */
+int surfaces_forget_depth(Surfaces *, const GeSurface *);
 void surfaces_forget_all(Surfaces *);
 void surfaces_destroy(Surfaces *);
 Color *surfaces_color(Surfaces *, const GeSurface *);
@@ -54,8 +57,7 @@ Depth *surfaces_depth(Surfaces *, const GeSurface *);
 const Depth *surfaces_depth_at(const Surfaces *, uint32_t address, uint32_t stride);
 /* Somewhere to copy this buffer to, or NULL if there is no room. */
 Color *surfaces_shade(Surfaces *, const GeSurface *);
-/* Makes that room, giving up depth other than this buffer's own: 0, or 1 if
- * it takes another buffer's. */
+/* Makes that room: 0, or 1 if there is none. */
 int surfaces_reserve_shade(Surfaces *, const GeSurface *);
 SceGxmRenderTarget *surfaces_shape(Surfaces *, uint32_t width, uint32_t height);
 /* Gives up every render target, none of which may be in use. */

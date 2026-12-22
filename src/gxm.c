@@ -1254,8 +1254,13 @@ static int room_aside(void *p, const GeSurface *of) {
     g->work.evictions += rc == 1;
     return rc;
 }
-static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL, room_aside};
-static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held, room_aside};
+static int forget_depth(void *p, const GeSurface *of) {
+    GeGxm *g = ((Submission *)p)->g;
+    int rc = split(g);
+    return rc ? rc : surfaces_forget_depth(&g->surfaces, of);
+}
+static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL, room_aside, forget_depth};
+static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held, room_aside, forget_depth};
 static const GeBuffers *calls(const GeGxm *g) { return g->kept.memory ? &keeping_calls : &buffer_calls; }
 
 /* Whether the region clip alone makes the scissor: it leaves whole tiles of 32
