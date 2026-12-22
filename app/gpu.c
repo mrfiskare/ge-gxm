@@ -140,7 +140,8 @@ int gpu_init(void) {
     /* Per-frame scratch for vertices and decoded textures: a recorded game
      * frame (tools/ppplay.py) holds thousands of batches, so this is sized
      * for one of those rather than for the built-in fixtures. */
-    GeGxmMemory memory = {.arena_bytes = ARENA_BYTES, .buffer_bytes = BUFFER_BYTES};
+    GeGxmMemory memory = {.arena_bytes = ARENA_BYTES, .buffer_bytes = BUFFER_BYTES,
+        .fragment_ring = FRAGMENT_RING, .vdm_ring = VDM_RING};
     memory.arena = alloc("ge-upload", memory.arena_bytes, 0, NULL);
     memory.buffers = alloc("ge-buffers", memory.buffer_bytes, 4, NULL);
     memory.readback = alloc("ge-readback", GE_GXM_READBACK, 0, NULL);

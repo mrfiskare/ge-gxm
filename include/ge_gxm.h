@@ -29,6 +29,10 @@ typedef struct {
      * here. */
     void *textures;
     uint32_t texture_bytes;
+    /* The sizes of the context's own fragment and VDM ring buffers, 0 for
+     * GXM's defaults. One scene cannot use more than they hold, so a frame
+     * with very many draws is split into several. */
+    uint32_t fragment_ring, vdm_ring;
 } GeGxmMemory;
 enum { GE_GXM_READBACK_STRIDE = 1024, GE_GXM_READBACK_ROWS = 544,
     GE_GXM_READBACK = GE_GXM_READBACK_STRIDE*GE_GXM_READBACK_ROWS*4 };

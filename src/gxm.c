@@ -30,13 +30,13 @@ static const unsigned fast_pixel_index[11] = {0, 1, 19, 20, 21, 22, 23, 27, 28, 
 /* A texture kept from one frame to the next: where it lies, how much room it
  * takes, and the last scene that samples it. */
 typedef struct { uint32_t serial, at, size, used; } Texture;
-enum { TEXTURES = 256, PALETTE_BYTES = 256*4 };
+enum { TEXTURES = 256, PALETTE_BYTES = 256*4, FRAGMENTS = 20 };
 struct GeGxm {
     SceGxmContext *ctx;
     SceGxmShaderPatcher *patch;
     SceGxmShaderPatcherId ids[22];
     SceGxmVertexProgram *vs[4];
-    SceGxmFragmentProgram *fs[20];
+    SceGxmFragmentProgram *fs[FRAGMENTS];
     /* General and fixed LOD fragment programs, with and without depth. */
     const SceGxmProgramParameter *pixel_params[4][PIXEL];
     const SceGxmProgramParameter *fast_params[2][11];
@@ -73,6 +73,9 @@ struct GeGxm {
     unsigned seg_count;
     uint32_t seg_tail;
     uint32_t scene_start;
+    /* What the open scene has taken of the context's rings, uniform bytes and
+     * draws, what the scene before it has, and what the two may take. */
+    struct { uint32_t uniforms, draws, before_uniforms, before_draws, most_uniforms, most_draws, largest; uint32_t of[FRAGMENTS]; } ring;
     int async_dirty;
     /* What the lists cost since ge_gxm_begin, and the clock for it. */
     GeGxmWork work;
@@ -122,6 +125,12 @@ struct GeGxm {
 
 static int flush_batch(GeGxm *g);
 
+/* Room for all the uniforms of a fragment program, `fs[fragment]`. */
+static int uniforms(GeGxm *g, unsigned fragment, void **out) {
+    g->ring.uniforms += g->ring.of[fragment];
+    return sceGxmReserveFragmentDefaultUniformBuffer(g->ctx, out);
+}
+
 static void recycle(GeGxm *g) {
     g->used = g->table_end;
     g->seg_tail = g->table_end;
@@ -169,6 +178,17 @@ static int arena_wait_fence(GeGxm *g, uint32_t fence) {
         *g->completion = g->sequence;
     }
     arena_release(g, *g->completion);
+    return rc;
+}
+
+/* Waits until every ended scene is drawn. */
+static int wait_earlier(GeGxm *g) {
+    uint32_t seq = g->segments[g->seg_count-1].seq;
+    if (fence_done(*g->completion, seq)) return arena_wait_fence(g, seq);
+    uint32_t from = g->clock ? g->clock() : 0;
+    int rc = arena_wait_fence(g, seq);
+    ++g->work.waits;
+    if (g->clock) g->work.wait_us += g->clock() - from;
     return rc;
 }
 
@@ -343,6 +363,12 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         (const SceGxmProgram *)pixel_fast_lin_depth_f,
         (const SceGxmProgram *)pixel_fast_batched_f, (const SceGxmProgram *)pixel_fast_depth_batched_f,
         (const SceGxmProgram *)pixel_fast_lin_depth_batched_f};
+    /* An eighth stays free for what GXM and other users of the context put
+     * there. That a draw takes at most 96 bytes of the VDM ring is a guess. */
+    uint32_t fragment_ring = memory->fragment_ring ? memory->fragment_ring : SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE;
+    uint32_t vdm_ring = memory->vdm_ring ? memory->vdm_ring : SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE;
+    g->ring.most_uniforms = fragment_ring - fragment_ring/8;
+    g->ring.most_draws = (vdm_ring - vdm_ring/8)/96;
     int rc;
     /* A scene's notification has to lie in the region GXM sets aside for
      * them: a console refuses to end the scene with any other address. */
@@ -456,6 +482,8 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
              * behind: the varyings are matched against that one. */
             programs[i == 8 || i == 12 || i == 13 ? 2 : i>=6 ? 10 : i==4 || i==5 ? 5 : i == 2 ? 2 : 0], &g->fs[i]);
         if (rc) goto fail;
+        g->ring.of[i] = (sceGxmProgramGetDefaultUniformBufferSize(programs[fragment_id[i]]) + 15u) & ~15u;
+        if (g->ring.of[i] > g->ring.largest) g->ring.largest = g->ring.of[i];
     }
     for (unsigned i = 0; i < INDEX_COUNT; ++i) ((uint16_t *)g->arena)[i] = i;
     /* The textured vertex program's clip limits never change, so they live in
@@ -540,6 +568,7 @@ static int flush_batch(GeGxm *g) {
     memcpy(vptr, g->batch.verts, count * 3u * sizeof(Shaded));
     g->work.vertex_bytes += vbytes + pbytes;
     ++g->work.submits;
+    ++g->ring.draws;
     memcpy(pptr, g->batch.planes, pbytes);
 
     SceGxmContext *ctx = g->ctx;
@@ -603,7 +632,7 @@ static int flush_batch(GeGxm *g) {
         && (frag == 19 || memcmp(g->state.batch_lod, g->batch.uv_lod, sizeof g->batch.uv_lod) == 0);
     if (!rc && !same_u) {
         void *f = NULL;
-        rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
+        rc = uniforms(g, frag, &f);
         if (!rc) {
             if (frag == 19) {
                 rc = sceGxmSetUniformDataF(f, g->fast_lin_batched_params[0], 0, 4, g->batch.size_info);
@@ -637,8 +666,11 @@ static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     }
     int frc = flush_batch(g);
     if (frc) return frc;
-    if (g->seg_count == MAX_ARENA_SEGMENTS) {
-        int wr = arena_wait_fence(g, g->segments[0].seq);
+    /* One earlier scene may still be drawing while this one is recorded, so
+     * that the GPU always has the next one. With more of them in flight,
+     * Vita3K 4691 draws some recorded frames wrong. */
+    if (g->seg_count) {
+        int wr = wait_earlier(g);
         if (wr) return wr;
     }
     g->open = 0;
@@ -655,6 +687,8 @@ static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     g->segments[g->seg_count].seq = seq;
     g->segments[g->seg_count].end = g->used;
     ++g->seg_count;
+    g->ring.before_uniforms = g->ring.uniforms;
+    g->ring.before_draws = g->ring.draws;
     g->async_dirty = 1;
     g->texture_bytes = 0;
     g->last_texture = NULL;
@@ -792,6 +826,7 @@ static int begin(GeGxm *g, const GeSurface *target) {
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, depth ? &depth->surface : NULL);
     if (rc) return rc;
     g->open = 1;
+    g->ring.uniforms = g->ring.draws = 0;
     ++g->work.scenes;
     g->bare = !depth;
     g->scene_start = g->used;
@@ -822,6 +857,7 @@ static int begin_copy(GeGxm *g) {
     int rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &g->copy, NULL);
     if (rc) return rc;
     g->open = 1;
+    g->ring.uniforms = g->ring.draws = 0;
     g->scene_start = g->used;
     memset(&g->target, 0, sizeof g->target);
     context(g, 1);
@@ -857,7 +893,7 @@ static int copy_quad_rows(GeGxm *g, const SceGxmTexture *t, unsigned width, unsi
     sceGxmSetVertexProgram(g->ctx, g->vs[3]);
     sceGxmSetFragmentProgram(g->ctx, g->fs[7]);
     if (!rc) rc = sceGxmSetVertexUniformBuffer(g->ctx, 1, g->arena + INDEX_BYTES);
-    if (!rc) rc = sceGxmReserveFragmentDefaultUniformBuffer(g->ctx, &f);
+    if (!rc) rc = uniforms(g, 7, &f);
     for (unsigned i = 0; i < PIXEL && !rc; ++i)
         if (g->pixel_params[0][i]) rc = sceGxmSetUniformDataF(f, g->pixel_params[0][i], 0, 4, pixel[i]);
     return rc ? rc : quad_rows(g, 3, width, row0, row1, u, v*row0/height, v*row1/height);
@@ -871,7 +907,7 @@ static int copy_quad(GeGxm *g, const SceGxmTexture *t, unsigned width, unsigned 
     int rc = sceGxmSetFragmentTexture(g->ctx, 0, t);
     sceGxmSetVertexProgram(g->ctx, g->vs[1]);
     sceGxmSetFragmentProgram(g->ctx, g->fs[13]);
-    if (!rc) rc = sceGxmReserveFragmentDefaultUniformBuffer(g->ctx, &f);
+    if (!rc) rc = uniforms(g, 13, &f);
     if (!rc) rc = sceGxmSetUniformDataF(f, g->tint, 0, 4, white);
     return rc ? rc : quad_rows(g, 1, width, 0, height, u, 0, v);
 }
@@ -984,6 +1020,7 @@ static int copy_aside_rows(GeGxm *g, const GeSurface *of, uint32_t row0, uint32_
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &to->surface, NULL);
     if (rc) return rc;
     g->open = 1;
+    g->ring.uniforms = g->ring.draws = 0;
     g->scene_start = g->used;
     memset(&g->target, 0, sizeof g->target);
     context(g, g->scale);
@@ -1202,6 +1239,17 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     /* The scene follows the buffer the draw draws into. */
     if (!g->open || memcmp(&g->target, &r->target, sizeof g->target)) {
         int rc = begin(g, &r->target);
+        if (rc) return rc;
+    }
+    /* A batch that waits and this draw each take uniforms once at most. The
+     * earlier scene's share is only free again once that scene is done. */
+    {
+        uint32_t uniform = g->ring.uniforms + 2*g->ring.largest, draws = g->ring.draws + 2;
+        int rc = 0;
+        if (g->seg_count && (uniform + g->ring.before_uniforms > g->ring.most_uniforms
+            || draws + g->ring.before_draws > g->ring.most_draws))
+            rc = wait_earlier(g);
+        if (!rc && (uniform > g->ring.most_uniforms || draws > g->ring.most_draws)) rc = begin(g, &r->target);
         if (rc) return rc;
     }
     if (g->bare && (r->depth_test || r->depth_write)) return -25;
@@ -1537,7 +1585,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     if (fragment==6) {
         float origin[]={r->planes[3][0],r->planes[3][1],16.0f/g->scale,r->planes[3][3]};
         float fog[]={r->fog_color&255,(r->fog_color>>8)&255,(r->fog_color>>16)&255,0};
-        int rc=sceGxmReserveFragmentDefaultUniformBuffer(ctx,&f);
+        int rc=uniforms(g,fragment,&f);
         g->state.pixels=0;
         if (!rc && !g->state.vertex_buffer) {
             rc=sceGxmSetVertexUniformBuffer(ctx,1,g->arena+INDEX_BYTES);
@@ -1559,7 +1607,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         float minmax[4] = {eq>=3,eq==4,0,0};
         float path[4] = {!r->blend ? 2 : r->equation==0x32 ? 0 : 3,0,0,0};
         const float *dynamic[] = {coeff[0],coeff[1],factors,minmax,path};
-        int rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
+        int rc = uniforms(g, fragment, &f);
         if (rc) return rc;
         g->state.pixels=0;
         for (unsigned i = 0; i < sizeof(blend_state)/sizeof(blend_state[0]); ++i) if (g->blend_params[advanced][i]) {
@@ -1628,7 +1676,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         /* The GE integer path's uniforms are the only ones its draws write,
          * and they are compared below: nothing is reserved for them here. */
         if (!rc && !f && !generic && !depth_load) {
-            rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
+            rc = uniforms(g, fragment, &f);
             g->state.pixels = 0;
         }
         if (advanced) {
@@ -1665,7 +1713,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
         float size_h = (feedback || (textured && r->texture_levels == 1) ? r->pixel[0][1] : textured ? r->texture_height : 1) * factor;
         if (fast_opaque) {
             float size_info[4] = {size_w, size_h, r->pixel[0][2], r->pixel[0][3]};
-            int rc = f ? 0 : sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
+            int rc = f ? 0 : uniforms(g, fragment, &f);
             if (fragment == 16) {
                 if (size_w != g->last_size_w || size_h != g->last_size_h) {
                     g->last_size_w = size_w; g->last_size_h = size_h;
@@ -1705,7 +1753,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
             /* A draw that wants exactly the uniforms the last one wanted keeps
              * them: reserving a buffer means filling all of it again. */
             if (!g->state.pixels || memcmp(g->state.pixel,pixel,sizeof(pixel))) {
-                int rc=f?0:sceGxmReserveFragmentDefaultUniformBuffer(ctx,&f);
+                int rc=f?0:uniforms(g,fragment,&f);
                 const SceGxmProgramParameter *const *params=g->pixel_params[fragment>=10 ? fragment-8 : fragment==9];
                 for (unsigned i=0;i<PIXEL && !rc;i++)
                     if (params[i]) rc=sceGxmSetUniformDataF(f,params[i],0,4,pixel[i]);
@@ -1718,6 +1766,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     rc = sceGxmSetVertexStream(ctx, 0, start);
     if (rc) return rc;
     ++g->work.submits;
+    ++g->ring.draws;
     return sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g->arena, count);
 }
 
