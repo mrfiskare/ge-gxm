@@ -21,10 +21,11 @@ The built-in conformance images are analytic and independent of GXM. Tests compa
 alpha checks in stencil cases. A fractional-edge triangle has an independent 2x oracle; the 960x544
 target is rendered directly. External PSP probes compare actual 1x RGBA output against hardware CRCs.
 The framedump runner compares all available PSP colour images and depth buffers against
-`hrydgard/ppsspp-framedumps` commit `e94a1c214cbda54ec8c9cb8d8a35734239760030`. The last verified full
-Vita3K 4691 results are 294 exact, 768 close, 71 wrong, 5 refused, 0 crashed and 28 without a
-colour reference; depth results are 1,002 exact, 9 within one step, 98 different and 57 not compared.
-The final physical Vita build passed 298 built-in cases and matched 105/107 PSP probes.
+`hrydgard/ppsspp-framedumps` commit `e94a1c214cbda54ec8c9cb8d8a35734239760030`. The last full
+Vita3K 4691 results are 314 exact, 769 close, 48 wrong, 5 refused, 2 timed out and 28 without a
+colour reference, on a software Vulkan driver. The last depth results on a GPU, from before the newest fixes,
+are 1,002 exact, 9 within one step, 98 different and 57 not compared.
+On a physical Vita the newest fixes pass all 308 built-in cases; the build before them matched 105/107 PSP probes.
 See [validation](validation.md) for the depth-mirror sprite feedback correction, its targeted results,
 and the limits of that evidence.
 

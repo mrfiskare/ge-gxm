@@ -112,6 +112,9 @@ struct Textures {
     /// Counts decodes, so a backend can tell new texels at one address from
     /// the same ones it already holds.
     serial: u32,
+    /// Whether every texel of the decode `serial` counts is opaque, once a
+    /// draw has asked.
+    opaque: Option<(u32,bool)>,
     /// The size the registers give what was decoded last. The GE reads only
     /// its first 512 texels each way.
     declared: (u32,u32),
@@ -127,11 +130,16 @@ struct Textures {
 /// as one call runs the list, until the list flushes the texture cache, loads
 /// a palette or copies a block.
 #[derive(Clone,Copy)]
-struct Decoded { primitive: u32, registers: [u32;29], declared: (u32,u32), sizes: [f32;4], result: (u32,u32,u32,*const u8), sources: ([(u32,u32);8],usize) }
+struct Decoded { primitive: u32, registers: [u32;30], declared: (u32,u32), sizes: [f32;4], result: (u32,u32,u32,*const u8), sources: ([(u32,u32);8],usize) }
 impl Decoded {
-    fn registers(ge: &GeState) -> [u32;29] {
-        core::array::from_fn(|i| ge.used(match i { 0..=7 => 0xa0+i, 8..=15 => 0xa8+i-8, 16..=23 => 0xb8+i-16,
-            24 => 0xc2, 25 => 0xc3, 26 => 0xc5, 27 => 0xc6, _ => 0xc8 } as u8))
+    fn registers(ge: &GeState) -> [u32;30] {
+        core::array::from_fn(|i| match i {
+            // Whether the texture function reads the texels' alpha: they are
+            // decoded opaque when it does not.
+            29 => ge.used(0xc9)&0x100,
+            _ => ge.used(match i { 0..=7 => 0xa0+i, 8..=15 => 0xa8+i-8, 16..=23 => 0xb8+i-16,
+                24 => 0xc2, 25 => 0xc3, 26 => 0xc5, 27 => 0xc6, _ => 0xc8 } as u8),
+        })
     }
 }
 #[derive(Clone,Copy)]
@@ -141,9 +149,18 @@ impl TextureCacheLine { const EMPTY:Self=Self{valid:0,bytes:[0;128]}; }
 const NO_LINE:u32=u32::MAX;
 impl Textures {
     const fn new() -> Self { Self { primitive: 0, flush: 1, palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
-        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],lines:[NO_LINE;64],used:[0;64],tick:0,serial:0,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0) } }
+        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],lines:[NO_LINE;64],used:[0;64],tick:0,serial:0,opaque:None,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0) } }
 
     fn flush(&mut self) { self.lines.fill(NO_LINE); self.used.fill(0); self.tick=0; self.last=None; self.flush=self.flush.wrapping_add(1).max(1); }
+    /// Whether every texel of a texture of one level, as decoded last, is
+    /// opaque.
+    fn opaque(&mut self, texels: *const u8, count: usize) -> bool {
+        if let Some((serial,opaque)) = self.opaque { if serial == self.serial { return opaque } }
+        let texels = unsafe { slice::from_raw_parts(texels.cast::<u32>(), count) };
+        let opaque = texels.chunks(64).all(|texels| texels.iter().fold(!0, |all, texel| all & texel) >> 24 == 255);
+        self.opaque = Some((self.serial,opaque));
+        opaque
+    }
     /// Drops cached texture lines overlapping physical VRAM `[lo, hi)` so a
     /// self-aliasing draw re-decodes freshly written target bytes.
     fn invalidate_range(&mut self, lo: u32, hi: u32) {
@@ -656,6 +673,8 @@ struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_
     /// Whether the normals drawn now are a patch's own.
     generated_normals: bool,
     on_screen: bool,
+    /// The rightmost place a corner of the primitive under way was at.
+    reach: f32,
     /// Cached `view * projection` (invalidated on opcodes 0x3c..=0x3f).
     /// Whether any texture/CLUT/transfer register changed since last decode.
     texture_dirty: bool }
@@ -900,7 +919,7 @@ impl Visitor<'_> {
     fn command(&mut self, c: Command, ge: &GeState, mem: &mut impl PspMemory) {
         self.stage.set(0);
         let opcode = c.opcode();
-        if matches!(opcode, 0xa0..=0xc8 | 0xcb | 0xea) { self.texture_dirty = true; }
+        if matches!(opcode, 0xa0..=0xc9 | 0xcb | 0xea) { self.texture_dirty = true; }
         self.error = if !check(c) { -2 } else if opcode == op::PRIM {
             self.primitive(c.data(), ge, mem).unwrap_or_else(|e| e)
         } else if matches!(opcode,op::BEZIER|op::SPLINE) {
@@ -1324,7 +1343,31 @@ impl Visitor<'_> {
         self.draw(data, ge, mem, None)
     }
 
+    /// What a draw puts past the end of the buffer's rows lands on the rows
+    /// below: the GE only works out an address. The region of one narrower
+    /// than the screen is often left as wide as the screen.
     fn draw(&mut self, data: u32, ge: &GeState, mem: &mut impl PspMemory, given: Option<&[Vertex]>) -> Result<i32, i32> {
+        let stride = ge.framebuffer_stride();
+        let right = u32::from(ge.scissor().2).min(ge.used(0x16) & 1023);
+        // Clearing covers every row it reaches from one end to the other.
+        let spills = right >= stride && !ge.is_clear_mode();
+        self.reach = if spills { 0.0 } else { f32::MAX };
+        let drawn = self.draw_rows(data, ge, mem, given, 0)?;
+        // The depth it is tested with does not wrap where the depth buffer's
+        // rows are longer, and a backend's depth is only that of the pixels
+        // it has: a test that may fail leaves those pixels out.
+        if spills && (ge.depth_buffer().1 == stride || ge.used(0x23) == 0 || ge.used(0xde) == 1) {
+            for over in 1..=right/stride.max(1) {
+                if self.reach <= (over*stride) as f32 { break }
+                self.draw_rows(data, ge, mem, given, over)?;
+            }
+        }
+        Ok(drawn)
+    }
+
+    /// Draws a primitive, moved `over` whole rows of the buffer to the left
+    /// and as many pixels down.
+    fn draw_rows(&mut self, data: u32, ge: &GeState, mem: &mut impl PspMemory, given: Option<&[Vertex]>, over: u32) -> Result<i32, i32> {
         let stage=&self.stage;
         stage.set(1);
         let count = data & 65535;
@@ -1351,20 +1394,31 @@ impl Visitor<'_> {
         // drawn in; the GE's own buffers are at most a thousand pixels
         // across, and a backend has to hold every one a list draws into.
         let region = ge.used(0x16);
-        let target = Surface { address: ge.framebuffer_address(), stride: ge.framebuffer_stride(),
+        // The GE ignores the low four bits of a buffer's address (PPSSPP
+        // GPUState.h getFrameBufRawAddress, getDepthBufRawAddress).
+        let target = Surface { address: ge.framebuffer_address() & !15, stride: ge.framebuffer_stride(),
             format: ge.framebuffer_pixel_format(),
             width: ge.framebuffer_stride().min((region & 1023) + 1),
-            height: (region >> 10) + 1, depth: ge.depth_buffer().0, depth_stride: ge.depth_buffer().1 };
+            height: (region >> 10) + 1, depth: ge.depth_buffer().0 & !15, depth_stride: ge.depth_buffer().1 };
         if target.stride == 0 { return Err(-45) }
         // Rows past the end of video memory are not followed around to its start.
         let mut target = target;
         let pitch = target.stride*if target.format==3 {4} else {2};
         target.height = target.height.min((vram::VRAM-(target.address&(vram::VRAM-1)))/pitch).max(1);
         let (left, top, right, bottom) = ge.scissor();
+        let right = right.min(region as u16 & 1023);
+        let spills = u32::from(right) >= target.stride;
+        let (over_x, over_y) = (over*target.stride, over);
+        let (left, right) = (u32::from(left).saturating_sub(over_x) as u16, u32::from(right).saturating_sub(over_x) as u16);
+        let (top, bottom) = (top+over_y as u16, bottom+over_y as u16);
+        let shift = [over_x as f32, over_y as f32];
         // A backend holds no pixels past the buffer's own edge.
         let (right, bottom) = (right.min(target.width as u16 - 1), bottom.min(target.height as u16 - 1));
         let hidden = left > right || top > bottom;
         if hidden && !(f.has_texcoords() || f.has_normals()) { return Ok(0); }
+        // Pixels past the end of a row have the depth of the same rows only in
+        // a depth buffer with rows of the same length.
+        let depth_wraps = over == 0 || target.depth_stride == target.stride;
         let clear = ge.is_clear_mode();
         let textured = !clear && ge.is_texture_enabled();
         let morph_weights = morph_weights(ge, f);
@@ -1447,7 +1501,7 @@ impl Visitor<'_> {
         // The GE compares and keeps whole depths, rounded down from a plane of
         // its own: only that program's depth is the GE's on a slope. Without
         // the test it does not write depth either.
-        let deep = ge.used(0x23)!=0;
+        let deep = ge.used(0x23)!=0 && depth_wraps;
         let minz = ge.used(0xd6).min(65535);
         let maxz = ge.used(0xd7).min(65535);
         let depth_range = !through && (minz > 0 || maxz < 65535);
@@ -1464,7 +1518,7 @@ impl Visitor<'_> {
         } else { None };
         let vp_scale = [0u8, 1, 2].map(|a| nativeres_core::ge_state::float24(ge.used(0x42 + a)));
         let vp_center = [0u8, 1, 2].map(|a| nativeres_core::ge_state::float24(ge.used(0x45 + a)));
-        let vp_off = [ge.used(0x4c) as f32, ge.used(0x4d) as f32];
+        let vp_off = [ge.used(0x4c) as f32 + shift[0]*16.0, ge.used(0x4d) as f32 - shift[1]*16.0];
         let vp_lanes = gesimd::Viewport::of(vp_scale, vp_center);
         let depth_clip_off = ge.used(0x1c) == 0;
         let uv_scale = [0u8, 1].map(|a| nativeres_core::ge_state::float24(ge.used(0x48 + a)));
@@ -1479,6 +1533,13 @@ impl Visitor<'_> {
         let fog_end = if fog { nativeres_core::ge_state::float24(ge.used(0xcd)) } else { 0.0 };
         let fog_slope = if fog { nativeres_core::ge_state::float24(ge.used(0xce)) } else { 0.0 };
         let texgen_src = (ge.used(0xc0) >> 8) & 3;
+        // The texture matrix's rows, which add up in the GE's 24-bit
+        // arithmetic like any other's (PPSSPP TransformUnit.cpp GETexGen).
+        let texgen_rows = (texgen == 1).then(|| {
+            let m = &ge.matrices.texgen;
+            let rows: [f32;16] = core::array::from_fn(|i| if i%4 == 3 { 0.0 } else { m[i/4*3 + i%4] });
+            (rows, gesimd::Matrix::of(&rows))
+        });
         let texgen_which = ge.used(0xc1);
         let tex_filter_mip = (ge.used(0xc6) & 2 != 0) as u32 as f32;
         let tex_wrap_reg = ge.used(0xc7);
@@ -1547,10 +1608,10 @@ impl Visitor<'_> {
             (true, _) => declared,
             (false, _) => (0, 0),
         };
-        self.textures.primitive = self.textures.primitive.wrapping_add(1).max(1);
-        let mut raster = Raster { clear: clear as u32, depth_test: (!clear && ge.used(0x23) != 0) as u32,
+        if over == 0 { self.textures.primitive = self.textures.primitive.wrapping_add(1).max(1); }
+        let mut raster = Raster { clear: clear as u32, depth_test: (!clear && deep) as u32,
             depth_func: ge.used(0xde), depth_write: if clear { ge.clear_writes_depth() } else {
-                ge.used(0x23) != 0 && ge.used(0xe7) == 0
+                deep && ge.used(0xe7) == 0
             } as u32, color_write: (if clear { ge.clear_writes_color() } else { ge.used(0xe8) == 0 }) as u32,
             blend: blend as u32,
             texture_width: tw, texture_height: th, texture_wrap: ge.used(0xc7), texture: core::ptr::null(),
@@ -1579,7 +1640,7 @@ impl Visitor<'_> {
             if shader_stencil.is_some() || partial_clear { raster.pixel[7][3]=alpha_mask as f32; }
             if dither_enabled {
                 for row in 0..4 {
-                    let v=ge.used(0xe2+row as u8);
+                    let v=ge.used(0xe2+(row as u32).wrapping_sub(over_y) as u8%4);
                     raster.pixel[8+row] = core::array::from_fn(|i| ((((v>>(4*i))&15) as i32 ^ 8)-8) as f32);
                 }
             }
@@ -1769,6 +1830,16 @@ impl Visitor<'_> {
                 let need_lod = !(raster.texture_levels <= 1 && (raster.filter & 1) == ((raster.filter >> 8) & 1));
                 let need_gradient = need_lod && level_mode == 0;
                 let write_edges = !skip_edges && level_mode != 1 && level_mode != 3;
+                // A draw whose depth test passes everything takes the depth
+                // the GE gives a slope only if it drops no fragment (gxm.c
+                // slopes), and a later pass over the same triangles compares
+                // with it. An alpha test for more than some value drops none
+                // where the texture is opaque and the vertices are above it.
+                let test = alpha;
+                let passes = raster.depth_func == 1 && raster.depth_write != 0 && raster.shader == 3
+                    && test[0] > 0.0 && test[1] >= 255.0 && test[2] >= 0.0 && test[3] == 255.0
+                    && frame_source.is_none() && levels == 1
+                    && textures.opaque(raster.texture, (raster.texture_width*raster.texture_height) as usize);
                 for (ti, tri) in v.chunks_exact(3).enumerate() {
                     let setup = TriSetup::of(tri);
                     let tri_r = if rs.len() >= (ti + 1) * 3 { Some([rs[ti * 3], rs[ti * 3 + 1], rs[ti * 3 + 2]]) } else { None };
@@ -1777,8 +1848,7 @@ impl Visitor<'_> {
                     let (parts, lod_val, min_below) = if !need_lod {
                         let mut p = parts;
                         if !through && p[4][3] != 0.0 {
-                            p[0][3] /= p[4][3];
-                            p[2][3] /= p[4][3];
+                            for k in [0,2] { p[k][3] = over_one_q(p[k][3], p[4][3]); }
                         }
                         (p, whole, 0.0)
                     } else {
@@ -1791,6 +1861,9 @@ impl Visitor<'_> {
                     raster.pixel[27..29].copy_from_slice(&parts[4..]);
                     (raster.pixel[23],raster.pixel[2][3])=(lod_val,min_below);
                     [raster.pixel[25],raster.pixel[26]]=depth_plane_with(&setup,tri);
+                    if passes {
+                        raster.pixel[13]=if tri.iter().all(|v| (v.rgba>>24) as f32>test[0]+1.0) {[-0.5,255.5,1.0,255.0]} else {test};
+                    }
                     // Only a level that follows q asks which pixel it is of.
                     if write_edges {
                         raster.pixel[30..33].copy_from_slice(&edge_functions(tri));
@@ -1862,10 +1935,12 @@ impl Visitor<'_> {
             centre: [vp_center[0], vp_center[1]],
             scale: [vp_scale[0], vp_scale[1]],
         };
+        let reach = core::cell::Cell::from_mut(&mut self.reach);
         let get_into = |mem: &mut _, i: u32, out: &mut Node| -> Result<(), i32> {
             if let Some(vertices) = given {
                 let v = *vertices.get(i as usize).ok_or(-3)?;
-                *out = Node { v: Vertex {
+                if spills { reach.set(reach.get().max(v.x)); }
+                *out = Node { v: Vertex { x: v.x-shift[0], y: v.y+shift[1],
                     u: if textured { v.u/tw as f32 } else { v.u },
                     v: if textured { v.v/th as f32 } else { v.v }, q:1.0, ..v }, r: 1.0, ..Node::ZERO };
                 return Ok(());
@@ -1941,18 +2016,20 @@ impl Visitor<'_> {
                     // The generated coordinates replace the ones the format
                     // carries, and the texture scale and offset do not apply
                     // to them.
-                    let generated = if texgen == 1 {
-                        let m = &ge.matrices.texgen;
+                    let generated = if let Some((rows, unpacked)) = &texgen_rows {
                         let source = match texgen_src {
                             0 => model,
                             1 => [texcoord[0], texcoord[1], 0.0],
                             2 => gelight::normalized(normal),
                             _ => normal,
                         };
-                        let row = |k: usize| source[0]*m[k] + source[1]*m[3+k] + source[2]*m[6+k] + m[9+k];
+                        let [s, t, q, _] = match unpacked.as_ref().and_then(|m| m.clip(source)) {
+                            Some(sums) => sums,
+                            None => core::array::from_fn(|c| clip_component_fast(source, rows, c)),
+                        };
                         // The third row is the q the raster divides by.
-                        texgen_q = if projective { row(2) } else { 1.0 };
-                        [row(0), row(1)]
+                        texgen_q = if projective { q } else { 1.0 };
+                        [s, t]
                     } else {
                         lighting.as_ref().ok_or(-2)?.shade_map([texgen_which & 3, (texgen_which >> 8) & 3], model, normal)
                     };
@@ -1973,7 +2050,9 @@ impl Visitor<'_> {
                     (out.v, out.r) = screen_r(&clip);
                     out.v.q = texgen_q;
                     out.v.specular = specular;
+                    if spills { reach.set(reach.get().max(out.v.x+shift[0])); }
                 } else {
+                    if spills { reach.set(f32::MAX); }
                     (out.v, out.r) = (Vertex { rgba: color, ..Vertex::default() }, 0.0);
                 }
                 return Ok(());
@@ -1992,7 +2071,8 @@ impl Visitor<'_> {
             // A through-mode depth is the low sixteen bits of the number
             // the vertex holds, which is what the GE keeps of it
             // (ppsspp-ref TransformUnit::ReadVertex, (u16)pos[2]).
-            *out = Node { v: Vertex { x: subpixel(x), y: subpixel(y),
+            if spills { reach.set(reach.get().max(x)); }
+            *out = Node { v: Vertex { x: subpixel(x)-shift[0], y: subpixel(y)+shift[1],
                 z: ((z as i64 as u32) & 0xffff) as f32 / DEPTHS,
                 rgba: color, w: 1.0, fog: 1.0, q: 1.0, specular: 0,
                 u: if textured { u / tw as f32 } else { u },
@@ -2101,6 +2181,10 @@ impl Visitor<'_> {
                         if start == end { continue; }
                         let (q, e) = ge_math::setup_recip((end - start).unsigned_abs());
                         let slope = |d: i64| (d * q) >> (e + 2);
+                        // Transformed, s, t and q walk the line over w, as
+                        // integers like a triangle's, and are divided at every
+                        // pixel (PPSSPP Rasterizer.cpp ComputeLineUV).
+                        let over_w = if walks && !through { line_stq(&a, &b) } else { None };
                         line::line_pixels(x, y, u, v, sc, &mut |px, py, _| {
                             let (major, cross) = if xm { (px, py) } else { (py, px) };
                             let walk = (major as i64 * 16 + 8 - start) * (end - start).signum();
@@ -2123,6 +2207,11 @@ impl Visitor<'_> {
                                 let (col, row) = frame_source.map_or((0.0, 0.0), |(_, r, c, _, _)| (c as f32, r as f32));
                                 ((sx - col) / tw as f32, (sy - row) / th as f32, 1.0)
                             } else {
+                                if let Some(ends) = over_w {
+                                    let (u, v) = divided(ends.map(|(from, to, scale)| mix(from, to) as f64 * scale));
+                                    quad(px, py, px+1, py+1, Vertex { rgba, z, u, v, q: 1.0, ..b });
+                                    return;
+                                }
                                 let (u, v) = if walks { (lerp(a.u, b.u), lerp(a.v, b.v)) } else { (b.u, b.v) };
                                 (u, v, b.q)
                             };
@@ -2186,6 +2275,10 @@ impl Visitor<'_> {
                 let uv=|x,y| if textured { (a.u+(b.u-a.u)*((x-a.x)/(b.x-a.x)),a.v+(b.v-a.v)*((y-a.y)/(b.y-a.y))) } else { (0.,0.) };
                 let (u0,v0)=uv(x0,y0);
                 let (u1,v1)=uv(x1,y1);
+                // A sprite's first column is the one a pixel's center or a
+                // sixteenth more into it, where a triangle's is up to the
+                // center (PPSSPP RasterizerRectangle.cpp, gpu/probe exp30).
+                let x0 = if line::subpixel(x0)&15 == 9 { x0-0.125 } else { x0 };
                 let tl = Vertex { x: x0, y: y0, u:u0, v:v0, ..b };
                 let tr = Vertex { x: x1, y: y0, u:u1, v:v0, ..b };
                 let bl = Vertex { x: x0, y: y1, u:u0, v:v1, ..b };
@@ -3146,6 +3239,27 @@ fn vertex_stq(v:&Vertex,through:bool,scale:(f32,f32))->Option<(f64,f64,f64)> {
     Some((of(v.u,scale.0),of(v.v,scale.1),if v.q==1.0 {r} else {of(v.q,1.0)}))
 }
 
+/// The s, t and q of a line's two ends as integers, and what one of each is
+/// worth: fifteen bits at the exponent of the larger end.
+fn line_stq(a: &Vertex, b: &Vertex) -> Option<[(i64,i64,f64);3]> {
+    let (from, to) = (vertex_stq(a, false, (1.0,1.0))?, vertex_stq(b, false, (1.0,1.0))?);
+    let fixed = |from: f64, to: f64| {
+        let exponent = |v: f64| if v == 0.0 { i32::MIN } else { (v.to_bits() >> 52 & 0x7ff) as i32 - 1023 };
+        let top = exponent(from).max(exponent(to));
+        let shift = if top == i32::MIN { 0 } else { 14 - top };
+        let power = |n: i32| f64::from_bits(((n + 1023) as u64) << 52);
+        ((from * power(shift)) as i64, (to * power(shift)) as i64, power(-shift))
+    };
+    Some([fixed(from.0, to.0), fixed(from.1, to.1), fixed(from.2, to.2)])
+}
+/// s and t over q. The GE samples the last texel where q is not positive.
+fn divided(stq: [f64;3]) -> (f32, f32) {
+    let [s, t, q] = stq.map(|c| ge_math::truncate24(c as f32));
+    if !(q > 0.0) { return (0.999984741, 0.999984741); }
+    let r = f64::from(ge_math::recip(q));
+    ((f64::from(s) * r) as f32, (f64::from(t) * r) as f32)
+}
+
 /// Edges that have every pixel inside.
 const NO_EDGES: [[f32;4];3] = [[0.0;4],[0.0;4],[1.0,1.0,1.0,0.0]];
 /// The triangle's three edges as functions of a pixel, each 0 or more where
@@ -3216,6 +3330,11 @@ fn tri_uv_planes(tri: &[Vertex], tw: u32, th: u32, through: bool) -> Option<([[f
     tri_uv_planes_with(&setup, tri, tw, th, through)
 }
 
+/// The largest that a step of s or t is taken for. A coordinate past the end
+/// of what a float holds would be no number to the shader; so far out, all of
+/// them are on the same edge.
+const FAR_STEP: f32 = 1.0e18;
+fn over_one_q(step: f32, q: f32) -> f32 { (step/q).min(FAR_STEP) }
 /// The shader divides the whole numbers on the planes, so the powers of two
 /// that go with them are put together here: those of s and t over q's, and
 /// q's logarithm in 1/16, which belongs to the mip level. Through mode never
@@ -3223,7 +3342,7 @@ fn tri_uv_planes(tri: &[Vertex], tw: u32, th: u32, through: bool) -> Option<([[f
 fn over_q(mut parts:[[f32;4];6],through:bool)->([[f32;4];6],i32) {
     let q=parts[4][3];
     if through || q==0.0 { return (parts,0) }
-    parts[0][3]/=q; parts[2][3]/=q;
+    for k in [0,2] { parts[k][3]=over_one_q(parts[k][3], q); }
     (parts,texture::ge_log16(q))
 }
 /// What the GE's reciprocal makes of each 1.m, its mantissa's 15 bits: the
@@ -3431,7 +3550,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     ge.textures.last = None;
     let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
-    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, generated_normals: false, on_screen: ge.on_screen, texture_dirty: true };
+    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, generated_normals: false, on_screen: ge.on_screen, reach: f32::MAX, texture_dirty: true };
     let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
     ge.on_screen = visitor.on_screen;
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }
@@ -3753,6 +3872,171 @@ mod tests {
         let mut state = (rig, &mut seen);
         assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(texels), (&raw mut state).cast()) }, 0);
         assert_eq!(seen, 1);
+    }
+
+    /// Two draws of one texture that differ only in whether the texture
+    /// function reads its alpha: the texels of the first have none, and those
+    /// of the second their own.
+    #[test]
+    fn a_texture_is_decoded_again_when_its_alpha_starts_to_count() {
+        extern "C" fn texels(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+            unsafe { (*p.cast::<(Rig,Vec<u32>)>()).1.push((*r).texture.cast::<u32>().read()) };
+            0
+        }
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 {
+            write(unsafe { &raw mut (*p.cast::<(Rig,Vec<u32>)>()).0 }.cast(), address, n)
+        }
+        let mut seen = (Rig::new(), Vec::<u32>::new());
+        seen.0.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011e, 0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0x1600_0000 | 271<<10 | 479,
+            0xd500_0000 | 271<<10 | 479, 0xa000_0800, 0xa808_0008, 0xb800_0303, 0xc300_0002, 0x1e00_0001,
+            0xc900_0003, 0x0406_0002, 0x0100_1000, 0xc900_0103, 0x0406_0002, 0x0100_1000, 0xc900_0003, 0x0406_0002, 0x0f00_0000, 0x0c00_0000]);
+        seen.0.words(0x800, &[0x7fff_7fff; 32]);
+        seen.0.words(0x1000, &[0, 0xffff_ffff, 10<<16 | 10, 100, 8<<16 | 8, 0xffff_ffff, 50<<16 | 50, 100]);
+        let mut ge = Ge::new();
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(texels), (&raw mut seen).cast()) }, 0);
+        assert_eq!(seen.1, [0xffff_ffff, 0x77ff_ffff, 0xffff_ffff]);
+    }
+
+    /// The low four bits of the color and depth buffer's addresses do nothing.
+    #[test]
+    fn a_buffer_starts_at_a_whole_sixteen_bytes() {
+        extern "C" fn targets(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+            unsafe { let to = (*r).target; (*p.cast::<(Rig,Vec<(u32,u32)>)>()).1.push((to.address, to.depth)); }
+            0
+        }
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 {
+            write(unsafe { &raw mut (*p.cast::<(Rig,Vec<(u32,u32)>)>()).0 }.cast(), address, n)
+        }
+        let mut seen = (Rig::new(), Vec::<(u32,u32)>::new());
+        seen.0.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011c, 0x9c19_daaa, 0x9d00_0200, 0x9e08_800f, 0x9f00_0200, 0xd200_0001, 0x2300_0001, 0xde00_0001,
+            0x1600_0000 | 271<<10 | 479, 0xd500_0000 | 271<<10 | 479, 0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+        for (i,(x,y)) in [(0u32,0u32),(400,0),(0,200)].into_iter().enumerate() { seen.0.words(0x1000+i*12, &[0xff00ff00, y<<16 | x, 100]); }
+        let mut ge = Ge::new();
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(targets), (&raw mut seen).cast()) }, 0);
+        assert_eq!(seen.1, [(0x0419_daa0, 0x0408_8000)]);
+    }
+
+    /// Runs a list and keeps each draw's vertices and a copy of its raster.
+    fn rasters(rig: Rig, list: &[u32]) -> Vec<(Vec<Vertex>,Raster)> {
+        type Kept = (Rig,Vec<(Vec<Vertex>,Raster)>);
+        extern "C" fn keep(p: *mut c_void, v: *const Vertex, n: u32, r: *const Raster) -> i32 {
+            unsafe { (*p.cast::<Kept>()).1.push((slice::from_raw_parts(v, n as usize).to_vec(), core::ptr::read(r))); }
+            0
+        }
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 {
+            write(unsafe { &raw mut (*p.cast::<Kept>()).0 }.cast(), address, n)
+        }
+        let mut kept: Kept = (rig, Vec::new());
+        kept.0.words(0, list);
+        let mut ge = Ge::new();
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(keep), (&raw mut kept).cast()) }, 0);
+        kept.1
+    }
+
+    /// What is drawn past the end of a buffer's rows is on the rows below. A
+    /// draw that ends before it is drawn once, and so is one tested with a
+    /// depth buffer whose rows are longer.
+    #[test]
+    fn a_draw_past_the_buffers_rows_goes_on_below_them() {
+        for (region, right, depth, times) in [(479u32, 300u32, None, 2), (479, 256, None, 1), (479, 300, Some(1u32), 2), (479, 300, Some(7), 1), (255, 300, None, 1)] {
+            let mut rig = Rig::new();
+            rig.words(0x1000, &[0xff00_ff00, 10<<16 | 200, 100, 0xff00_ff00, 20<<16 | right, 100]);
+            let mut list = vec![0x1008_0000, 0x0100_1000, 0x1280_011c, 0x9c00_0000, 0x9d00_0100, 0x9e11_0000, 0x9f00_0200, 0xd200_0003,
+                0x1600_0000 | 271<<10 | region, 0xd500_0000 | 271<<10 | 479];
+            if let Some(function) = depth { list.extend([0x2300_0001, 0xde00_0000 | function]); }
+            list.extend([0x0406_0002, 0x0f00_0000, 0x0c00_0000]);
+            let drawn = rasters(rig, &list);
+            assert_eq!(drawn.len(), times, "{region} {right} {depth:?}");
+            let bounds = |v: &[Vertex]| v.iter().fold([f32::MAX,f32::MAX,0.0,0.0f32], |b, v| [b[0].min(v.x), b[1].min(v.y), b[2].max(v.x), b[3].max(v.y)]);
+            assert_eq!(bounds(&drawn[0].0), [200.0, 10.0, 256.0, 20.0]);
+            if times == 2 {
+                assert_eq!(bounds(&drawn[1].0), [0.0, 11.0, 44.0, 21.0]);
+                assert_eq!((drawn[1].1.depth_test, drawn[1].1.depth_write), (0, 0));
+                assert_eq!(drawn[1].1.primitive, drawn[0].1.primitive);
+            }
+        }
+    }
+
+    /// An alpha test that no fragment can fail is none: a slope drawn with a
+    /// depth test that always passes keeps the GE's whole depths then. One
+    /// clear texel or corner and the test stays.
+    #[test]
+    fn an_alpha_test_nothing_can_fail_is_dropped() {
+        for (texel, alpha, dropped) in [(!0u32, 255u32, true), (!0, 0, false), (0x00ff_ffff, 255, false)] {
+            let mut rig = Rig::new();
+            rig.words(0x800, &[[!0; 63].as_slice(), &[texel]].concat());
+            let corner = |x: u32, y: u32, z: u32, a: u32| [0, a<<24 | 0xff_ffff, y<<16 | x, z];
+            rig.words(0x1000, &[corner(0,0,100,255), corner(100,0,900,alpha), corner(0,100,300,255)].concat());
+            let drawn = rasters(rig, &[0x1008_0000, 0x0100_1000, 0x1280_011e, 0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0x1600_0000 | 271<<10 | 479,
+                0xd500_0000 | 271<<10 | 479, 0xa000_0800, 0xa808_0008, 0xb800_0303, 0xc300_0003, 0x1e00_0001, 0xc900_0100,
+                0x5000_0001, 0x2200_0001, 0xdbff_0006, 0x2300_0001, 0xde00_0001, 0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+            assert_eq!(drawn.len(), 1);
+            assert_eq!(drawn[0].1.pixel[13][0] < 0.0, dropped, "{texel:08x} {alpha}");
+        }
+    }
+
+    /// A sprite's first column is one its left edge is up to nine sixteenths
+    /// into; a pixel's center is at eight.
+    #[test]
+    fn a_sprite_starts_a_sixteenth_past_a_pixels_center() {
+        for (sixteenths, column) in [(8u32, 10.5f32), (9, 10.4375), (10, 10.625)] {
+            let mut rig = Rig::new();
+            let x = (10.0 + sixteenths as f32/16.0).to_bits();
+            rig.words(0x1000, &[0xff00_ff00, x, 10f32.to_bits(), 0, 0xff00_ff00, 40f32.to_bits(), 20f32.to_bits(), 0]);
+            let drawn = rasters(rig, &[0x1008_0000, 0x0100_1000, 0x1280_019c, 0x9c00_0000, 0x9d00_0200, 0xd200_0003,
+                0x1600_0000 | 271<<10 | 479, 0xd500_0000 | 271<<10 | 479, 0x0406_0002, 0x0f00_0000, 0x0c00_0000]);
+            assert_eq!(drawn[0].0.iter().fold(f32::MAX, |x, v| x.min(v.x)), column, "{sixteenths}");
+        }
+    }
+
+    /// A line's coordinates are divided at every pixel, and stay on the line's
+    /// own ends where both are as far away.
+    #[test]
+    fn a_lines_coordinates_follow_its_depth() {
+        let end = |u: f32, w: f32| Vertex { u, v: 0.5, w, q: 1.0, ..Vertex::default() };
+        let at = |a: &Vertex, b: &Vertex, part: f64| {
+            divided(line_stq(a, b).unwrap().map(|(from, to, scale)| (from as f64 + (to-from) as f64*part)*scale))
+        };
+        let (near, far) = (end(0.0, 1.0), end(1.0, 3.0));
+        // Halfway on the screen is a quarter of the way there.
+        let (u, v) = at(&near, &far, 0.5);
+        assert!((u-0.25).abs() < 1e-3 && (v-0.5).abs() < 1e-3, "{u} {v}");
+        let (u, _) = at(&near, &end(1.0, 1.0), 0.5);
+        assert!((u-0.5).abs() < 1e-3, "{u}");
+        assert!(line_stq(&near, &end(1.0, 0.0)).is_none());
+        assert_eq!(divided([1.0, 1.0, 0.0]), (0.999984741, 0.999984741));
+    }
+
+    /// A step no float could hold once it is counted in texels is cut to one
+    /// that is as far out.
+    #[test]
+    fn a_coordinate_far_out_stays_a_number() {
+        assert_eq!(over_one_q(8.0, 0.5), 16.0);
+        let step = over_one_q(5.0e36, 1.0e-7);
+        assert!((step*16.0*512.0*65536.0).is_finite());
+    }
+
+    /// Generated coordinates add up in the GE's 24 bits: what a term has below
+    /// the last bit of the largest one is lost.
+    #[test]
+    fn generated_coordinates_add_up_in_24_bits() {
+        let mut rig = Rig::new();
+        rig.words(0x800, &[!0; 64]);
+        let corner = |x: f32, y: f32| [0xffff_ffff, x.to_bits(), y.to_bits(), 0];
+        rig.words(0x1000, &[corner(1.0,0.0), corner(0.0,0.0), corner(0.0,1.0)].concat());
+        let mut list = vec![0x1008_0000, 0x0100_1000];
+        transformed(&mut list);
+        // s is 65536 + x/2 - 65536 for the first corner.
+        list.push(0x4000_0000);
+        for value in [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 65536.0, 0.0, 1.0] { list.push(float(0x41, value)); }
+        list.extend([0x1200_019c, 0xa000_0800, 0xa808_0008, 0xb800_0303, 0xc300_0003, 0x1e00_0001, 0xc900_0003, 0xc000_0001,
+            0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+        let drawn = rasters(rig, &list);
+        assert!(!drawn.is_empty());
+        assert!(drawn.iter().flat_map(|d| &d.0).all(|v| v.u == 65536.0), "{:?}", drawn[0].0.iter().map(|v| v.u).collect::<Vec<_>>());
     }
 
     /// What each draw was given: the vertices, and the raster's first texel.

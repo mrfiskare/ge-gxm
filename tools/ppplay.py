@@ -26,6 +26,10 @@ from ppdmp import packets, recordings
 
 BASE = 0x0800_0000
 ALIGN = 16
+# PPSSPP maps a recording's data in pieces of this size (Playback.cpp SLAB_SIZE).
+SLAB = 1 << 20
+# The longest texture block that may be short of bytes, and how many follow it.
+SHORT = 4096
 VRAM = 0x0020_0000
 # The app's JOB_MEMORY (app/main.c).
 LIMIT = 40 << 20
@@ -129,9 +133,22 @@ def needed_targets(frame, version):
     return {n >> 1 for n in needed}
 
 
+def texture_tail(start, length, buf):
+    """What lies in memory after a texture block when PPSSPP replays it.
+    A recording can hold too few bytes of a swizzled texture less than eight
+    rows high, and the GE reads on into what follows. PPSSPP maps the
+    recording's data a slab at a time (Playback.cpp BufMapping), so what follows
+    is the recording's next bytes. A block that is not aligned or crosses a slab
+    is mapped alone."""
+    if start % ALIGN or start // SLAB != (start+length-1) // SLAB or length > SHORT:
+        return b''
+    return bytes(buf[start+length:min(start+length+SHORT, (start//SLAB+1)*SLAB)])
+
+
 class Builder:
-    def __init__(self, frame, version):
+    def __init__(self, frame, version, tails=()):
         self.frame, self.version = frame, version
+        self.tails = dict(tails)
         self.commands, self.queued = [], []
         self.window, self.known = bytearray(), {}
         # A block that another begins with needs no place of its own: a game
@@ -156,10 +173,11 @@ class Builder:
         self.counts = dict.fromkeys(('registers', 'resources', 'writes', 'write_bytes', 'kept_out', 'other_memory',
             'edram_translation', 'repeated_context', 'writes_over_drawn', 'drawn_over_written', 'prims'), 0)
 
-    def place(self, payload):
+    def place(self, payload, tail=b''):
         """Where in the window these bytes are. A recording repeats the same
-        texture or vertex block many times, and PPSSPP maps each one once."""
-        payload = self.longer.get(payload, payload)
+        texture or vertex block many times, and PPSSPP maps each one once.
+        `tail` is what follows them."""
+        payload = self.longer.get(payload, payload) + tail
         if payload not in self.known:
             self.window += bytes(-len(self.window) % ALIGN)
             self.known[payload] = len(self.window)
@@ -355,7 +373,7 @@ class Builder:
                     payload += bytes(len(payload))
                 self.point(0xb2, 0xb3, self.place(payload), self.regs[0xb3] & 0xffff)
             elif 0x10 <= kind <= 0x17:
-                level, at = kind-0x10, self.place(payload)
+                level, at = kind-0x10, self.place(payload, self.tails.get(i, b''))
                 if self.tex[level] != (at,):
                     self.point(0xa0+level, 0xa8+level, at, self.bufw[level])
                     self.tex[level] = (at,)
@@ -428,7 +446,14 @@ class Builder:
 def convert(data, limit=LIMIT):
     """A recording as a job and what there is to know about it."""
     version, = struct.unpack_from('<I', data, 8)
-    builder = Builder([(kind, bytes(payload)) for kind, payload in packets(data)], version)
+    frame, tails = [], {}
+    for i, (kind, payload, start, buf) in enumerate(packets(data, places=True)):
+        frame.append((kind, bytes(payload)))
+        # Only the first level. The PSP reference of 14614 ULUS10455_0001 did not
+        # find these bytes after its DXT1 levels of 2x2 and 1x1.
+        if kind == 0x10:
+            tails[i] = texture_tail(start, len(payload), buf)
+    builder = Builder(frame, version, tails)
     builder.run()
     job = builder.job(limit)
     address, stride, form = builder.display
