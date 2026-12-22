@@ -157,8 +157,8 @@ int gpu_init(void) {
 int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, GpuJob *job, const uint32_t **pixels, uint32_t *stride) {
     void (*progress)(const char *, uint32_t, int) = job ? job->progress : NULL;
     if (progress) progress("begin", 0, 0);
-#ifdef GE_QUICK
-    ge_quick(ge, 1);
+#ifdef SUITE_QUICK
+    ge_quick(ge, SUITE_QUICK);
     ge_gxm_set_quick(backend, 1);
 #endif
     CALL(ge_gxm_begin(backend, scale));
@@ -179,7 +179,7 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, G
     step("run", rc);
     if (progress) progress("end-scene", 0, rc);
     int ended = step("end", ge_gxm_end(backend));
-#ifdef GE_QUICK
+#ifdef SUITE_QUICK
     if (!ended) ended = step("quick program", ge_gxm_quick_error(backend));
 #endif
     if (!rc) rc = ended;

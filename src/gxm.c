@@ -18,6 +18,12 @@ enum { BATCH_MAX_TRIS = 256, INDEX_COUNT = BATCH_MAX_TRIS * 3, INDEX_BYTES = IND
     /* The quick programs, one for each way to blend that a draw has asked for. */
     QUICK = ANY + 2, QUICK_COUNT = 64, QUICK_UNIFORMS = 7,
     QUICK_IDS = 24,
+    /* The programs that move a mesh's vertices themselves (mesh.cg): by lights,
+     * bones and texture coordinates, and a vertex program for each of the
+     * GE's formats they are used with. `vs` in the state is this and more. */
+    MESH_PROGRAMS = 27, MESH_FORMATS = 128, MESH = 4,
+    /* 128 lines of two floats. */
+    LINE_BYTES = 1024,
     MAX_ARENA_SEGMENTS = 16 };
 #ifndef ENABLE_LIN_BATCH
 #define ENABLE_LIN_BATCH 0
@@ -55,6 +61,15 @@ struct GeGxm {
     SceGxmShaderPatcherId ids[QUICK_IDS+4];
     SceGxmVertexProgram *vs[4];
     SceGxmFragmentProgram *fs[FRAGMENTS];
+    struct {
+        SceGxmShaderPatcherId ids[MESH_PROGRAMS];
+        const SceGxmProgramParameter *wvp[MESH_PROGRAMS];
+        uint32_t keys[MESH_FORMATS];
+        SceGxmVertexProgram *vs[MESH_FORMATS];
+        unsigned count, last;
+        /* Where the GE's reciprocals are as lines. */
+        uint32_t lines;
+    } mesh;
     int quick;
     uint32_t quick_keys[QUICK_COUNT];
     unsigned quick_count;
@@ -119,14 +134,14 @@ struct GeGxm {
      * pixel uniforms are only skipped while the draws keep asking for the
      * same ones. */
     struct {
-        unsigned held, pixels, vertex_buffer, wvp_set, batch_uniforms, batch_uniform_frag;
+        unsigned held, pixels, vertex_buffer, wvp_set, lines, batch_uniforms, batch_uniform_frag;
         /* The texture the context has bound, which a draw asking for the
          * same arena texels, size and wrapping keeps. A buffer read back as
          * a texture is never kept: it is bound to live pixels. */
         const void *texels;
         unsigned texture_width, texture_height, texture_wrap;
         uint32_t scissor[4];
-        unsigned depth_func, depth_write, vs, fragment;
+        unsigned depth_func, depth_write, vs, fragment, cull;
         float pixel[PIXEL][4];
         float quick[QUICK_UNIFORMS][4];
         unsigned sampling;
@@ -365,6 +380,8 @@ void ge_gxm_destroy(GeGxm *g) {
         if (g->fs[i]) sceGxmShaderPatcherReleaseFragmentProgram(g->patch, g->fs[i]);
     for (unsigned i = 0; i < sizeof(g->vs)/sizeof(g->vs[0]); ++i)
         if (g->vs[i]) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->vs[i]);
+    for (unsigned i = 0; i < g->mesh.count; ++i) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->mesh.vs[i]);
+    for (unsigned i = 0; i < MESH_PROGRAMS; ++i) if (g->mesh.ids[i]) sceGxmShaderPatcherUnregisterProgram(g->patch, g->mesh.ids[i]);
     surfaces_destroy(&g->surfaces);
     ge_room_destroy(g->kept.room);
     while (g->registered) sceGxmShaderPatcherUnregisterProgram(g->patch, g->ids[--g->registered]);
@@ -372,7 +389,7 @@ void ge_gxm_destroy(GeGxm *g) {
 }
 
 int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patch, const GeGxmMemory *memory) {
-    if (!out || !context || !patch || !memory || !memory->arena || (uintptr_t)memory->arena % 16 || memory->arena_bytes < TABLE + TABLE_BYTES + 3*4096
+    if (!out || !context || !patch || !memory || !memory->arena || (uintptr_t)memory->arena % 16 || memory->arena_bytes < TABLE + TABLE_BYTES + LINE_BYTES + 3*4096
         || (memory->textures && ((uintptr_t)memory->textures % 64 || memory->texture_bytes < GE_KEPT_BYTES + PALETTE_BYTES))
         || !memory->buffers || (uintptr_t)memory->buffers % 4096 || memory->buffer_bytes <= GE_GXM_READBACK || !memory->readback) return -1;
     *out = NULL;
@@ -553,7 +570,9 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         if (!rc) rc = sceGxmTextureSetUAddrMode(&g->reciprocals, SCE_GXM_TEXTURE_ADDR_CLAMP);
         if (!rc) rc = sceGxmTextureSetVAddrMode(&g->reciprocals, SCE_GXM_TEXTURE_ADDR_CLAMP);
         if (rc) goto fail;
-        g->table_end = table + TABLE_BYTES - g->arena;
+        g->mesh.lines = table + TABLE_BYTES - g->arena;
+        ge_reciprocal_lines((float *)(g->arena + g->mesh.lines));
+        g->table_end = g->mesh.lines + LINE_BYTES;
     }
     recycle(g);
     *out = g;
@@ -577,6 +596,7 @@ static void context(GeGxm *g, unsigned s) {
     g->state.pixels = 0;
     g->state.vertex_buffer = 0;
     g->state.wvp_set = 0;
+    g->state.lines = 0;
     g->state.batch_uniforms = 0;
     g->state.batch_uniform_frag = 0;
     SceGxmContext *ctx = g->ctx;
@@ -585,6 +605,7 @@ static void context(GeGxm *g, unsigned s) {
      * centre never lands on the wrong side of an edge through rounding. */
     sceGxmSetViewport(ctx, 512*s, 512*s, 512*s, -512.0f*s, 0, 1);
     sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+    g->state.cull = 0;
     sceGxmSetFragmentTexture(ctx, 1, &g->reciprocals);
     sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, 1023, 1023);
     sceGxmSetTwoSidedEnable(ctx, SCE_GXM_TWO_SIDED_DISABLED);
@@ -642,6 +663,10 @@ static int flush_batch(GeGxm *g) {
         g->state.depth_write = g->batch.depth_write;
     }
     unsigned frag = g->batch.fragment;
+    if (g->state.cull) {
+        sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+        g->state.cull = 0;
+    }
     if (!held || g->state.vs != 3) {
         sceGxmSetVertexProgram(ctx, g->vs[3]);
         g->state.vs = 3;
@@ -1467,6 +1492,69 @@ static unsigned quick_program(GeGxm *g, const Quick *q) {
     return g->fs[QUICK + at] ? QUICK + at : 0;
 }
 
+/* The attributes of a mesh's vertices, as the GE's VERTEX_TYPE has them. All
+ * are plain numbers: the program has what they are times. */
+static unsigned mesh_attributes(const GeMesh *m, const SceGxmProgram *program, SceGxmVertexAttribute *out) {
+    static const uint8_t whole[] = {0, SCE_GXM_ATTRIBUTE_FORMAT_U8, SCE_GXM_ATTRIBUTE_FORMAT_U16, SCE_GXM_ATTRIBUTE_FORMAT_F32};
+    static const uint8_t with_sign[] = {SCE_GXM_ATTRIBUTE_FORMAT_S8, SCE_GXM_ATTRIBUTE_FORMAT_S8, SCE_GXM_ATTRIBUTE_FORMAT_S16, SCE_GXM_ATTRIBUTE_FORMAT_F32};
+    unsigned f = m->format, weight = f >> 9 & 3, weights = weight ? (f >> 14 & 7) + 1 : 0;
+    /* What a format has not is read from its first bytes, times 0. */
+    unsigned texcoord = m->texcoord != GE_NOWHERE, normal = m->normal != GE_NOWHERE, color = m->color != GE_NOWHERE;
+    const struct { const char *name; uint32_t offset; unsigned format, components; } all[] = {
+        {"aPosition", m->position, with_sign[f >> 7 & 3], 3},
+        {"aTexcoord", texcoord ? m->texcoord : 0, texcoord ? whole[f & 3] : SCE_GXM_ATTRIBUTE_FORMAT_U8, 2},
+        {"aColor", color ? m->color : 0, SCE_GXM_ATTRIBUTE_FORMAT_U8, 4},
+        {"aNormal", normal ? m->normal : 0, normal ? with_sign[f >> 5 & 3] : SCE_GXM_ATTRIBUTE_FORMAT_S8, 3},
+        {"aWeights0", m->weights, whole[weight], weights < 4 ? weights : 4},
+        {"aWeights1", m->weights + 4*(weight == 3 ? 4 : weight), whole[weight], weights > 4 ? weights - 4 : 0},
+    };
+    unsigned n = 0;
+    for (unsigned i = 0; i < sizeof(all)/sizeof(all[0]); ++i) {
+        const SceGxmProgramParameter *param = sceGxmProgramFindParameterByName(program, all[i].name);
+        /* The compiler may leave out what a program has no use for. */
+        if (!param || sceGxmProgramParameterGetCategory(param) != SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE || !all[i].components) continue;
+        out[n++] = (SceGxmVertexAttribute){.offset = all[i].offset, .format = all[i].format, .componentCount = all[i].components,
+            .regIndex = sceGxmProgramParameterGetResourceIndex(param)};
+    }
+    return n;
+}
+/* Finds or makes the vertex program for a mesh, `mesh.vs[*at]`. */
+static int mesh_program(GeGxm *g, const GeMesh *m, unsigned *at) {
+    unsigned variant = 9*m->lights + 3*(m->bones/4) + m->texgen;
+    if (variant >= MESH_PROGRAMS) return -5;
+    /* All of the format that says where its parts are: not how the indices
+     * are, nor whether it is moved at all. */
+    uint32_t key = (m->format & 0x1c7ff) | variant << 20 | 1u << 31;
+    if (g->mesh.keys[g->mesh.last] == key) { *at = g->mesh.last; return 0; }
+    for (unsigned i = 0; i < g->mesh.count; ++i) if (g->mesh.keys[i] == key) { *at = g->mesh.last = i; return 0; }
+    if (g->mesh.count == MESH_FORMATS) {
+        /* None of them may be in use by the GPU, nor the context. */
+        int rc = end(g);
+        if (rc) return rc;
+        for (unsigned i = 0; i < g->mesh.count; ++i) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->mesh.vs[i]);
+        memset(g->mesh.keys, 0, sizeof g->mesh.keys);
+        g->mesh.count = 0;
+    }
+    const SceGxmProgram *program = (const SceGxmProgram *)mesh_programs[variant];
+    int rc = 0;
+    if (!g->mesh.ids[variant]) {
+        const SceGxmProgramParameter *wvp = sceGxmProgramFindParameterByName(program, "wvp");
+        if (!wvp || sceGxmProgramCheck(program)) return -5;
+        rc = sceGxmShaderPatcherRegisterProgram(g->patch, program, &g->mesh.ids[variant]);
+        if (rc) { g->mesh.ids[variant] = NULL; return rc; }
+        g->mesh.wvp[variant] = wvp;
+    }
+    SceGxmVertexAttribute attributes[6];
+    unsigned n = mesh_attributes(m, program, attributes), i = g->mesh.count;
+    SceGxmVertexStream stream = {.stride = m->stride, .indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+    rc = sceGxmShaderPatcherCreateVertexProgram(g->patch, g->mesh.ids[variant], attributes, n, &stream, 1, &g->mesh.vs[i]);
+    if (rc) return rc;
+    g->mesh.keys[i] = key;
+    *at = g->mesh.last = i;
+    ++g->mesh.count;
+    return 0;
+}
+
 static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
     Submission *s = p;
     GeGxm *g = s->g;
@@ -1492,6 +1580,15 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         int rc = draw(p, vertices, count, indices, index_count, &first);
         if (rc) return rc;
     }
+    const GeMesh *mesh = r->mesh;
+    unsigned mesh_vs = 0;
+    if (mesh) {
+        /* Its corners are all the backend sees of it, which is enough for the
+         * quick programs and the one that follows the GE. */
+        if (!g->quick || r->shader != 3 || r->source.address || !indices) return -5;
+        int rc = mesh_program(g, mesh, &mesh_vs);
+        if (rc) return rc;
+    }
     /* The scene follows the buffer the draw draws into. */
     if (!g->open || memcmp(&g->target, &r->target, sizeof g->target)) {
         int rc = begin(g, &r->target);
@@ -1509,8 +1606,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         if (rc) return rc;
     }
     if (g->bare && (r->depth_test || r->depth_write)) return -27;
-    uint32_t bytes = count * sizeof(*vertices);
-    if (count > INDEX_COUNT || (indices && index_count > INDEX_COUNT)) return -47;
+    uint32_t bytes = mesh ? mesh->bytes : count * sizeof(*vertices);
+    if (count > INDEX_COUNT || (indices && !mesh && index_count > INDEX_COUNT)) return -47;
     ++g->work.draws;
     if (!r->primitive) ++g->work.loads;
     unsigned advanced=r->shader==1 || r->shader==3;
@@ -1756,6 +1853,9 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     /* A draw's own indices lie behind its vertices. */
     uint32_t indices_at = vbytes;
     if (indices) vbytes += (index_count*2u + 15u) & ~15u;
+    /* And a mesh's uniforms behind those. */
+    uint32_t uniforms_at = vbytes;
+    if (mesh) vbytes += mesh->vectors*16u;
     uint32_t total = vbytes + (tex_upload ? ((tex_size + 15u) & ~15u) : 0);
     uint32_t voff = 0;
     {
@@ -1779,7 +1879,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
      * fragment program measures its texels with. Texture coordinates reach
      * it already divided by the texture's size, so they do not change. */
     unsigned feedback = r->source.address ? g->scale : 0;
-    memcpy(start, vertices, bytes);
+    memcpy(start, mesh ? (const void *)mesh->vertices : vertices, bytes);
     const void *order = g->arena;
     if (indices) {
         order = (uint8_t *)start + indices_at;
@@ -1787,7 +1887,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     }
     if ((advanced || planes) && r->shader != 3 && (r->texture_func&7) == 3)
         for (uint32_t i = 0; i < count; ++i) ((GeVertex *)start)[i].rgba = 0xffffffffu;
-    unsigned vs = r->shader==3 || planes ? 3 : advanced ? 2 : textured;
+    unsigned vs = mesh ? MESH + mesh_vs : r->shader==3 || planes ? 3 : advanced ? 2 : textured;
     unsigned fragment = advanced ? 4+r->frame_read : r->frame_read ? 3 : !r->color_write ? 0 : textured ? 2 : 1;
     if (planes) fragment=6;
     unsigned fast_opaque = 0;
@@ -1845,9 +1945,14 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         g->state.depth_write = depth_write;
     }
     if (!held || g->state.vs != vs) {
-        sceGxmSetVertexProgram(ctx, g->vs[vs]);
+        sceGxmSetVertexProgram(ctx, mesh ? g->mesh.vs[mesh_vs] : g->vs[vs]);
         g->state.vs = vs;
         g->state.wvp_set = 0;
+    }
+    unsigned cull = mesh ? mesh->cull : 0;
+    if (g->state.cull != cull) {
+        sceGxmSetCullMode(ctx, cull == 1 ? SCE_GXM_CULL_CW : cull ? SCE_GXM_CULL_CCW : SCE_GXM_CULL_NONE);
+        g->state.cull = cull;
     }
     if (!held || g->state.fragment != fragment) {
         sceGxmSetFragmentProgram(ctx, g->fs[fragment]);
@@ -1991,8 +2096,18 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     if (!g->state.wvp_set) {
         void *uniform;
         rc = sceGxmReserveVertexDefaultUniformBuffer(ctx, &uniform);
-        if (!rc) rc = sceGxmSetUniformDataF(uniform, g->wvp[vs], 0, 16, projection);
+        const SceGxmProgramParameter *wvp = mesh ? g->mesh.wvp[(g->mesh.keys[mesh_vs] & ~(1u << 31)) >> 20] : g->wvp[vs];
+        if (!rc) rc = sceGxmSetUniformDataF(uniform, wvp, 0, 16, projection);
         if (!rc) g->state.wvp_set = 1;
+        if (rc) return rc;
+    }
+    if (mesh) {
+        memcpy((uint8_t *)start + uniforms_at, mesh->uniforms, mesh->vectors*16u);
+        rc = sceGxmSetVertexUniformBuffer(ctx, 0, (uint8_t *)start + uniforms_at);
+        if (!rc && !g->state.lines) {
+            rc = sceGxmSetVertexUniformBuffer(ctx, 2, g->arena + g->mesh.lines);
+            if (!rc) g->state.lines = 1;
+        }
         if (rc) return rc;
     }
     if (quick_fragment) {
