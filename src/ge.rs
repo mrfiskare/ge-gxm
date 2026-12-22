@@ -647,9 +647,13 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// What a draw works out from its matrices and lights, kept for the next
-/// ones: few draws change any of them. Compared by value, so that nothing that
-/// replaces the state can leave an old one behind.
+/// ones: few draws change any of them. The state counts what changes; a list
+/// that sets something and then sets it back is found by comparing.
+/// `ge_reset` starts the counts again and forgets this.
 struct Derived {
+    /// The counts of matrix and lighting changes at the last look.
+    matrix_count: Option<u32>,
+    light_count: Option<(u32, u32, bool, bool)>,
     /// The world, view and projection matrices these are of.
     matrices: Option<[u32; 40]>,
     combined: [f32; 16],
@@ -670,8 +674,11 @@ fn same<const N: usize>(a: &[u32; N], b: &[u32; N]) -> bool {
     a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b)) == 0
 }
 impl Derived {
-    const NONE: Self = Self { matrices: None, combined: [0.0; 16], unpacked: None, view_world: [0.0; 16], lit: None, lights: None };
-    fn transform(&mut self, m: &nativeres_core::ge_state::Matrices) {
+    const NONE: Self = Self { matrix_count: None, light_count: None, matrices: None, combined: [0.0; 16], unpacked: None, view_world: [0.0; 16], lit: None, lights: None };
+    fn transform(&mut self, ge: &GeState) {
+        let (m, count) = (&ge.matrices, Some(ge.matrix_generation()));
+        if self.matrix_count == count { return }
+        self.matrix_count = count;
         let mut now = [0; 40];
         for (to, v) in now.iter_mut().zip(m.world.iter().chain(&m.view).chain(&m.projection)) { *to = v.to_bits(); }
         if self.matrices.as_ref().is_some_and(|was| same(was, &now)) { return }
@@ -680,6 +687,9 @@ impl Derived {
         self.matrices = Some(now);
     }
     fn light(&mut self, ge: &GeState, has_color: bool, force: bool) {
+        let count = Some((ge.lighting_changes(), ge.matrix_generation(), has_color, force));
+        if self.light_count == count { return }
+        self.light_count = count;
         let mut now = [0; LIT_WORDS];
         let mut n = 0;
         for range in LIT { for opcode in range { now[n] = ge.register(opcode); n += 1; } }
@@ -742,7 +752,7 @@ pub unsafe extern "C" fn ge_destroy(ge: *mut Ge) {
 #[no_mangle]
 pub unsafe extern "C" fn ge_reset(ge: *mut Ge) {
     if let Some(g) = ge.as_mut() {
-        g.state = GeState::new(); g.list = List::EMPTY; g.active = false; g.fault = 0; g.stage = 0;
+        g.state = GeState::new(); g.derived = Derived::NONE; g.list = List::EMPTY; g.active = false; g.fault = 0; g.stage = 0;
         g.textures.palette.fill(0); g.textures.flush(); g.textures.kept.changed(); g.kept = Kept::NONE; g.vram = Vram::new(); g.carried = Carried::NONE;
     }
 }
@@ -1782,7 +1792,7 @@ impl Visitor<'_> {
         }
         let channel = |shift: u32| if (mask >> shift) & 255 == 0 { 1.0 } else { 0.0 };
         if !through {
-            self.derived.transform(&ge.matrices);
+            self.derived.transform(ge);
             if ge.used(0x17)!=0 || texgen==2 { self.derived.light(ge, f.has_color(), texgen==2); }
         }
         let derived = &*self.derived;
