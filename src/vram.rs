@@ -73,6 +73,7 @@ pub struct Buffers {
     pub(crate) store: extern "C" fn(*mut c_void, *const Surface, u32, u32, *mut *const u32, *mut u32) -> i32,
     pub(crate) forget: extern "C" fn(*mut c_void, *const Surface),
     pub(crate) depth: Option<extern "C" fn(*mut c_void, *const Surface, u32, *mut *const u32, *mut u32) -> i32>,
+    pub(crate) texture: Option<extern "C" fn(*mut c_void, u32) -> i32>,
 }
 
 /// The callbacks one submission came with.
@@ -143,6 +144,8 @@ pub(crate) struct Vram {
     /// How often the backend was asked for room: each time it may have given
     /// up the depth behind another buffer.
     reserves: u32,
+    /// Counts the times what guest memory holds here changed.
+    written: u32,
 }
 
 impl Surface {
@@ -179,8 +182,10 @@ fn decode(format: u32, v: u32) -> u32 {
 }
 
 impl Vram {
-    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1, translation: 0x400, reserves: 0 } }
+    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0 } }
 
+    pub(crate) fn written(&self) -> u32 { self.written }
+    pub(crate) fn note_written(&mut self) { self.written = self.written.wrapping_add(1); }
     pub(crate) fn translate(&mut self, translation: u32) -> Result<(),i32> {
         if !matches!(translation, 0 | 0x200 | 0x400 | 0x800 | 0x1000) { return Err(-1) }
         self.translation = translation;
@@ -346,6 +351,7 @@ impl Vram {
             }
             self.sunk[run] = if clean { mine } else { 0 };
         }
+        self.note_written();
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
     }
@@ -598,6 +604,7 @@ impl Vram {
                 self.owner[block] &= !NEWER;
                 block += 1;
             }
+            self.note_written();
             self.epoch = self.epoch.wrapping_add(1);
         }
         Ok(())
@@ -956,7 +963,7 @@ mod tests {
         unsafe { *values = held.as_ptr(); *pitch = 1024; }
         rows as i32
     }
-    const CALLS: Buffers = Buffers { reserve, store, forget, depth: Some(depth) };
+    const CALLS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None };
 
     struct List { words: Vec<u32>, data: Vec<u32> }
     impl List {

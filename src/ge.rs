@@ -3,6 +3,7 @@
 #![feature(portable_simd)]
 
 mod geclip;
+mod kept;
 mod gelight;
 mod gesimd;
 mod vram;
@@ -45,7 +46,8 @@ pub struct Raster {
     filter: u32, texture_func: u32, fog_color: u32, shader: u32,
     alpha: [f32;4], fixed_a: u32, fixed_b: u32,
     planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4],
-    target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, texture_flush: u32, pixel: [[f32;4];33],
+    target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, texture_flush: u32,
+    texture_kept: u32, palette: *const u32, pixel: [[f32;4];33],
 }
 
 impl Raster {
@@ -68,7 +70,7 @@ impl Raster {
             filter: 0, texture_func: 0x103, fog_color: 0, shader: 3, alpha: pixel[13], fixed_a: 0, fixed_b: 0,
             planes: [[0.0;4];4], depth_fail: 0, texture_serial: 0,
             scissor: [0, 0, target.stride-1, target.height-1], target: *target, source: Surface::NONE,
-            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, pixel }
+            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, texture_kept: 0, palette: core::ptr::null(), pixel }
     }
     /// Draws 16-bit GE depth values packed in the low two bytes of each texel
     /// into the target's depth buffer without touching colour.
@@ -79,7 +81,7 @@ impl Raster {
             filter: 0, texture_func: 0, fog_color: 0, shader: 4, alpha: [0.0;4], fixed_a: 0, fixed_b: 0,
             planes: [[0.0;4];4], depth_fail: 0, texture_serial: 0,
             scissor: [0, 0, target.stride-1, target.height-1], target: *target, source: Surface::NONE,
-            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, pixel: [[0.0;4];33] }
+            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, texture_kept: 0, palette: core::ptr::null(), pixel: [[0.0;4];33] }
     }
 }
 /// How many bits each channel of a buffer of this format keeps, for the
@@ -121,13 +123,28 @@ struct Textures {
     last: Option<Decoded>,
     /// The bytes the decode under way has read: address and length of each
     /// level.
-    sources: ([(u32,u32);8],usize),
+    sources: kept::Sources,
+    /// The digest of those bytes, while they are what guest memory holds.
+    bytes: Option<kept::Digest>,
+    /// What the backend keeps, for a host that does.
+    kept: kept::Kept,
+    /// Whether the last decode is the backend's to keep, and whether it is
+    /// the raw indices of a palette, which `colors` then holds.
+    keeps: bool,
+    indexed: bool,
+    colors: [u32;256],
 }
+/// The most texels the backend is asked to keep of one texture
+/// (GE_KEPT_BYTES in ge.h).
+const KEPT_TEXELS: u32 = 512*1024;
+/// Numbers decodes across every `Ge`, so a backend that outlives one never
+/// takes another's texels for its own.
+static SERIAL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// A decoded texture and everything it was made from. It is good for as long
 /// as one call runs the list, until the list flushes the texture cache, loads
 /// a palette or copies a block.
 #[derive(Clone,Copy)]
-struct Decoded { primitive: u32, registers: [u32;29], declared: (u32,u32), sizes: [f32;4], result: (u32,u32,u32,*const u8), sources: ([(u32,u32);8],usize) }
+struct Decoded { primitive: u32, registers: [u32;29], declared: (u32,u32), sizes: [f32;4], result: (u32,u32,u32,*const u8), sources: kept::Sources }
 impl Decoded {
     fn registers(ge: &GeState) -> [u32;29] {
         core::array::from_fn(|i| ge.used(match i { 0..=7 => 0xa0+i, 8..=15 => 0xa8+i-8, 16..=23 => 0xb8+i-16,
@@ -141,7 +158,8 @@ impl TextureCacheLine { const EMPTY:Self=Self{valid:0,bytes:[0;128]}; }
 const NO_LINE:u32=u32::MAX;
 impl Textures {
     const fn new() -> Self { Self { primitive: 0, flush: 1, palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
-        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],lines:[NO_LINE;64],used:[0;64],tick:0,serial:0,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0) } }
+        raw:core::ptr::null_mut(),raw_capacity:0,cache:[TextureCacheLine::EMPTY;64],lines:[NO_LINE;64],used:[0;64],tick:0,serial:0,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0),
+        bytes:None,kept:kept::Kept::new(),keeps:false,indexed:false,colors:[0;256] } }
 
     fn flush(&mut self) { self.lines.fill(NO_LINE); self.used.fill(0); self.tick=0; self.last=None; self.flush=self.flush.wrapping_add(1).max(1); }
     /// Drops cached texture lines overlapping physical VRAM `[lo, hi)` so a
@@ -221,18 +239,105 @@ impl Textures {
             }
         }
         (self.last, self.sources.1) = (None, 0);
-        let result = self.decode_again(ge, vram, host)?;
+        let result = match host.buffers.and_then(|b| b.texture) {
+            Some(held) => self.decode_kept(ge, registers, vram, host, held)?,
+            None => { (self.keeps, self.indexed) = (false, false); self.decode_again(ge, vram, host)? }
+        };
         self.last = Some(Decoded { primitive: self.primitive, registers, declared: self.declared, sizes: self.sizes, result, sources: self.sources });
         Ok(result)
     }
+    /// The texture from the backend, or decoded for it to keep.
+    fn decode_kept(&mut self, ge: &GeState, registers: [u32;29], vram: &mut Vram, host: &Host,
+        held: extern "C" fn(*mut c_void, u32) -> i32) -> Result<(u32,u32,u32,*const u8),i32> {
+        let key = kept::Key { registers, palette: self.palette_digest(ge) };
+        let now = (self.kept.now, vram.written());
+        let mut bytes = None;
+        let mut at = self.kept.next(&key, 0);
+        while let Some(i) = at {
+            at = self.kept.next(&key, i+1);
+            let entry = self.kept.entry(i);
+            let (sources, count) = (entry.sources.0, entry.sources.1);
+            let sources = &sources[..count];
+            let in_vram = sources.iter().any(|s| s.0 < 0x0800_0000);
+            let fresh = entry.seen.0 == now.0 && (!in_vram || entry.seen.1 == now.1 && !sources.iter().any(|&(at,len)| vram.newer(at,len)));
+            if !fresh {
+                // Every entry with this key was read from the same places.
+                if bytes.is_none() { bytes = Some(self.digest_of(sources, vram, host)); }
+                let entry = self.kept.entry(i);
+                if bytes != Some(Some(entry.bytes)) { continue }
+                entry.seen = now;
+            }
+            let entry = *self.kept.entry(i);
+            if held(host.user, entry.serial) == 0 { break }
+            (self.serial, self.declared, self.sizes, self.sources) = (entry.serial, entry.declared, entry.sizes, entry.sources);
+            (self.keeps, self.indexed) = (true, entry.indexed);
+            // Nothing reads these texels: the backend has them. Only a null
+            // pointer would say that there is no texture.
+            return Ok((entry.size.0,entry.size.1,entry.size.2,self.colors.as_ptr().cast()));
+        }
+        (self.keeps, self.indexed, self.bytes) = (true, false, Some(kept::EMPTY));
+        let (w,h,levels,texels) = self.decode_again(ge, vram, host)?;
+        match self.bytes {
+            // Reading them may have had the backend write them back first.
+            Some(bytes) if self.keeps && self.sources.1 != 0 => self.kept.insert(kept::Entry { key, bytes, sources: self.sources,
+                declared: self.declared, sizes: self.sizes, size: (w,h,levels), indexed: self.indexed, serial: self.serial,
+                seen: (self.kept.now, vram.written()) }),
+            // Indices need the backend's palette, whatever becomes of them.
+            _ => self.keeps = self.keeps && self.indexed,
+        }
+        Ok((w,h,levels,texels))
+    }
+    /// The part of the palette the texture can reach.
+    fn palette_digest(&self, ge: &GeState) -> kept::Digest {
+        let (format, how) = (ge.used(0xc3), ge.used(0xc5));
+        if !(4..=7).contains(&format) { return kept::EMPTY }
+        let start = (how>>16&31)<<4;
+        let half = u32::from(how&3 != 3);
+        let entries = match format {
+            _ if ge.used(0xc2)&0x100 != 0 || how>>2&31 != 0 => 0..1024,
+            4 => start..start+16,
+            5 if start == 0 => 0..256,
+            _ => 0..1024,
+        };
+        let words = (entries.start>>half) as usize..((entries.end>>half) as usize).min(512);
+        kept::digest_words(kept::EMPTY, &self.palette[words])
+    }
+    /// Whether these bytes can be read in one go and nothing newer hides them:
+    /// neither a buffer nor the GE's texture cache.
+    fn plain(&self, address: u32, len: u32, vram: &Vram) -> bool {
+        let in_vram = address < 0x0800_0000;
+        !(in_vram && (address&0x1f_ffff)+len > vram::VRAM) && vram.layout(address).is_none() && !vram.newer(address,len)
+            && !self.lines.iter().any(|&line| line != NO_LINE && line < Self::place(address)+len && line+128 > Self::place(address))
+    }
+    /// Where the texture cache and guest memory have this address.
+    fn place(address: u32) -> u32 { if address < 0x0800_0000 { 0x0400_0000 | address&0x1f_ffff } else { address } }
+    fn digest_of(&self, sources: &[(u32,u32)], vram: &Vram, host: &Host) -> Option<kept::Digest> {
+        let mut sums = kept::EMPTY;
+        for &(address,len) in sources {
+            if !self.plain(address,len,vram) { return None }
+            let bytes = (host.read)(host.user,Self::place(address),len);
+            if bytes.is_null() { return None }
+            sums = kept::digest(sums, unsafe { slice::from_raw_parts(bytes,len as usize) });
+        }
+        Some(sums)
+    }
+    /// Whether to leave these levels as indices: the backend takes them, and
+    /// they share one palette.
+    fn index(&mut self, ge: &GeState, desc: &frame::TextureDescriptor, texels: u32) -> bool {
+        self.keeps &= texels <= KEPT_TEXELS;
+        self.indexed = self.keeps && texture::is_vita_palette_format(desc.format) && ge.used(0xc2)&0x100 == 0;
+        if self.indexed { texture::palette_rgba(desc,&self.palette,&mut self.colors); }
+        self.indexed
+    }
     fn decode_again(&mut self, ge: &GeState, vram: &mut Vram, host: &Host) -> Result<(u32,u32,u32,*const u8),i32> {
-        self.serial = self.serial.wrapping_add(1);
+        self.serial = SERIAL.fetch_add(1,core::sync::atomic::Ordering::Relaxed).wrapping_add(1).max(1);
         let size = ge.used(0xb8);
         self.declared = (1<<(size&15), 1<<(size>>8));
         // Past the last format every texel is zero, whatever is in memory
         // (ppsspp-ref Software/Sampler.cpp, ReadTexelT).
         if ge.used(0xc3) > 10 {
             static NOTHING: [u32;64] = [0;64];
+            self.keeps = false;
             return Ok((8,8,1,NOTHING.as_ptr().cast()));
         }
         let mut desc = texture::describe_current_texture(ge);
@@ -291,6 +396,7 @@ impl Textures {
             len = len.min(0x0c00_0000 - address).max(size);
         }
         if !matches!(address, 0x08000000..=0x0bffffff | 0x04000000..=0x047fffff) { return Err(-29); }
+        let indexed = self.index(ge,&desc,w*h);
         let raw = self.guest_bytes(address,len,vram,host)?;
         if desc.format == 3 && desc.swizzled == 0 && desc.buffer_width == w { return Ok((w,h,1,self.raw)); }
         let count = (w*h) as usize;
@@ -303,6 +409,11 @@ impl Textures {
         }
         // The source is valid until the next guest callback; finish conversion here.
         let data = &raw[..];
+        if indexed {
+            let out = unsafe { slice::from_raw_parts_mut(self.pixels.cast::<u8>(),count) };
+            texture::decode_palette_indices(data,&desc,out,w as usize).map_err(|_| -2)?;
+            return Ok((w,h,1,self.pixels.cast()));
+        }
         let out = unsafe { slice::from_raw_parts_mut(self.pixels,count) };
         texture::decode_texture(data,&desc,&self.palette[palette_offset..],out,w as usize).map_err(|_| -2)?;
         Ok((w,h,1,self.pixels.cast()))
@@ -335,6 +446,7 @@ impl Textures {
         if let Some(source) = sources.get_mut(*count) { *source = (address,len); *count += 1; }
         let in_vram=address<0x0800_0000;
         let layout=vram.layout(address);
+        if !self.plain(address,len,vram) { self.bytes=None; }
         let mut done=0u32;
         while done<len {
             let at=if in_vram {0x0400_0000 | (address+done)&0x1f_ffff} else {address+done};
@@ -350,6 +462,7 @@ impl Textures {
             self.cache_read(at,original,&mut raw[done as usize..(done+part) as usize]);
             done+=part;
         }
+        self.bytes=self.bytes.map(|sums| kept::digest(sums,raw));
         Ok(unsafe{slice::from_raw_parts(self.raw,len as usize)})
     }
 
@@ -371,6 +484,12 @@ impl Textures {
             self.pixels = p;
             self.capacity = total;
         }
+        // A level that is nowhere in memory has texels of 0.
+        let nowhere=|address:u32| !matches!(address, 0x08000000..=0x0bffffff | 0x04000000..=0x047fffff);
+        let indexed=self.index(ge,base,total as u32) && {
+            self.indexed=!(first.max(1)..first+count).any(|level| nowhere(levels.address[level as usize]));
+            self.indexed
+        };
         let mut row=0u32;
         for level in first..first+count {
             if slot!=0 { row=slot*(level-first); }
@@ -379,9 +498,15 @@ impl Textures {
             let offset=(row*w) as usize;
             let texels=(w*desc.height as u32) as usize;
             if offset+texels>self.capacity { return Err(-6); }
+            if indexed {
+                let data=self.level_bytes(&desc,vram,host)?;
+                let out=unsafe{slice::from_raw_parts_mut(self.pixels.cast::<u8>().add(offset),texels)};
+                texture::decode_palette_indices(data,&desc,out,w as usize).map_err(|_| -2)?;
+                row+=desc.height as u32;
+                continue;
+            }
             let out=unsafe{slice::from_raw_parts_mut(self.pixels.add(offset),texels)};
-            // A level that is nowhere in memory has texels of 0.
-            if level>0 && !matches!(desc.address, 0x08000000..=0x0bffffff | 0x04000000..=0x047fffff) {
+            if level>0 && nowhere(desc.address) {
                 out.fill(0);
                 row+=desc.height as u32;
                 continue;
@@ -475,7 +600,7 @@ pub unsafe extern "C" fn ge_destroy(ge: *mut Ge) {
 pub unsafe extern "C" fn ge_reset(ge: *mut Ge) {
     if let Some(g) = ge.as_mut() {
         g.state = GeState::new(); g.list = List::EMPTY; g.active = false; g.fault = 0; g.stage = 0;
-        g.textures.palette.fill(0); g.textures.flush(); g.kept = Kept::NONE; g.vram = Vram::new(); g.carried = Carried::NONE;
+        g.textures.palette.fill(0); g.textures.flush(); g.textures.kept.changed(); g.kept = Kept::NONE; g.vram = Vram::new(); g.carried = Carried::NONE;
     }
 }
 
@@ -495,6 +620,16 @@ pub unsafe extern "C" fn ge_restore_state(ge: *mut Ge, slot: u32) -> i32 {
     if ge.active || slot as usize >= SAVED { return -1 }
     ge.state.restore_context(&ge.saved[slot as usize]);
     0
+}
+
+/// Names what guest memory holds, for a caller whose memory only the lists
+/// change from one call to the next.
+#[no_mangle]
+pub unsafe extern "C" fn ge_memory(ge: *mut Ge, name: u32) {
+    let Some(ge) = ge.as_mut() else { return };
+    let kept = &mut ge.textures.kept;
+    if kept.memory != name { kept.changed(); }
+    kept.memory = name;
 }
 
 #[no_mangle]
@@ -1162,6 +1297,9 @@ impl Visitor<'_> {
     }
     fn transfer(&mut self, mode: u32, ge: &GeState) -> Result<(), i32> {
         self.textures.last = None;
+        // Only what it writes changes: video memory, or else anything.
+        if physical((ge.used(0xb4) & !15) | (ge.used(0xb5) & 0xff0000) << 8) < 0x0800_0000 { self.vram.note_written(); }
+        else { self.textures.kept.changed(); }
         let bpp = 2 << (mode & 1);
         let size = ge.used(0xee);
         let cols = (size & 1023) + 1;
@@ -1593,7 +1731,8 @@ impl Visitor<'_> {
             texture_func:if textured {ge.used(0xc9)} else {0},fog_color:ge.used(0xcf),shader:if generic {3} else {shader as u32},
             alpha, fixed_a:ge.used(0xe0), fixed_b:ge.used(0xe1), planes:[[0.0;4];4], depth_fail:0, texture_serial:0,
             scissor:[left as u32,top as u32,right as u32,bottom as u32], target,
-            source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, texture_flush:0, pixel:[[0.0;4];33] };
+            source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, texture_flush:0,
+            texture_kept:0, palette:core::ptr::null(), pixel:[[0.0;4];33] };
         if generic {
             let packed = |v:u32| [(v&255) as f32,((v>>8)&255) as f32,((v>>16)&255) as f32,0.0];
             raster.pixel[0] = [tw as f32,th as f32,
@@ -1705,6 +1844,7 @@ impl Visitor<'_> {
                         (raster.texture_width,raster.texture_height,raster.texture_levels,raster.texture)=
                             (w,h,1,core::ptr::null());
                         raster.texture_serial=0;
+                        (raster.texture_kept,raster.palette)=(0,core::ptr::null());
                         let bpp = if buffer.format == 3 { 4u32 } else { 2 };
                         let fits = tw.saturating_mul(th).saturating_mul(bpp) <= 8192;
                         raster.texture_flush = if fits && buffer.address == target.address
@@ -1720,6 +1860,8 @@ impl Visitor<'_> {
                         texture_dirty.set(false);
                         raster.texture_levels=levels;
                         raster.texture_serial=textures.serial;
+                        raster.texture_kept=textures.keeps as u32;
+                        raster.palette=if textures.indexed {textures.colors.as_ptr()} else {core::ptr::null()};
                         raster.pixel[29]=textures.sizes;
                         if levels==1 {
                             raster.pixel[0][0]=textures.declared.0 as f32;
@@ -3474,6 +3616,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     if !ge.active || budget == 0 || stall & 3 != 0 { return -1; }
     // The caller may have written anything since the last call.
     ge.textures.last = None;
+    if ge.textures.kept.memory == 0 { ge.textures.kept.changed(); }
     let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
     let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, generated_normals: false, on_screen: ge.on_screen, texture_dirty: true };
@@ -3530,6 +3673,150 @@ mod tests {
         0
     }
 
+    /// What each draw samples as colours, from a host that keeps textures or
+    /// one that does not, and how many it was given.
+    struct Sampler { ram: Vec<u8>, vram: Vec<u8>, kept: std::collections::HashMap<u32,Vec<u32>>, held: usize, drawn: Vec<(u32,u32,Vec<u32>)>, given: usize, order: Vec<u32> }
+    impl Sampler {
+        extern "C" fn read(p: *mut c_void, at: u32, n: u32) -> *const u8 { Self::write(p, at, n) }
+        extern "C" fn write(p: *mut c_void, at: u32, n: u32) -> *mut u8 {
+            let host = unsafe { &mut *p.cast::<Self>() };
+            let (memory, from) = if at < BASE { (&mut host.vram, at - 0x0400_0000) } else { (&mut host.ram, at - BASE) };
+            memory.get_mut(from as usize..(from+n) as usize).map_or(core::ptr::null_mut(), |s| s.as_mut_ptr())
+        }
+        extern "C" fn reserve(_: *mut c_void, _: *const Surface) -> i32 { 0 }
+        extern "C" fn forget(_: *mut c_void, _: *const Surface) {}
+        extern "C" fn store(_: *mut c_void, _: *const Surface, _: u32, _: u32, p: *mut *const u32, n: *mut u32) -> i32 {
+            static BLANK: [u32;512*512] = [0;512*512];
+            unsafe { (*p, *n) = (BLANK.as_ptr(), 512); }
+            0
+        }
+        extern "C" fn held(p: *mut c_void, serial: u32) -> i32 { unsafe { (*p.cast::<Self>()).kept.contains_key(&serial) as i32 } }
+        extern "C" fn draw(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+            let (host, r) = unsafe { (&mut *p.cast::<Self>(), &*r) };
+            if r.primitive == 0 || r.texture.is_null() { return 0 }
+            let count = (r.texture_width*r.texture_height) as usize;
+            let texels = || if r.palette.is_null() { unsafe { slice::from_raw_parts(r.texture.cast::<u32>(), count) }.to_vec() }
+                else { unsafe { slice::from_raw_parts(r.texture, count).iter().map(|&i| r.palette.add(i as usize).read()).collect() } };
+            let colors = if r.texture_kept != 0 {
+                assert!(host.held > 0);
+                if !host.kept.contains_key(&r.texture_serial) {
+                    host.given += 1;
+                    if host.order.len() == host.held { let oldest = host.order.remove(0); host.kept.remove(&oldest); }
+                    host.order.push(r.texture_serial);
+                    host.kept.insert(r.texture_serial, texels());
+                }
+                host.kept[&r.texture_serial].clone()
+            } else { assert!(r.palette.is_null()); texels() };
+            // What lies beside a narrower level is never sampled.
+            let mut colors = colors;
+            if r.texture_levels > 1 {
+                let (sizes, width) = (r.pixel[29], r.texture_width as usize);
+                let mut row = 0;
+                for level in 0..r.texture_levels as usize {
+                    let size = sizes[level/3] as u32 >> (8*(level%3));
+                    let (across, down) = (1usize << (size&15), 1usize << (size>>4&15));
+                    if sizes[3] != 0.0 { row = level*sizes[3] as usize; }
+                    let end = if sizes[3] != 0.0 { row + sizes[3] as usize } else { row + down };
+                    for y in row+down..end { colors[y*width..(y+1)*width].fill(0); }
+                    for y in row..row+down { colors[y*width+across..(y+1)*width].fill(0); }
+                    row += down;
+                }
+            }
+            host.drawn.push((r.texture_width, r.texture_height, colors));
+            0
+        }
+        fn new(held: usize) -> Self { Self { ram: vec![0;0x4_0000], vram: vec![0;vram::VRAM as usize], kept: Default::default(), held, drawn: vec![], given: 0, order: vec![] } }
+        fn run(&mut self, ge: &mut Ge, words: &[u32]) {
+            for (i, word) in words.iter().enumerate() { self.ram[4*i..4*i+4].copy_from_slice(&word.to_le_bytes()); }
+            let buffers = Buffers { reserve: Self::reserve, store: Self::store, forget: Self::forget, depth: None,
+                texture: if self.held > 0 { Some(Self::held) } else { None } };
+            assert_eq!(unsafe { ge_start(ge, BASE) }, 0);
+            assert_eq!(unsafe { ge_run_buffers(ge, 0, 1<<20, Some(Self::read), Some(Self::write), &buffers, Some(Self::draw), (self as *mut Self).cast()) }, 0,
+                "fault {:08x}", ge.fault);
+        }
+    }
+
+    /// Kept textures look as decoded ones do, whatever changes between draws
+    /// and between runs, and however few the backend has room for.
+    #[test]
+    fn kept_textures_are_what_would_be_decoded() {
+        for (seed, held) in [(1u32,1),(2,3),(3,40),(4,400)] {
+            let mut state = seed;
+            let mut next = |n: u32| { state = state.wrapping_mul(1664525).wrapping_add(1013904223); (state>>8) % n };
+            let (mut plain, mut keeping) = (Sampler::new(0), Sampler::new(held));
+            let (mut a, mut b) = (Box::new(Ge::new()), Box::new(Ge::new()));
+            for i in 0x8000..0x4_0000 { let v = next(256) as u8; plain.ram[i] = v; keeping.ram[i] = v; }
+            for i in 0x10_0000..0x12_0000 { let v = next(256) as u8; plain.vram[i] = v; keeping.vram[i] = v; }
+            let corners: Vec<u8> = [0u32,!0,0,0, 8|8<<16,!0,8|8<<16,0].iter().flat_map(|w| w.to_le_bytes()).collect();
+            plain.ram[0x7000..0x7020].copy_from_slice(&corners);
+            keeping.ram[0x7000..0x7020].copy_from_slice(&corners);
+            let mut name = 1;
+            for run in 0..60 {
+                let mut words = vec![0x1008_0000,0x9c00_0000,0x9d04_0200,0xd200_0003,0xd400_0000,0xd500_0000|271<<10|479,0x1600_0000|271<<10|479,
+                    0xd300_0000,0x1e00_0001,0x1280_011e,0xc700_0101,0xc900_0103,0xcb00_0000];
+                for _ in 0..30 {
+                    // One of a few textures, in ordinary or video memory.
+                    {
+                    let which = next(8);
+                    // From one of three setups each where many should be kept.
+                    let mut setup = if held < 40 { next(1<<24) } else { which*77 + next(3)*1999 + 1 };
+                    let mut next = |n: u32| { setup = setup.wrapping_mul(1664525).wrapping_add(1013904223); (setup>>8) % n };
+                    let (bank, at) = if which < 6 { (0x0008_0000, 0x8000 + which*0x4000) } else { (0x0004_0000, 0x10_0000 + (which-6)*0x8000) };
+                    let format = [3,4,5,5,4,1,6,7][which as usize];
+                    let max = next(3)*next(2);
+                    let shared = next(4) != 0;
+                    words.extend([0xb000_0000|(0x3_0000 + next(3)*0x400), 0xb108_0000, 0xc500_0000|[0xff03,0xff00,0xff01,0x1_ff03,0x0f0b][next(5) as usize], 0xc400_0020]);
+                    words.extend([0xc300_0000|format, 0xc200_0000|max<<16|(!shared as u32)<<8|next(2), 0xc600_0000|if max>0 {4} else {0}, 0xc800_0000|next(3)]);
+                    for level in 0..=max {
+                        words.extend([(0xa0+level)<<24|(at+level*0x1000), (0xa8+level)<<24|bank<<0|(64>>level).max(16), (0xb8+level)<<24|(6-level)<<8|(6-level)]);
+                    }
+                    }
+                    if next(6) == 0 { words.push(0xcb00_0000); }
+                    words.extend([0x0108_0000&0xff00_0000|0x7000, 0x0406_0002]);
+                    if next(8) == 0 {
+                        // A transfer into one of the textures, then TEXFLUSH.
+                        let video = next(2);
+                        words.extend([0xb200_0000|0x3_2000, 0xb308_0040, 0xb400_0000|if video==1 {0x10_0000} else {0x8000+next(4)*0x4000}, 0xb500_0040|if video==1 {0x4_0000} else {0x8_0000},
+                            0xeb00_0000|next(8)<<10, 0xec00_0000|next(16)<<10, 0xee00_0000|3<<10|15, 0xea00_0001, 0xcb00_0000]);
+                    }
+                }
+                words.extend([0x0f00_0000,0x0c00_0000]);
+                if run%3 == 0 {
+                    name += 1;
+                    let (at, v) = (0x8000 + next(0x3_8000) as usize, next(256) as u8);
+                    plain.ram[at] = v; keeping.ram[at] = v;
+                    let at = 0x10_0000 + next(0x1_0000) as usize;
+                    plain.vram[at] = v; keeping.vram[at] = v;
+                }
+                unsafe { ge_memory(&mut *b, if seed == 2 { 0 } else { name }); }
+                plain.run(&mut a, &words);
+                keeping.run(&mut b, &words);
+                assert_eq!(plain.drawn.len(), keeping.drawn.len());
+                for (i, (x, y)) in plain.drawn.iter().zip(&keeping.drawn).enumerate() { assert!(x == y, "seed {seed} run {run} draw {i}"); }
+                assert_eq!(plain.ram[0x8000..], keeping.ram[0x8000..]);
+                plain.drawn.clear(); keeping.drawn.clear();
+            }
+            if held == 400 { assert!(keeping.given < 900, "{} of 1800 decoded", keeping.given); }
+        }
+    }
+
+    #[test]
+    fn a_texture_is_decoded_once() {
+        let mut host = Sampler::new(100);
+        let mut ge = Box::new(Ge::new());
+        for (i, byte) in host.ram[0x8000..].iter_mut().enumerate() { *byte = (i*7 >> 3) as u8; }
+        let mut words = vec![0x1008_0000,0x9c00_0000,0x9d04_0200,0xd200_0003,0xd400_0000,0xd500_0000|271<<10|479,0x1600_0000|271<<10|479,
+            0xd300_0000,0x1e00_0001,0x1280_011e,0xc700_0101,0xc900_0103,0xc300_0004,0xc200_0001,0xc500_ff03,0xb003_0000,0xb108_0000,0xb800_0606,0xc600_0000];
+        for i in 0..40 { words.extend([0xcb00_0000,0xc400_0002,0xa000_8000|(i&3)<<11,0xa808_0040,0x0100_7000,0x0406_0002]); }
+        words.extend([0x0f00_0000,0x0c00_0000]);
+        host.ram[0x7018..0x701c].copy_from_slice(&(8u32|8<<16).to_le_bytes());
+        for _ in 0..3 { host.run(&mut ge, &words); }
+        assert_eq!((host.drawn.len(), host.given), (120,4));
+        host.ram[0x8000] ^= 1;
+        host.run(&mut ge, &words);
+        assert_eq!(host.given, 5, "one byte of one texture");
+    }
+
     /// The heights a backend is asked to hold for one draw in this region,
     /// cut by a scissor that ends at `bottom`.
     fn reserved_heights(region: u32, bottom: u32) -> Vec<u32> {
@@ -3554,7 +3841,7 @@ mod tests {
         host.rig.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011c, 0x9c00_0000, 0x9d00_0200, 0xd200_0003,
             0x1600_0000 | region << 10 | 1023, 0xd500_0000 | bottom << 10 | 479, 0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
         let mut ge = Ge::new();
-        let buffers = Buffers { reserve, store, forget, depth: None };
+        let buffers = Buffers { reserve, store, forget, depth: None, texture: None };
         unsafe {
             assert_eq!(ge_start(&mut ge, BASE), 0);
             assert_eq!(ge_run_buffers(&mut ge, 0, 1024, Some(read_h), Some(write_h), &buffers, Some(draw_h), (&mut host as *mut Host).cast()), 0);
@@ -4005,7 +4292,7 @@ mod tests {
             }
             write(unsafe { &raw mut (*p.cast::<Seen>()).0 }.cast(), address, n)
         }
-        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: None };
+        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: None, texture: None };
         let mut rig = Rig::new();
         // 64x64 ABGR5551 = 8192 B (fits): draw, draw, TEXFLUSH, draw.
         // Then 128x64 ABGR5551 = 16384 B (exceeds 8 KiB): draw -> 0.
@@ -4972,7 +5259,7 @@ mod tests {
             unsafe { let r = &mut *p.cast::<Replay>(); r.calls[3] += 1; *values = r.blank.as_ptr(); *across = 1024; }
             rows as i32
         }
-        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: Some(depth) };
+        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None };
         let trace = std::env::var("TRACE").ok().and_then(|t| t.split_once('-').map(|(a,b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((1,0));
         let at = std::env::var("AT").ok().and_then(|t| t.split_once(',').map(|(a,b)| (a.parse().unwrap(), b.parse().unwrap())));
         let Ok(path) = std::env::var("DUMPS") else { return };
@@ -5257,7 +5544,7 @@ mod tests {
                 m.ram[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
             let mut ge = Ge::new();
-            let buffers = Buffers { reserve: reserve_m, store: store_m, forget: forget_m, depth: None };
+            let buffers = Buffers { reserve: reserve_m, store: store_m, forget: forget_m, depth: None, texture: None };
             assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
             let user = (&mut m as *mut MirrorRig).cast();
             assert_eq!(unsafe { ge_run_buffers(&mut ge, 0, 100, Some(read_m), Some(write_m), &buffers, Some(draw_m), user) }, 0);
@@ -5326,7 +5613,7 @@ mod tests {
                 c.ram[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
             let mut ge = Ge::new();
-            let buffers = Buffers { reserve: reserve_c, store: store_c, forget: forget_c, depth: None };
+            let buffers = Buffers { reserve: reserve_c, store: store_c, forget: forget_c, depth: None, texture: None };
             assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
             let user = (&mut c as *mut Cap).cast();
             assert_eq!(unsafe { ge_run_buffers(&mut ge, 0, 100, Some(read_c), None, &buffers, Some(draw_c), user) }, 0);

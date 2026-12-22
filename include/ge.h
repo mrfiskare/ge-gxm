@@ -68,11 +68,21 @@ typedef struct {
      * within the GE's 8 KiB texture cache and stays cached across primitives
      * until TEXFLUSH (0xcb); 0 otherwise. */
     uint32_t texture_flush;
+    /* Nonzero for a texture the backend is to keep under `texture_serial`,
+     * which only a backend with GeBuffers.texture is asked. Once it says that
+     * it holds one, `texture` only tells that there is a texture: its texels
+     * are the backend's own. */
+    uint32_t texture_kept;
+    /* For a kept texture, the 256 ABGR8888 colours its texels are indices of,
+     * one byte each; NULL for texels that are colours themselves. */
+    const uint32_t *palette;
     /* The last eight are the planes of the triangle's depth and of its q, each
      * in whole steps and what is left of them, the size of every mip level,
      * and the triangle's three edges. */
     float pixel[33][4];
 } GeRaster;
+/* The most bytes of texels a kept texture has, its palette aside. */
+enum { GE_KEPT_BYTES = 512*1024*4 };
 /* A draw is a triangle list. Vertex positions are in PSP pixels; Z is the GE's
  * 16-bit depth over 65536.
  * Callback storage expires on return. Return zero on success or a negative error. */
@@ -85,6 +95,10 @@ Ge *ge_create(void);
 void ge_destroy(Ge *);
 void ge_reset(Ge *);
 int ge_start(Ge *, uint32_t pc);
+/* A name for what guest memory holds, any number but 0: under one name nothing
+ * but the lists changes it, so textures need no second look in a later run.
+ * With 0, as at first, anything may have changed from one run to the next. */
+void ge_memory(Ge *, uint32_t name);
 /* Between lists: puts the registers and matrices aside, and back, as
  * sceGeSaveContext and sceGeRestoreContext or a list with a context of its own
  * do. `slot` is below GE_SAVED_STATES; one never saved holds a reset's state,
@@ -117,12 +131,16 @@ int ge_run_memory(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, GeDraw
  * `forget` says that a buffer's pixels are no longer needed.
  * `depth`, which may be NULL, gives the first rows of the depth buffer behind a
  * buffer in the same way, each value 0 to 65535, and returns how many rows it
- * has of those asked for. Without it, depth never reaches guest memory. */
+ * has of those asked for. Without it, depth never reaches guest memory.
+ * `texture`, which may be NULL, says whether the backend still holds the
+ * texture it was given to keep under this serial number; it holds that one at
+ * least until it is given another. Without it, no texture is kept. */
 typedef struct {
     int (*reserve)(void *, const GeSurface *);
     int (*store)(void *, const GeSurface *, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch);
     void (*forget)(void *, const GeSurface *);
     int (*depth)(void *, const GeSurface *, uint32_t rows, const uint32_t **values, uint32_t *pitch);
+    int (*texture)(void *, uint32_t serial);
 } GeBuffers;
 int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
 /* Call before anything but the list touches video memory: the CPU, or a

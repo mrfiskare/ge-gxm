@@ -23,6 +23,12 @@ typedef struct {
     /* Where pixels are read back to: GE_GXM_READBACK bytes, which the CPU
      * reads. */
     void *readback;
+    /* Where decoded textures stay from one frame to the next, which spares
+     * decoding them again: 64-byte aligned, and more than GE_KEPT_BYTES. NULL
+     * decodes a texture each time a draw changes to it. The CPU only writes
+     * here. */
+    void *textures;
+    uint32_t texture_bytes;
 } GeGxmMemory;
 enum { GE_GXM_READBACK_STRIDE = 1024, GE_GXM_READBACK_ROWS = 544,
     GE_GXM_READBACK = GE_GXM_READBACK_STRIDE*GE_GXM_READBACK_ROWS*4 };
@@ -71,6 +77,8 @@ typedef struct {
     uint32_t vertex_bytes, texture_bytes;
     /* Draws sent to the GPU: several of `draws` may share one. */
     uint32_t submits;
+    /* Textures decoded to be kept; texture_bytes counts theirs too. */
+    uint32_t textures;
 } GeGxmWork;
 void ge_gxm_work(const GeGxm *, GeGxmWork *);
 /* A clock in microseconds for wait_us, which stays 0 without one. */
