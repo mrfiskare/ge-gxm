@@ -1283,6 +1283,11 @@ impl Visitor<'_> {
         let pitch = target.stride*if target.format==3 {4} else {2};
         target.height = target.height.min((vram::VRAM-(target.address&(vram::VRAM-1)))/pitch).max(1);
         let (left, top, right, bottom) = ge.scissor();
+        // A list may leave the region at its largest and cut with the
+        // scissor alone. No pixel is drawn past that, and 1024 rows at twice
+        // the size are more than a backend has room for. Down to a screen's
+        // rows the region decides, so that a moving scissor keeps the buffer.
+        target.height = target.height.min((u32::from(bottom)+1).max(272));
         // A backend holds no pixels past the buffer's own edge.
         let (right, bottom) = (right.min(target.width as u16 - 1), bottom.min(target.height as u16 - 1));
         let hidden = left > right || top > bottom;
@@ -2656,6 +2661,48 @@ mod tests {
     extern "C" fn draw(p: *mut c_void, v: *const Vertex, n: u32, _: *const Raster) -> i32 {
         unsafe { (&mut *p.cast::<Rig>()).draws.extend_from_slice(slice::from_raw_parts(v, n as usize)); }
         0
+    }
+
+    /// The heights a backend is asked to hold for one draw in this region,
+    /// cut by a scissor that ends at `bottom`.
+    fn reserved_heights(region: u32, bottom: u32) -> Vec<u32> {
+        struct Host { rig: Rig, vram: Rig, heights: Vec<u32>, blank: Vec<u32> }
+        extern "C" fn read_h(p: *mut c_void, addr: u32, n: u32) -> *const u8 { write_h(p, addr, n) }
+        extern "C" fn write_h(p: *mut c_void, addr: u32, n: u32) -> *mut u8 {
+            let host = unsafe { &mut *p.cast::<Host>() };
+            let rig = if addr < BASE { &mut host.vram } else { &mut host.rig };
+            write((rig as *mut Rig).cast(), addr, n)
+        }
+        extern "C" fn draw_h(_: *mut c_void, _: *const Vertex, _: u32, _: *const Raster) -> i32 { 0 }
+        extern "C" fn reserve(p: *mut c_void, s: *const Surface) -> i32 {
+            unsafe { (*p.cast::<Host>()).heights.push((*s).height) };
+            0
+        }
+        extern "C" fn store(p: *mut c_void, _: *const Surface, _: u32, _: u32, pixels: *mut *const u32, across: *mut u32) -> i32 {
+            unsafe { *pixels = (*p.cast::<Host>()).blank.as_ptr(); *across = 1024; }
+            0
+        }
+        extern "C" fn forget(_: *mut c_void, _: *const Surface) {}
+        let mut host = Host { rig: Rig::new(), vram: Rig::vram(vram::VRAM as usize), heights: Vec::new(), blank: vec![0; 1024*1024] };
+        host.rig.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011c, 0x9c00_0000, 0x9d00_0200, 0xd200_0003,
+            0x1600_0000 | region << 10 | 1023, 0xd500_0000 | bottom << 10 | 479, 0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+        let mut ge = Ge::new();
+        let buffers = Buffers { reserve, store, forget, depth: None };
+        unsafe {
+            assert_eq!(ge_start(&mut ge, BASE), 0);
+            assert_eq!(ge_run_buffers(&mut ge, 0, 1024, Some(read_h), Some(write_h), &buffers, Some(draw_h), (&mut host as *mut Host).cast()), 0);
+        }
+        host.heights
+    }
+
+    #[test]
+    fn a_buffer_is_no_taller_than_what_can_be_drawn() {
+        assert_eq!(reserved_heights(271, 271), [272]);
+        assert_eq!(reserved_heights(1023, 271), [272], "the region left at its largest");
+        assert_eq!(reserved_heights(1023, 511), [512]);
+        assert_eq!(reserved_heights(271, 1023), [272]);
+        assert_eq!(reserved_heights(271, 63), [272], "a small scissor keeps the buffer");
+        assert_eq!(reserved_heights(63, 1023), [64]);
     }
 
     #[test]
