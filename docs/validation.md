@@ -12,14 +12,14 @@ GXM that draws nothing. 1,101 of them run to their end; the other 66 stop at the
 | Fourth frame, all 1,101 together | Before | After |
 |---|---:|---:|
 | Textures decoded again | 26,589 | 11,534 |
-| Texels uploaded, MiB | 5,285 | 5,060 |
+| Texels uploaded, MiB | 5,285 | 5,059 |
 | Waits for the GPU | 35,648 | 35,678 |
 | Scenes | 28,648 | 28,678 |
 
-- 106 recordings decode fewer textures and 6 decode more: five by 2 to 4, OutRun 2006 `13012 _0001` by 9 (164 to 173).
+- 106 recordings decode fewer textures and 6 decode more: five by 2 to 4, Colin McRae Dirt 2 `13012 _0001` by 9 (164 to 173).
   The two GTA Liberty City Stories frames of `15149` go from 1,526 and 1,520 to none. Gran Turismo stays above 900: it
   needs 12 to 22 MiB.
-- 23 recordings end more scenes early to make room, 30 in all.
+- 23 recordings end more scenes early to make room and 8 fewer: 30 more in all.
 - **Same texels:** the texels of every texture bound, in order, are the same in all 1,167 recordings over three frames,
   and none is overwritten before its scene is finished. For this both revisions were built to clear the space beside
   narrower mip levels, which no draw samples. A repeated frame does not change its textures; the host tests do.
@@ -41,7 +41,7 @@ GXM that draws nothing. 1,101 of them run to their end; the other 66 stop at the
 
 - **Built-in suite:** 310/310 in Vita3K 4691 on Linux with llvmpipe. The corpus was not drawn there again.
 - **Host:** 102 GE tests pass, and the Python tests.
-- The front end's table of known textures takes 139 KiB instead of 70.
+- The front end's table of known textures takes 136 KiB instead of 68.
 - `gecheck.vpk` SHA-256: `e2e0f81e1e3611a1112b76cdc9b4fd0e944c0af752553ca87e44c4d37dd1b33e`.
 
 ## Compatibility fixes on `d9167b7`
