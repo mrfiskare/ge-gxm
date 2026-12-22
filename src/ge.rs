@@ -2,6 +2,8 @@
 #![cfg_attr(target_os = "vita", no_std)]
 #![feature(portable_simd, core_float_math)]
 
+#[cfg(all(target_os = "vita", target_feature = "neon"))]
+mod copy;
 mod geclip;
 mod kept;
 mod room;
