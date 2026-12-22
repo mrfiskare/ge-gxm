@@ -765,6 +765,8 @@ struct Mesh<'a> {
     vertices: &'a mut [Vertex], r: &'a mut [f32], flags: &'a mut [u8],
     /// Where in the batch each was put last, which its owner there confirms.
     places: &'a mut [u8],
+    /// Its position and normal, moved by the bones; empty without any.
+    skinned: &'a mut [[[f32;3];2]],
 }
 impl Mesh<'_> {
     /// The planes the vertex is past.
@@ -806,9 +808,10 @@ impl Held {
 impl Held {
     /// Room for a mesh of `n` vertices, whose contents are left over. As
     /// `copy`, until the next one.
-    fn mesh<'a>(&mut self, n: usize) -> Option<Mesh<'a>> {
+    fn mesh<'a>(&mut self, n: usize, bones: bool) -> Option<Mesh<'a>> {
         let n = n.next_multiple_of(4);
-        let size = n*(core::mem::size_of::<Vertex>() + 4 + 1 + 1);
+        let skinned = if bones { n } else { 0 };
+        let size = n*(core::mem::size_of::<Vertex>() + 4 + 1 + 1) + skinned*core::mem::size_of::<[[f32;3];2]>();
         if size > self.room {
             let room = size.next_power_of_two().max(4096);
             // Any bytes are a vertex, but they have to be some.
@@ -821,7 +824,8 @@ impl Held {
             let r = self.bytes.add(n*core::mem::size_of::<Vertex>());
             Some(Mesh { vertices: slice::from_raw_parts_mut(self.bytes.cast(), n),
                 r: slice::from_raw_parts_mut(r.cast(), n), flags: slice::from_raw_parts_mut(r.add(4*n), n),
-                places: slice::from_raw_parts_mut(r.add(5*n), n) })
+                places: slice::from_raw_parts_mut(r.add(5*n), n),
+                skinned: slice::from_raw_parts_mut(r.add(6*n).cast(), skinned) })
         }
     }
 }
@@ -2655,11 +2659,11 @@ impl Visitor<'_> {
         if use_vcache {
             vcache_keys.fill(u32::MAX);
         }
+        let fetched_in_mesh = |buf: &[u8], j: usize| fetch_from_bytes(f, &v_layout, &buf[j*v_stride..][..v_stride], v_pos_scale, v_uv_scale, false);
         let in_mesh = |buf: &[u8], j: usize| {
-            let s = &buf[j*v_stride..][..v_stride];
-            let fetched = fetch_from_bytes(f, &v_layout, s, v_pos_scale, v_uv_scale, false)?;
+            let fetched = fetched_in_mesh(buf, j)?;
             if weight_count == 0 { return Some(fetched) }
-            Some(skinned(ge, &weights_from_bytes(f, s, weight_count)?[..weight_count], fetched, floats))
+            Some(skinned(ge, &weights_from_bytes(f, &buf[j*v_stride..][..v_stride], weight_count)?[..weight_count], fetched, floats))
         };
         // In the quick mode a mesh's vertices are all transformed first, four
         // at a time. Its triangles then only pick theirs, and one that has to
@@ -2668,7 +2672,7 @@ impl Visitor<'_> {
         let mut mesh = match (bulk_vbuf, named, &matrix, &vp_lanes) {
             (Some((first, buf)), Some((_, n)), Some((_, Some(unpacked))), Some(viewport))
                 if quick && !spills && (3..=5).contains(&prim) && n as usize <= Mesh::MOST && in_mesh(buf, 0).is_some() =>
-                self.scratch.mesh.mesh(n as usize).map(|mesh| (mesh, first, buf, gesimd::Four::of(unpacked, viewport, vp_off))),
+                self.scratch.mesh.mesh(n as usize, weight_count != 0).map(|mesh| (mesh, first, buf, gesimd::Four::of(unpacked, viewport, vp_off))),
             _ => None,
         };
         let position = |buf: &[u8], j: usize| -> Option<[f32;3]> {
@@ -2681,11 +2685,22 @@ impl Visitor<'_> {
             }
             in_mesh(buf, j).map(|v| v.position)
         };
+        // One with bones is only moved once, for its place.
+        let placed = |mesh: &mut Mesh, buf: &[u8], j: usize| -> Option<[f32;3]> {
+            if mesh.skinned.is_empty() { return position(buf, j) }
+            let v = in_mesh(buf, j)?;
+            mesh.skinned[j] = [v.position, v.normal.unwrap_or([0.0;3])];
+            Some(v.position)
+        };
         // Neither lights nor bones nor a generated coordinate: the most common
         // vertex by far needs its colour and coordinates alone.
         let plain = weight_count == 0 && !lit_enabled && texgen == 0;
-        let shade_in_mesh = |buf: &[u8], j: usize| -> Result<Shade, i32> {
-            if !plain { return shade(&in_mesh(buf, j).ok_or(-3)?) }
+        let shade_in_mesh = |mesh: &Mesh, buf: &[u8], j: usize| -> Result<Shade, i32> {
+            if !plain {
+                let mut raw = fetched_in_mesh(buf, j).ok_or(-3)?;
+                if let Some(&[position, normal]) = mesh.skinned.get(j) { (raw.position, raw.normal) = (position, raw.normal.map(|_| normal)); }
+                return shade(&raw)
+            }
             let s = &buf[j*v_stride..][..v_stride];
             let short = |at: usize| s.get(at..).and_then(|s| s.first_chunk::<2>()).map(|&b| u16::from_le_bytes(b)).ok_or(-3);
             let word = |at: usize| s.get(at..).and_then(|s| s.first_chunk::<4>()).map(|&b| u32::from_le_bytes(b)).ok_or(-3);
@@ -2714,7 +2729,7 @@ impl Visitor<'_> {
                 let mut at = [[0.0f32; 4]; 3];
                 let mut read = [true; 4];
                 for i in 0..4.min(n - from) {
-                    match position(buf, from + i) { Some(p) => for k in 0..3 { at[k][i] = p[k]; }, None => read[i] = false }
+                    match placed(mesh, buf, from + i) { Some(p) => for k in 0..3 { at[k][i] = p[k]; }, None => read[i] = false }
                 }
                 let placed = four.place(at, depth_clip_off);
                 let (vertices, r, flags) = (&mut mesh.vertices[from..from+4], &mut mesh.r[from..from+4], &mut mesh.flags[from..from+4]);
@@ -3069,7 +3084,7 @@ impl Visitor<'_> {
                         }
                         for (k, slot) in slots.into_iter().enumerate() {
                             if flags[k] & Mesh::DONE == 0 && mesh.flags[slot] & Mesh::DONE == 0 {
-                                let Shade { color, specular, uv, q, fog } = shade_in_mesh(buf, slot)?;
+                                let Shade { color, specular, uv, q, fog } = shade_in_mesh(mesh, buf, slot)?;
                                 let v = &mut mesh.vertices[slot];
                                 (v.rgba, v.specular, v.u, v.v, v.q, v.fog) = (color, specular, uv[0], uv[1], q, fog);
                                 mesh.flags[slot] |= Mesh::DONE;
