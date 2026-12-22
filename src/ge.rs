@@ -1533,6 +1533,13 @@ impl Visitor<'_> {
         let fog_end = if fog { nativeres_core::ge_state::float24(ge.used(0xcd)) } else { 0.0 };
         let fog_slope = if fog { nativeres_core::ge_state::float24(ge.used(0xce)) } else { 0.0 };
         let texgen_src = (ge.used(0xc0) >> 8) & 3;
+        // The texture matrix's rows, which add up in the GE's 24-bit
+        // arithmetic like any other's (PPSSPP TransformUnit.cpp GETexGen).
+        let texgen_rows = (texgen == 1).then(|| {
+            let m = &ge.matrices.texgen;
+            let rows: [f32;16] = core::array::from_fn(|i| if i%4 == 3 { 0.0 } else { m[i/4*3 + i%4] });
+            (rows, gesimd::Matrix::of(&rows))
+        });
         let texgen_which = ge.used(0xc1);
         let tex_filter_mip = (ge.used(0xc6) & 2 != 0) as u32 as f32;
         let tex_wrap_reg = ge.used(0xc7);
@@ -1841,8 +1848,7 @@ impl Visitor<'_> {
                     let (parts, lod_val, min_below) = if !need_lod {
                         let mut p = parts;
                         if !through && p[4][3] != 0.0 {
-                            p[0][3] /= p[4][3];
-                            p[2][3] /= p[4][3];
+                            for k in [0,2] { p[k][3] = over_one_q(p[k][3], p[4][3]); }
                         }
                         (p, whole, 0.0)
                     } else {
@@ -2010,18 +2016,20 @@ impl Visitor<'_> {
                     // The generated coordinates replace the ones the format
                     // carries, and the texture scale and offset do not apply
                     // to them.
-                    let generated = if texgen == 1 {
-                        let m = &ge.matrices.texgen;
+                    let generated = if let Some((rows, unpacked)) = &texgen_rows {
                         let source = match texgen_src {
                             0 => model,
                             1 => [texcoord[0], texcoord[1], 0.0],
                             2 => gelight::normalized(normal),
                             _ => normal,
                         };
-                        let row = |k: usize| source[0]*m[k] + source[1]*m[3+k] + source[2]*m[6+k] + m[9+k];
+                        let [s, t, q, _] = match unpacked.as_ref().and_then(|m| m.clip(source)) {
+                            Some(sums) => sums,
+                            None => core::array::from_fn(|c| clip_component_fast(source, rows, c)),
+                        };
                         // The third row is the q the raster divides by.
-                        texgen_q = if projective { row(2) } else { 1.0 };
-                        [row(0), row(1)]
+                        texgen_q = if projective { q } else { 1.0 };
+                        [s, t]
                     } else {
                         lighting.as_ref().ok_or(-2)?.shade_map([texgen_which & 3, (texgen_which >> 8) & 3], model, normal)
                     };
@@ -2173,6 +2181,10 @@ impl Visitor<'_> {
                         if start == end { continue; }
                         let (q, e) = ge_math::setup_recip((end - start).unsigned_abs());
                         let slope = |d: i64| (d * q) >> (e + 2);
+                        // Transformed, s, t and q walk the line over w, as
+                        // integers like a triangle's, and are divided at every
+                        // pixel (PPSSPP Rasterizer.cpp ComputeLineUV).
+                        let over_w = if walks && !through { line_stq(&a, &b) } else { None };
                         line::line_pixels(x, y, u, v, sc, &mut |px, py, _| {
                             let (major, cross) = if xm { (px, py) } else { (py, px) };
                             let walk = (major as i64 * 16 + 8 - start) * (end - start).signum();
@@ -2195,6 +2207,11 @@ impl Visitor<'_> {
                                 let (col, row) = frame_source.map_or((0.0, 0.0), |(_, r, c, _, _)| (c as f32, r as f32));
                                 ((sx - col) / tw as f32, (sy - row) / th as f32, 1.0)
                             } else {
+                                if let Some(ends) = over_w {
+                                    let (u, v) = divided(ends.map(|(from, to, scale)| mix(from, to) as f64 * scale));
+                                    quad(px, py, px+1, py+1, Vertex { rgba, z, u, v, q: 1.0, ..b });
+                                    return;
+                                }
                                 let (u, v) = if walks { (lerp(a.u, b.u), lerp(a.v, b.v)) } else { (b.u, b.v) };
                                 (u, v, b.q)
                             };
@@ -2258,6 +2275,10 @@ impl Visitor<'_> {
                 let uv=|x,y| if textured { (a.u+(b.u-a.u)*((x-a.x)/(b.x-a.x)),a.v+(b.v-a.v)*((y-a.y)/(b.y-a.y))) } else { (0.,0.) };
                 let (u0,v0)=uv(x0,y0);
                 let (u1,v1)=uv(x1,y1);
+                // A sprite's first column is the one a pixel's center or a
+                // sixteenth more into it, where a triangle's is up to the
+                // center (PPSSPP RasterizerRectangle.cpp, gpu/probe exp30).
+                let x0 = if line::subpixel(x0)&15 == 9 { x0-0.125 } else { x0 };
                 let tl = Vertex { x: x0, y: y0, u:u0, v:v0, ..b };
                 let tr = Vertex { x: x1, y: y0, u:u1, v:v0, ..b };
                 let bl = Vertex { x: x0, y: y1, u:u0, v:v1, ..b };
@@ -3218,6 +3239,27 @@ fn vertex_stq(v:&Vertex,through:bool,scale:(f32,f32))->Option<(f64,f64,f64)> {
     Some((of(v.u,scale.0),of(v.v,scale.1),if v.q==1.0 {r} else {of(v.q,1.0)}))
 }
 
+/// The s, t and q of a line's two ends as integers, and what one of each is
+/// worth: fifteen bits at the exponent of the larger end.
+fn line_stq(a: &Vertex, b: &Vertex) -> Option<[(i64,i64,f64);3]> {
+    let (from, to) = (vertex_stq(a, false, (1.0,1.0))?, vertex_stq(b, false, (1.0,1.0))?);
+    let fixed = |from: f64, to: f64| {
+        let exponent = |v: f64| if v == 0.0 { i32::MIN } else { (v.to_bits() >> 52 & 0x7ff) as i32 - 1023 };
+        let top = exponent(from).max(exponent(to));
+        let shift = if top == i32::MIN { 0 } else { 14 - top };
+        let power = |n: i32| f64::from_bits(((n + 1023) as u64) << 52);
+        ((from * power(shift)) as i64, (to * power(shift)) as i64, power(-shift))
+    };
+    Some([fixed(from.0, to.0), fixed(from.1, to.1), fixed(from.2, to.2)])
+}
+/// s and t over q. The GE samples the last texel where q is not positive.
+fn divided(stq: [f64;3]) -> (f32, f32) {
+    let [s, t, q] = stq.map(|c| ge_math::truncate24(c as f32));
+    if !(q > 0.0) { return (0.999984741, 0.999984741); }
+    let r = f64::from(ge_math::recip(q));
+    ((f64::from(s) * r) as f32, (f64::from(t) * r) as f32)
+}
+
 /// Edges that have every pixel inside.
 const NO_EDGES: [[f32;4];3] = [[0.0;4],[0.0;4],[1.0,1.0,1.0,0.0]];
 /// The triangle's three edges as functions of a pixel, each 0 or more where
@@ -3288,6 +3330,11 @@ fn tri_uv_planes(tri: &[Vertex], tw: u32, th: u32, through: bool) -> Option<([[f
     tri_uv_planes_with(&setup, tri, tw, th, through)
 }
 
+/// The largest that a step of s or t is taken for. A coordinate past the end
+/// of what a float holds would be no number to the shader; so far out, all of
+/// them are on the same edge.
+const FAR_STEP: f32 = 1.0e18;
+fn over_one_q(step: f32, q: f32) -> f32 { (step/q).min(FAR_STEP) }
 /// The shader divides the whole numbers on the planes, so the powers of two
 /// that go with them are put together here: those of s and t over q's, and
 /// q's logarithm in 1/16, which belongs to the mip level. Through mode never
@@ -3295,7 +3342,7 @@ fn tri_uv_planes(tri: &[Vertex], tw: u32, th: u32, through: bool) -> Option<([[f
 fn over_q(mut parts:[[f32;4];6],through:bool)->([[f32;4];6],i32) {
     let q=parts[4][3];
     if through || q==0.0 { return (parts,0) }
-    parts[0][3]/=q; parts[2][3]/=q;
+    for k in [0,2] { parts[k][3]=over_one_q(parts[k][3], q); }
     (parts,texture::ge_log16(q))
 }
 /// What the GE's reciprocal makes of each 1.m, its mantissa's 15 bits: the
@@ -3929,6 +3976,67 @@ mod tests {
             assert_eq!(drawn.len(), 1);
             assert_eq!(drawn[0].1.pixel[13][0] < 0.0, dropped, "{texel:08x} {alpha}");
         }
+    }
+
+    /// A sprite's first column is one its left edge is up to nine sixteenths
+    /// into; a pixel's center is at eight.
+    #[test]
+    fn a_sprite_starts_a_sixteenth_past_a_pixels_center() {
+        for (sixteenths, column) in [(8u32, 10.5f32), (9, 10.4375), (10, 10.625)] {
+            let mut rig = Rig::new();
+            let x = (10.0 + sixteenths as f32/16.0).to_bits();
+            rig.words(0x1000, &[0xff00_ff00, x, 10f32.to_bits(), 0, 0xff00_ff00, 40f32.to_bits(), 20f32.to_bits(), 0]);
+            let drawn = rasters(rig, &[0x1008_0000, 0x0100_1000, 0x1280_019c, 0x9c00_0000, 0x9d00_0200, 0xd200_0003,
+                0x1600_0000 | 271<<10 | 479, 0xd500_0000 | 271<<10 | 479, 0x0406_0002, 0x0f00_0000, 0x0c00_0000]);
+            assert_eq!(drawn[0].0.iter().fold(f32::MAX, |x, v| x.min(v.x)), column, "{sixteenths}");
+        }
+    }
+
+    /// A line's coordinates are divided at every pixel, and stay on the line's
+    /// own ends where both are as far away.
+    #[test]
+    fn a_lines_coordinates_follow_its_depth() {
+        let end = |u: f32, w: f32| Vertex { u, v: 0.5, w, q: 1.0, ..Vertex::default() };
+        let at = |a: &Vertex, b: &Vertex, part: f64| {
+            divided(line_stq(a, b).unwrap().map(|(from, to, scale)| (from as f64 + (to-from) as f64*part)*scale))
+        };
+        let (near, far) = (end(0.0, 1.0), end(1.0, 3.0));
+        // Halfway on the screen is a quarter of the way there.
+        let (u, v) = at(&near, &far, 0.5);
+        assert!((u-0.25).abs() < 1e-3 && (v-0.5).abs() < 1e-3, "{u} {v}");
+        let (u, _) = at(&near, &end(1.0, 1.0), 0.5);
+        assert!((u-0.5).abs() < 1e-3, "{u}");
+        assert!(line_stq(&near, &end(1.0, 0.0)).is_none());
+        assert_eq!(divided([1.0, 1.0, 0.0]), (0.999984741, 0.999984741));
+    }
+
+    /// A step no float could hold once it is counted in texels is cut to one
+    /// that is as far out.
+    #[test]
+    fn a_coordinate_far_out_stays_a_number() {
+        assert_eq!(over_one_q(8.0, 0.5), 16.0);
+        let step = over_one_q(5.0e36, 1.0e-7);
+        assert!((step*16.0*512.0*65536.0).is_finite());
+    }
+
+    /// Generated coordinates add up in the GE's 24 bits: what a term has below
+    /// the last bit of the largest one is lost.
+    #[test]
+    fn generated_coordinates_add_up_in_24_bits() {
+        let mut rig = Rig::new();
+        rig.words(0x800, &[!0; 64]);
+        let corner = |x: f32, y: f32| [0xffff_ffff, x.to_bits(), y.to_bits(), 0];
+        rig.words(0x1000, &[corner(1.0,0.0), corner(0.0,0.0), corner(0.0,1.0)].concat());
+        let mut list = vec![0x1008_0000, 0x0100_1000];
+        transformed(&mut list);
+        // s is 65536 + x/2 - 65536 for the first corner.
+        list.push(0x4000_0000);
+        for value in [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 65536.0, 0.0, 1.0] { list.push(float(0x41, value)); }
+        list.extend([0x1200_019c, 0xa000_0800, 0xa808_0008, 0xb800_0303, 0xc300_0003, 0x1e00_0001, 0xc900_0003, 0xc000_0001,
+            0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+        let drawn = rasters(rig, &list);
+        assert!(!drawn.is_empty());
+        assert!(drawn.iter().flat_map(|d| &d.0).all(|v| v.u == 65536.0), "{:?}", drawn[0].0.iter().map(|v| v.u).collect::<Vec<_>>());
     }
 
     /// What each draw was given: the vertices, and the raster's first texel.
