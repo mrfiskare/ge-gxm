@@ -2,7 +2,7 @@
 
 ## Kept textures that stay (against `8d23714`)
 
-Measured on a PC, 22 December 2026. **Not run on a Vita yet.** `src/room.rs` decides which kept textures make room,
+Measured on 22 December 2026, on a PC except for the first item below. `src/room.rs` decides which kept textures make room,
 and checking that one is unchanged reads less.
 
 The input is 1,167 recordings of `hrydgard/ppsspp-framedumps`. Each was replayed as the same frame several times in a
@@ -16,6 +16,9 @@ GXM that draws nothing. 1,101 of them run to their end; the other 66 stop at the
 | Waits for the GPU | 35,648 | 35,678 |
 | Scenes | 28,648 | 28,678 |
 
+- **On a Vita** (`86ea82c`): 310/310 suite cases pass and the saved picture sums match. The three timing frames of the
+  benchmark, heavy, fps60 and grid16, take 0.4 to 1.6% less total time than with PR 2. The recordings were not replayed
+  there, so the gain in scenes with more textures than fit is not timed on a Vita.
 - 106 recordings decode fewer textures and 6 decode more: five by 2 to 4, Colin McRae Dirt 2 `13012 _0001` by 9 (164 to 173).
   The two GTA Liberty City Stories frames of `15149` go from 1,526 and 1,520 to none. Gran Turismo stays above 900: it
   needs 12 to 22 MiB.
