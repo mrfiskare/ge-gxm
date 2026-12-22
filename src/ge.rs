@@ -646,6 +646,50 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).all(|(a, b)| u32::from_ne_bytes(*a) == u32::from_ne_bytes(*b)) && a_rest.iter().eq(b_rest)
 }
 
+/// What a draw works out from its matrices and lights, kept for the next
+/// ones: few draws change any of them. Compared by value, so that nothing that
+/// replaces the state can leave an old one behind.
+struct Derived {
+    /// The world, view and projection matrices these are of.
+    matrices: Option<[u32; 40]>,
+    combined: [f32; 16],
+    unpacked: Option<gesimd::Matrix>,
+    view_world: [f32; 16],
+    /// The registers and matrices the lights are of, and what else
+    /// `Lights::of` was told.
+    lit: Option<([u32; LIT_WORDS], bool, bool)>,
+    lights: Option<gelight::Lights>,
+}
+/// The registers `Lights::of` reads: LIGHTING_ENABLE and the LIGHT_ENABLEs,
+/// REVERSE_NORMAL, the material's colours and every light's.
+const LIT: [core::ops::RangeInclusive<u8>; 4] = [0x17..=0x1b, 0x51..=0x51, 0x53..=0x58, 0x5b..=0x9a];
+const LIT_WORDS: usize = 5 + 1 + 6 + 64 + 12 + 3;
+/// Whether two are the same, bit for bit.
+#[inline(always)]
+fn same<const N: usize>(a: &[u32; N], b: &[u32; N]) -> bool {
+    a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b)) == 0
+}
+impl Derived {
+    const NONE: Self = Self { matrices: None, combined: [0.0; 16], unpacked: None, view_world: [0.0; 16], lit: None, lights: None };
+    fn transform(&mut self, m: &nativeres_core::ge_state::Matrices) {
+        let mut now = [0; 40];
+        for (to, v) in now.iter_mut().zip(m.world.iter().chain(&m.view).chain(&m.projection)) { *to = v.to_bits(); }
+        if self.matrices.as_ref().is_some_and(|was| same(was, &now)) { return }
+        (self.combined, self.view_world) = transform_matrices(&m.world, &m.view, &m.projection);
+        self.unpacked = gesimd::Matrix::of(&self.combined);
+        self.matrices = Some(now);
+    }
+    fn light(&mut self, ge: &GeState, has_color: bool, force: bool) {
+        let mut now = [0; LIT_WORDS];
+        let mut n = 0;
+        for range in LIT { for opcode in range { now[n] = ge.register(opcode); n += 1; } }
+        let view = &ge.matrices.view;
+        for v in ge.matrices.world.iter().chain([&view[2], &view[5], &view[8]]) { now[n] = v.to_bits(); n += 1; }
+        if self.lit.as_ref().is_some_and(|(was, a, b)| (*a, *b) == (has_color, force) && same(was, &now)) { return }
+        self.lights = gelight::Lights::of(ge, has_color, force);
+        self.lit = Some((now, has_color, force));
+    }
+}
 struct Scratch {
     batch: [Vertex; 192],
     batch_r: [f32; 192],
@@ -666,7 +710,7 @@ impl Scratch {
 }
 
 pub struct Ge { state: GeState, list: List, active: bool, fault: u32, stage: u32, textures: Textures, kept: Kept, vram: Vram, carried: Carried,
-    scratch: Scratch,
+    scratch: Scratch, derived: Derived,
     /// Whether the last bounding box was on the screen, which a jump asks.
     on_screen: bool,
     /// Whether draws may do without the GE's own planes (ge.h ge_quick).
@@ -687,7 +731,7 @@ pub extern "C" fn ge_create() -> *mut Ge {
 }
 impl Ge {
     const fn new() -> Self {
-        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, scratch: Scratch::new(), on_screen: false, quick: false, saved: [const { GeState::new() };SAVED] }
+        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, scratch: Scratch::new(), derived: Derived::NONE, on_screen: false, quick: false, saved: [const { GeState::new() };SAVED] }
     }
 }
 #[no_mangle]
@@ -909,7 +953,7 @@ impl Side {
 
 struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, host: Host, vram: &'a mut Vram, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
     kept: &'a mut Kept, carried: &'a mut Carried,
-    scratch: &'a mut Scratch,
+    scratch: &'a mut Scratch, derived: &'a mut Derived,
     /// Whether the normals drawn now are a patch's own.
     generated_normals: bool,
     on_screen: bool,
@@ -1298,8 +1342,8 @@ fn fetch(ge: &GeState, mem: &mut impl PspMemory, f: nativeres_core::vertex::Vert
         raw.texcoord = raw.texcoord.map(|v| v*f.texcoord_scale());
         if weight_count!=0 {
             let bones = &raw.weights[..weight_count];
-            raw.position = gelight::skin(ge,bones,raw.position,true);
-            normal = normal.map(|n| gelight::skin(ge,bones,n,false));
+            (raw.position,normal) = gesimd::skin(&ge.matrices.bones,bones,raw.position,normal).unwrap_or_else(||
+                (gelight::skin(ge,bones,raw.position,true), normal.map(|n| gelight::skin(ge,bones,n,false))));
         }
     }
     Ok(Fetched { position: raw.position, normal, color: raw.color, texcoord: raw.texcoord })
@@ -1737,11 +1781,16 @@ impl Visitor<'_> {
             alpha=stencil_uniforms(Some(test))[0];
         }
         let channel = |shift: u32| if (mask >> shift) & 255 == 0 { 1.0 } else { 0.0 };
-        let lighting = if !through { gelight::Lights::of(ge, f.has_color(), texgen==2) } else { None };
+        if !through {
+            self.derived.transform(&ge.matrices);
+            if ge.used(0x17)!=0 || texgen==2 { self.derived.light(ge, f.has_color(), texgen==2); }
+        }
+        let derived = &*self.derived;
+        let lighting = if !through && (ge.used(0x17)!=0 || texgen==2) { derived.lights.as_ref() } else { None };
         let transformed = !through;
         // A second colour of LIGHTMODE 1, which the native-color shader adds
         // once the texture has been applied. A clear has none.
-        let second = !clear && ge.used(0x17)!=0 && lighting.as_ref().is_some_and(|l| l.separate_specular);
+        let second = !clear && ge.used(0x17)!=0 && lighting.is_some_and(|l| l.separate_specular);
         // A backend's own scissor works by tiles of 32 pixels, and only the
         // native-color shader cuts a triangle at any other edge. Everything
         // else is cut before it is submitted.
@@ -1760,13 +1809,7 @@ impl Visitor<'_> {
         let generic = generic || second || cut || quick || (3..=5).contains(&prim) && ((!clear && deep) || depth_range);
         let weight_count = if f.has_weights() { f.weight_count() as usize } else { 0 };
         let matrix = if transformed {
-            let m = &ge.matrices;
-            let (combined, view_world) = transform_matrices(&m.world, &m.view, &m.projection);
-            let unpacked_combined = gesimd::Matrix::of(&combined);
-            let view_z = if fog {
-                Some(view_world)
-            } else { None };
-            Some((combined, unpacked_combined, view_z))
+            Some((&derived.combined, &derived.unpacked, fog.then_some(&derived.view_world)))
         } else { None };
         let vp_scale = [0u8, 1, 2].map(|a| nativeres_core::ge_state::float24(ge.used(0x42 + a)));
         let vp_center = [0u8, 1, 2].map(|a| nativeres_core::ge_state::float24(ge.used(0x45 + a)));
@@ -2240,23 +2283,18 @@ impl Visitor<'_> {
         let has_col = f.has_color();
         let has_nor = f.has_normals();
         let carried = *self.carried;
-        let latest = core::cell::Cell::new(carried);
+        // A format without texture coordinates or a normal takes the last
+        // ones any draw read (ppsspp-ref TransformUnit::ReadVertex).
+        let carries = |raw: &Fetched| Carried { texcoord: if has_tc { raw.texcoord } else { carried.texcoord },
+            normal: raw.normal.unwrap_or(carried.normal), ..carried };
         let generated_normals = self.generated_normals;
         let viewport = near_cut::Viewport {
             centre: [vp_center[0], vp_center[1]],
             scale: [vp_scale[0], vp_scale[1]],
         };
         let reach = core::cell::Cell::from_mut(&mut self.reach);
-        let get_into = |mem: &mut _, i: u32, out: &mut Node| -> Result<(), i32> {
-            if let Some(vertices) = given {
-                let v = *vertices.get(i as usize).ok_or(-3)?;
-                if spills { reach.set(reach.get().max(v.x)); }
-                *out = Node { v: Vertex { x: v.x-shift[0], y: v.y+shift[1],
-                    u: if textured { v.u/tw as f32 } else { v.u },
-                    v: if textured { v.v/th as f32 } else { v.v }, q:1.0, ..v }, r: 1.0, ..Node::ZERO };
-                return Ok(());
-            }
-            let raw = if let Some(buf) = bulk_vbuf {
+        let read_vertex = |mem: &mut _, i: u32| -> Result<Fetched, i32> {
+            Ok(if let Some(buf) = bulk_vbuf {
                 let off = (i as usize) * v_stride;
                 let s = &buf[off..off + v_stride];
                 match fast_vtype {
@@ -2289,13 +2327,20 @@ impl Visitor<'_> {
                 }
             } else {
                 fetch(ge, mem, f, i, &morph_weights, weight_count)?
-            };
+            })
+        };
+        let get_into = |mem: &mut _, i: u32, out: &mut Node| -> Result<(), i32> {
+            if let Some(vertices) = given {
+                let v = *vertices.get(i as usize).ok_or(-3)?;
+                if spills { reach.set(reach.get().max(v.x)); }
+                *out = Node { v: Vertex { x: v.x-shift[0], y: v.y+shift[1],
+                    u: if textured { v.u/tw as f32 } else { v.u },
+                    v: if textured { v.v/th as f32 } else { v.v }, q:1.0, ..v }, r: 1.0, ..Node::ZERO };
+                return Ok(());
+            }
+            let raw = read_vertex(mem, i)?;
             let color = raw.color.unwrap_or(mat_color);
-            // A format without texture coordinates or a normal takes the last
-            // ones any draw read (ppsspp-ref TransformUnit::ReadVertex).
-            let texcoord = if has_tc { raw.texcoord } else { carried.texcoord };
-            let normal = raw.normal.unwrap_or(carried.normal);
-            latest.set(Carried { texcoord, normal, ..carried });
+            let Carried { texcoord, normal, .. } = carries(&raw);
             let mut clip = ClipVertex::default();
             let mut texgen_q = 1.0f32;
             if let Some((matrix, unpacked_matrix, view_z)) = &matrix {
@@ -2304,7 +2349,7 @@ impl Visitor<'_> {
                 // along all three axes. Those a patch generates stay zero.
                 let normal = if normal==[0.0;3] && !generated_normals { [carried.zero_normal;3] } else { normal };
                 let (color, specular) = if lit_enabled {
-                    let light = lighting.as_ref().ok_or(-2)?;
+                    let light = lighting.ok_or(-2)?;
                     light.color(if has_col { raw.color } else { None }, model, normal)
                 } else { (color, 0) };
                 clip.color = color;
@@ -2342,7 +2387,7 @@ impl Visitor<'_> {
                         texgen_q = if projective { q } else { 1.0 };
                         [s, t]
                     } else {
-                        lighting.as_ref().ok_or(-2)?.shade_map([texgen_which & 3, (texgen_which >> 8) & 3], model, normal)
+                        lighting.ok_or(-2)?.shade_map([texgen_which & 3, (texgen_which >> 8) & 3], model, normal)
                     };
                     [clip.u, clip.v] = generated;
                 }
@@ -2397,8 +2442,9 @@ impl Visitor<'_> {
         };
         // What the next draw carries is this one's last vertex's.
         if given.is_none() && (has_tc || has_nor) {
-            get_into(mem, count - 1, &mut self.scratch.nodes[0])?;
-            *self.carried = latest.get();
+            *self.carried = carries(&read_vertex(mem, count - 1)?);
+            // Where a hidden draw ends says whether it goes on a row below.
+            if hidden && spills { get_into(mem, count - 1, &mut self.scratch.nodes[0])?; }
         }
         if hidden { return Ok(0); }
         // Reusable 64-entry direct-mapped vertex transform cache for indexed draws.
@@ -3934,7 +3980,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     if ge.textures.kept.memory == 0 { ge.textures.kept.changed(); }
     let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
-    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, generated_normals: false, on_screen: ge.on_screen, quick: ge.quick, reach: f32::MAX, texture_dirty: true };
+    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, on_screen: ge.on_screen, quick: ge.quick, reach: f32::MAX, texture_dirty: true };
     let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
     // Once this returns, the game may change its memory.
     visitor.textures.settle(&visitor.host);
