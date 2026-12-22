@@ -127,11 +127,16 @@ struct Textures {
 /// as one call runs the list, until the list flushes the texture cache, loads
 /// a palette or copies a block.
 #[derive(Clone,Copy)]
-struct Decoded { primitive: u32, registers: [u32;29], declared: (u32,u32), sizes: [f32;4], result: (u32,u32,u32,*const u8), sources: ([(u32,u32);8],usize) }
+struct Decoded { primitive: u32, registers: [u32;30], declared: (u32,u32), sizes: [f32;4], result: (u32,u32,u32,*const u8), sources: ([(u32,u32);8],usize) }
 impl Decoded {
-    fn registers(ge: &GeState) -> [u32;29] {
-        core::array::from_fn(|i| ge.used(match i { 0..=7 => 0xa0+i, 8..=15 => 0xa8+i-8, 16..=23 => 0xb8+i-16,
-            24 => 0xc2, 25 => 0xc3, 26 => 0xc5, 27 => 0xc6, _ => 0xc8 } as u8))
+    fn registers(ge: &GeState) -> [u32;30] {
+        core::array::from_fn(|i| match i {
+            // Whether the texture function reads the texels' alpha: they are
+            // decoded opaque when it does not.
+            29 => ge.used(0xc9)&0x100,
+            _ => ge.used(match i { 0..=7 => 0xa0+i, 8..=15 => 0xa8+i-8, 16..=23 => 0xb8+i-16,
+                24 => 0xc2, 25 => 0xc3, 26 => 0xc5, 27 => 0xc6, _ => 0xc8 } as u8),
+        })
     }
 }
 #[derive(Clone,Copy)]
@@ -900,7 +905,7 @@ impl Visitor<'_> {
     fn command(&mut self, c: Command, ge: &GeState, mem: &mut impl PspMemory) {
         self.stage.set(0);
         let opcode = c.opcode();
-        if matches!(opcode, 0xa0..=0xc8 | 0xcb | 0xea) { self.texture_dirty = true; }
+        if matches!(opcode, 0xa0..=0xc9 | 0xcb | 0xea) { self.texture_dirty = true; }
         self.error = if !check(c) { -2 } else if opcode == op::PRIM {
             self.primitive(c.data(), ge, mem).unwrap_or_else(|e| e)
         } else if matches!(opcode,op::BEZIER|op::SPLINE) {
@@ -1351,10 +1356,12 @@ impl Visitor<'_> {
         // drawn in; the GE's own buffers are at most a thousand pixels
         // across, and a backend has to hold every one a list draws into.
         let region = ge.used(0x16);
-        let target = Surface { address: ge.framebuffer_address(), stride: ge.framebuffer_stride(),
+        // The GE ignores the low four bits of a buffer's address (PPSSPP
+        // GPUState.h getFrameBufRawAddress, getDepthBufRawAddress).
+        let target = Surface { address: ge.framebuffer_address() & !15, stride: ge.framebuffer_stride(),
             format: ge.framebuffer_pixel_format(),
             width: ge.framebuffer_stride().min((region & 1023) + 1),
-            height: (region >> 10) + 1, depth: ge.depth_buffer().0, depth_stride: ge.depth_buffer().1 };
+            height: (region >> 10) + 1, depth: ge.depth_buffer().0 & !15, depth_stride: ge.depth_buffer().1 };
         if target.stride == 0 { return Err(-45) }
         // Rows past the end of video memory are not followed around to its start.
         let mut target = target;
@@ -3753,6 +3760,50 @@ mod tests {
         let mut state = (rig, &mut seen);
         assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(texels), (&raw mut state).cast()) }, 0);
         assert_eq!(seen, 1);
+    }
+
+    /// Two draws of one texture that differ only in whether the texture
+    /// function reads its alpha: the texels of the first have none, and those
+    /// of the second their own.
+    #[test]
+    fn a_texture_is_decoded_again_when_its_alpha_starts_to_count() {
+        extern "C" fn texels(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+            unsafe { (*p.cast::<(Rig,Vec<u32>)>()).1.push((*r).texture.cast::<u32>().read()) };
+            0
+        }
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 {
+            write(unsafe { &raw mut (*p.cast::<(Rig,Vec<u32>)>()).0 }.cast(), address, n)
+        }
+        let mut seen = (Rig::new(), Vec::<u32>::new());
+        seen.0.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011e, 0x9c00_0000, 0x9d00_0200, 0xd200_0003, 0x1600_0000 | 271<<10 | 479,
+            0xd500_0000 | 271<<10 | 479, 0xa000_0800, 0xa808_0008, 0xb800_0303, 0xc300_0002, 0x1e00_0001,
+            0xc900_0003, 0x0406_0002, 0x0100_1000, 0xc900_0103, 0x0406_0002, 0x0100_1000, 0xc900_0003, 0x0406_0002, 0x0f00_0000, 0x0c00_0000]);
+        seen.0.words(0x800, &[0x7fff_7fff; 32]);
+        seen.0.words(0x1000, &[0, 0xffff_ffff, 10<<16 | 10, 100, 8<<16 | 8, 0xffff_ffff, 50<<16 | 50, 100]);
+        let mut ge = Ge::new();
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(texels), (&raw mut seen).cast()) }, 0);
+        assert_eq!(seen.1, [0xffff_ffff, 0x77ff_ffff, 0xffff_ffff]);
+    }
+
+    /// The low four bits of the color and depth buffer's addresses do nothing.
+    #[test]
+    fn a_buffer_starts_at_a_whole_sixteen_bytes() {
+        extern "C" fn targets(p: *mut c_void, _: *const Vertex, _: u32, r: *const Raster) -> i32 {
+            unsafe { let to = (*r).target; (*p.cast::<(Rig,Vec<(u32,u32)>)>()).1.push((to.address, to.depth)); }
+            0
+        }
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 {
+            write(unsafe { &raw mut (*p.cast::<(Rig,Vec<(u32,u32)>)>()).0 }.cast(), address, n)
+        }
+        let mut seen = (Rig::new(), Vec::<(u32,u32)>::new());
+        seen.0.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011c, 0x9c19_daaa, 0x9d00_0200, 0x9e08_800f, 0x9f00_0200, 0xd200_0001,
+            0x1600_0000 | 271<<10 | 479, 0xd500_0000 | 271<<10 | 479, 0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
+        for (i,(x,y)) in [(0u32,0u32),(400,0),(0,200)].into_iter().enumerate() { seen.0.words(0x1000+i*12, &[0xff00ff00, y<<16 | x, 100]); }
+        let mut ge = Ge::new();
+        assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+        assert_eq!(unsafe { ge_run(&mut ge, 0, 1000, Some(memory), Some(targets), (&raw mut seen).cast()) }, 0);
+        assert_eq!(seen.1, [(0x0419_daa0, 0x0408_8000)]);
     }
 
     /// What each draw was given: the vertices, and the raster's first texel.

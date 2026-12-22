@@ -18,7 +18,9 @@ COMMAND = struct.Struct('<BII')
 MIN = {0:2048, 6:12, 7:4, 9:12, 10:8, 11:4, **dict.fromkeys(range(24,32),16)}
 
 
-def packets(data):
+def packets(data, places=False):
+    """Each packet's kind and bytes and, with `places`, the offset of those
+    bytes and the buffer they are part of."""
     magic, version = struct.unpack_from('<8sI', data)
     if magic != b'PPSSPPGE' or not 2 <= version <= 6:
         raise ValueError('unsupported header')
@@ -45,7 +47,7 @@ def packets(data):
     for kind, length, start in COMMAND.iter_unpack(commands):
         if 12 <= kind < 16 or kind > 31 or length < MIN.get(kind, 0) or start+length > size:
             raise ValueError(f'invalid packet {kind} at {start} length {length}')
-        yield kind, buf[start:start+length]
+        yield (kind, buf[start:start+length], start, buf) if places else (kind, buf[start:start+length])
 
 
 def recordings(root):

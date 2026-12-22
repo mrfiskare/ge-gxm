@@ -1366,8 +1366,11 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const GeRaste
     unsigned depth_func = r->depth_test ? depth[r->depth_func] : SCE_GXM_DEPTH_FUNC_ALWAYS;
     unsigned depth_write = r->depth_write ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
     if (!held || memcmp(g->state.scissor, r->scissor, sizeof g->state.scissor)) {
+        /* A console clips whole tiles of 32 pixels and the fragment program
+         * cuts the rest, so the end is given as its tile's last pixel. Vita3K
+         * 4691 leaves out a tile whose first pixel is the end. */
         sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, r->scissor[0]*g->scale, r->scissor[1]*g->scale,
-            (r->scissor[2]+1)*g->scale - 1, (r->scissor[3]+1)*g->scale - 1);
+            ((r->scissor[2]+1)*g->scale - 1) | 31, ((r->scissor[3]+1)*g->scale - 1) | 31);
         memcpy(g->state.scissor, r->scissor, sizeof g->state.scissor);
     }
     if (!held || g->state.depth_func != depth_func) {
