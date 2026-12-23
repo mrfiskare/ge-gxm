@@ -39,7 +39,8 @@ for name in ("nativeres_color_v", "nativeres_color_f", "nativeres_texture_v", "n
              "pixel_fast_batched_f", "pixel_fast_depth_batched_f", "pixel_fast_lin_depth_batched_f",
              "pixel_quick_plain_f", "pixel_quick_textured_f",
              "quick_plain_f", "quick_plain_tested_f", "quick_textured_f", "quick_textured_tested_f",
-             "quick_plain_read_f", "quick_textured_read_f") + MESHES:
+             "quick_plain_read_f", "quick_textured_read_f",
+             "quick_short_f", "quick_short_fog_f", "quick_short_tested_f", "quick_short_fog_tested_f") + MESHES:
     folder = root if name.startswith('nativeres_') else pathlib.Path('shaders')
     data = (folder / f"{name}.gxp").read_bytes()
     if data[:4] != b"GXP\0":

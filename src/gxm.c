@@ -18,7 +18,9 @@ enum { BATCH_MAX_TRIS = 256, INDEX_COUNT = BATCH_MAX_TRIS * 3, INDEX_BYTES = IND
     ANY = 20,
     /* The quick programs, one for each way to blend that a draw has asked for. */
     QUICK = ANY + 2, QUICK_COUNT = 64, QUICK_UNIFORMS = 13,
-    QUICK_IDS = 24, QUICK_PROGRAMS = 6,
+    QUICK_IDS = 24, QUICK_PROGRAMS = 10, QUICK_SHORT = 6,
+    /* Which vector of a mesh's uniforms has in w whether there is a second colour. */
+    MESH_SEPARATE = 27,
     /* The uniforms of recast_f.cg. */
     RECAST = 9,
     /* The programs that move a mesh's vertices themselves (mesh.cg): by lights,
@@ -456,7 +458,9 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     programs[23] = (const SceGxmProgram *)pixel_quick_textured_f;
     /* By Quick.program: 1 textured, 2 tested, 4 one that reads the pixel. */
     static const unsigned char *const quick[] = {quick_plain_f, quick_textured_f, quick_plain_tested_f, quick_textured_tested_f,
-        quick_plain_read_f, quick_textured_read_f};
+        quick_plain_read_f, quick_textured_read_f,
+        /* From QUICK_SHORT on: 1 with fog, 2 tested. */
+        quick_short_f, quick_short_fog_f, quick_short_tested_f, quick_short_fog_tested_f};
     for (unsigned i = 0; i < QUICK_PROGRAMS; ++i) programs[QUICK_IDS+i] = (const SceGxmProgram *)quick[i];
     int rc;
     /* A scene's notification has to lie in the region GXM sets aside for
@@ -1397,7 +1401,7 @@ static int is_fast_opaque(const GeVertex *v, uint32_t count, const GeRaster *r) 
 /* How the quick mode draws this: which program (1 textured, 2 tested), the
  * texture, and for the quick programs, their uniforms and how GXM blends what
  * they return. */
-typedef struct { float uniforms[QUICK_UNIFORMS][4]; unsigned program, linear, repeats, height, sampling, width, mips, bias; SceGxmBlendInfo blend; } Quick;
+typedef struct { float uniforms[QUICK_UNIFORMS][4]; unsigned program, cut, linear, repeats, height, sampling, width, mips, bias; SceGxmBlendInfo blend; } Quick;
 /* Whether the sampler repeats this drawn buffer: a texture of whole rows, with
  * nothing missing, and a power of two each way. */
 static int repeats_buffer(const GeRaster *r) {
@@ -1551,9 +1555,9 @@ static int quick_state(const GeGxm *g, const GeVertex *v, uint32_t count, const 
      * so that what is whole already stays. */
     float cut = -0.4f;
     unsigned right = r->scissor[2] + 1, bottom = r->scissor[3] + 1, tile = 32/g->scale - 1;
-    if (r->scissor[0] & tile || r->scissor[1] & tile || (right < r->target.width && right & tile)
-        || (bottom < r->target.height && bottom & tile)
-        || p[13][0] > 0 || p[13][1] < 255 || p[13][2] < 0) q->program |= 2;
+    q->cut = r->scissor[0] & tile || r->scissor[1] & tile || (right < r->target.width && right & tile)
+        || (bottom < r->target.height && bottom & tile);
+    if (q->cut || p[13][0] > 0 || p[13][1] < 255 || p[13][2] < 0) q->program |= 2;
     unsigned mask = (p[7][0] == 0 ? SCE_GXM_COLOR_MASK_R : 0) | (p[7][1] == 0 ? SCE_GXM_COLOR_MASK_G : 0)
         | (p[7][2] == 0 ? SCE_GXM_COLOR_MASK_B : 0) | (p[7][3] == 0 ? SCE_GXM_COLOR_MASK_A : 0);
     q->blend = (SceGxmBlendInfo){.colorMask = mask,
@@ -1723,18 +1727,32 @@ static void whole_colour(const Color *c, const GeRaster *r, Quick *q) {
     q->uniforms[2][1] = 0;
     q->uniforms[2][2] = alpha/255;
 }
+/* Has one of the short programs draw what it can (short_f.cg): textures
+ * without a second colour or a scissor inside GXM's tiles. They take the
+ * coordinates as they come, so where the sampler has only part of the texture
+ * those in `to`, a copy of `v`, are made to fit, which a mesh's are not. */
+static void quick_short(const GeVertex *v, uint32_t count, const GeRaster *r, GeVertex *to, Quick *q) {
+    const float (*u)[4] = (const float (*)[4])q->uniforms;
+    unsigned part = u[0][0] != 1 || u[0][1] != 1;
+    if ((q->program & 5) != 1 || q->cut || (part && r->mesh)) return;
+    if (r->mesh) {
+        if (r->mesh->lights && r->mesh->uniforms[MESH_SEPARATE][3] != 0) return;
+    } else for (uint32_t i = 0; i < count; ++i) if (v[i].specular & 0xffffff) return;
+    if (part) for (uint32_t i = 0; i < count; ++i) { to[i].u = v[i].u*u[0][0]; to[i].v = v[i].v*u[0][1]; }
+    q->program = QUICK_SHORT + (u[3][3] < 1 ? 1 : 0) + (q->program & 2);
+}
 /* The place in `fs` of a quick program that blends so, made when a draw first
  * asks for it, or 0. */
 static unsigned quick_program(GeGxm *g, const Quick *q) {
     const SceGxmBlendInfo *b = &q->blend;
-    uint32_t key = q->program | (uint32_t)b->colorMask << 3 | (uint32_t)b->colorFunc << 7 | (uint32_t)b->alphaFunc << 11
-        | (uint32_t)b->colorSrc << 15 | (uint32_t)b->colorDst << 19
-        | (uint32_t)b->alphaSrc << 23;
+    uint32_t key = q->program | (uint32_t)b->colorMask << 4 | (uint32_t)b->colorFunc << 8 | (uint32_t)b->alphaFunc << 12
+        | (uint32_t)b->colorSrc << 16 | (uint32_t)b->colorDst << 20
+        | (uint32_t)b->alphaSrc << 24;
     for (unsigned i = 0; i < g->quick_count; ++i) if (g->quick_keys[i] == key) return g->fs[QUICK + i] ? QUICK + i : 0;
     if (g->quick_count == QUICK_COUNT) return 0;
     unsigned at = g->quick_count;
     /* Without any blending GXM only shades what stays in sight. */
-    unsigned plain = !(q->program & 4) && b->colorMask == SCE_GXM_COLOR_MASK_ALL && b->colorFunc == SCE_GXM_BLEND_FUNC_NONE
+    unsigned plain = (q->program >= QUICK_SHORT || !(q->program & 4)) && b->colorMask == SCE_GXM_COLOR_MASK_ALL && b->colorFunc == SCE_GXM_BLEND_FUNC_NONE
         && b->alphaFunc == SCE_GXM_BLEND_FUNC_NONE;
     int rc = sceGxmShaderPatcherCreateFragmentProgram(g->patch, g->ids[QUICK_IDS + q->program], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
         SCE_GXM_MULTISAMPLE_NONE, plain ? NULL : b, (const SceGxmProgram *)pixel_v, &g->fs[QUICK + at]);
@@ -2294,6 +2312,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
                 kept_texels = g->kept.memory + kept->at + kept_size(r) + quick_levels(r, &quick)*(palette ? 1 : 4);
             if (quick_state(g, vertices, count, r, &quick)) {
                 if (g->drawn) whole_colour(g->drawn, r, &quick);
+                quick_short(vertices, count, r, start, &quick);
                 quick_fragment = quick_program(g, &quick);
             } else if (read_state(r, &quick)) quick_fragment = quick_program(g, &quick);
             fragment = quick_fragment ? quick_fragment : ANY + sampled;
