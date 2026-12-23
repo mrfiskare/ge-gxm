@@ -57,6 +57,8 @@ static int float4_slot(const SceGxmProgram *program, const char *name, unsigned 
     unsigned size = sceGxmProgramGetDefaultUniformBufferSize(program) / 4;
     return slot % 4 || slot + 4*vectors > size ? -1 : (int)slot;
 }
+/* A digest of a texture's texels, if anyone asked for it. */
+typedef struct { uint32_t sum[4], known; } Sum;
 struct GeGxm {
     SceGxmContext *ctx;
     SceGxmShaderPatcher *patch;
@@ -99,6 +101,8 @@ struct GeGxm {
     SceGxmTexture reciprocals;
     uint32_t table_end;
     uint32_t texture_offset, texture_bytes;
+    /* What tells whether another texture is the one there. */
+    Sum texture_sum;
     /* Which decoded texture the arena copy above holds. */
     const uint8_t *last_texture;
     uint32_t last_serial;
@@ -1705,6 +1709,17 @@ static inline int differ(const void *a, const void *b, size_t bytes) {
     return all != 0;
 }
 
+/* Whether the arena still holds these texels from an earlier draw. The arena
+ * is uncached on a console, where reading it takes far longer than putting them
+ * there again: only the digests are compared. Rows of a buffer on their way
+ * from guest memory are never the same twice. */
+static int uploaded(const GeGxm *g, const GeRaster *r, uint32_t bytes, Sum *sum) {
+    if (!r->primitive || bytes != g->texture_bytes) return 0;
+    ge_digest((const uint32_t *)r->texture, bytes/4, sum->sum);
+    sum->known = 1;
+    return g->texture_sum.known && !memcmp(g->texture_sum.sum, sum->sum, sizeof sum->sum);
+}
+
 /* Draws pixels of another buffer that has the same bytes of video memory in a
  * format or a stride of its own, as they are when read in the target's: what
  * going through guest memory gives, without a wait for the GPU. */
@@ -1983,8 +1998,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         uint32_t btex_size = (bnarrow ? 8 : btw) * bth * 4u;
         unsigned btex_known = r->texture == g->last_texture
             && r->texture_serial && r->texture_serial == g->last_serial && btex_size == g->texture_bytes;
-        unsigned btex_upload = !kept && !btex_known && (bnarrow || btex_size != g->texture_bytes
-            || memcmp(g->arena + g->texture_offset, r->texture, btex_size) != 0);
+        Sum bsum = {.known = 0};
+        unsigned btex_upload = !kept && !btex_known && (bnarrow || !uploaded(g, r, btex_size, &bsum));
         float bsize_w = r->texture_levels == 1 ? r->pixel[0][0] : (float)btw;
         float bsize_h = r->texture_levels == 1 ? r->pixel[0][1] : (float)bth;
         float bsize_info[4] = {bsize_w, bsize_h, r->pixel[0][2], r->pixel[0][3]};
@@ -2038,6 +2053,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
                 else memcpy(g->arena + toff, r->texture, btex_size);
                 g->texture_offset = toff;
                 g->texture_bytes = btex_size;
+                g->texture_sum = bsum;
                 g->work.texture_bytes += btex_size;
                 btexels = g->arena + toff;
             }
@@ -2099,9 +2115,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         ? (tex_narrow ? 8 : tex_width) * tex_height * 4u : 0;
     unsigned tex_known = !r->source.address && textured && r->texture == g->last_texture
         && r->texture_serial && r->texture_serial == g->last_serial && tex_size == g->texture_bytes;
-    unsigned tex_upload = tex_size && !tex_known &&
-        (!textured || tex_narrow || tex_size != g->texture_bytes
-         || memcmp(g->arena + g->texture_offset, r->texture, tex_size) != 0);
+    Sum sum = {.known = 0};
+    unsigned tex_upload = tex_size && !tex_known && (!textured || tex_narrow || !uploaded(g, r, tex_size, &sum));
     uint32_t vbytes = (bytes + 15u) & ~15u;
     /* A draw's own indices lie behind its vertices. */
     uint32_t indices_at = vbytes;
@@ -2274,6 +2289,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
                 else memcpy(g->arena + offset,r->texture,size);
                 g->texture_offset = offset;
                 g->texture_bytes = size;
+                g->texture_sum = sum;
             } else memset(g->arena + offset,255,size);
         }
         if (textured && !feedback && !kept) { g->last_texture = r->texture; g->last_serial = r->texture_serial; }

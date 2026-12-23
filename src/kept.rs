@@ -44,6 +44,11 @@ pub(crate) fn digest_words(sums: Digest, words: &[u32]) -> Digest {
     }
     sums.to_array()
 }
+/// For the backend (room.h), which compares textures that nobody keeps.
+#[no_mangle]
+pub unsafe extern "C" fn ge_digest(words: *const u32, count: u32, sums: *mut Digest) {
+    *sums = digest_words(EMPTY, core::slice::from_raw_parts(words, count as usize));
+}
 #[inline(always)]
 fn words(block: &[u8; 16]) -> u32x4 { u32x4::from_array(unsafe { block.as_ptr().cast::<[u32; 4]>().read_unaligned() }) }
 /// The first `n` of the new sums, and the others as they were.

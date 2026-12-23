@@ -20,4 +20,6 @@ GeHeld *ge_room_find(GeRoom *, uint32_t serial);
  * one in `held` has to be drawn first: ask again then. `done` is the last scene
  * drawn. Both stay where they are until the next call. */
 int ge_room_take(GeRoom *, uint32_t serial, uint32_t size, uint32_t done, GeHeld **held);
+/* Four sums over these words (kept.rs). */
+void ge_digest(const uint32_t *words, uint32_t count, uint32_t sums[4]);
 #endif
