@@ -55,8 +55,9 @@ impl<'a, F: Fn(u32,u32) -> (f32,f32)> Batch<'a, F> {
 }
 
 /// How many rows this wide are brought in from guest memory at once: a console
-/// running a game has little memory left, so they take 128 KiB at most.
-fn strip(stride: u32) -> u32 { (32768/stride.max(1)).max(1) }
+/// running a game has little memory left, so they take 112 KiB at most. That
+/// is also what fits in a backend's queue of 256 KiB, with the draw's own.
+fn strip(stride: u32) -> u32 { (28672/stride.max(1)).max(1) }
 
 /// How video memory looks through its second and fourth mirror, the ones at
 /// 0x04200000 and 0x04600000: each shows depth buffers in order, which the GE

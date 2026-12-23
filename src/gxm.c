@@ -2792,10 +2792,15 @@ static int queued_draw(void *p, const GeVertex *vertices, uint32_t count, const 
     if (m && !held_mesh && (!m->vertices || !indices)) return -5;
     uint32_t vertex_bytes = count*sizeof *vertices, index_bytes = indices && !held_mesh ? (index_count*2u + 15u) & ~15u : 0;
     uint32_t uniform_bytes = m ? m->vectors*16u : 0, mesh_bytes = m && !held_mesh ? (m->bytes + 15u) & ~15u : 0;
-    uint32_t bytes = (sizeof(Queued) + vertex_bytes + index_bytes + uniform_bytes + mesh_bytes + 15u) & ~15u;
-    Texture *held = r->texture && r->texture_kept && g->kept.memory ? ge_room_find(g->kept.room, r->texture_serial) : NULL;
-    /* Texels are the front end's, and only for now. */
-    if (!g->queue.memory || !g->quick || bytes > g->queue.size/2 || (r->texture && !held)) {
+    unsigned keeps = r->texture && r->texture_kept && g->kept.memory;
+    Texture *held = keeps ? ge_room_find(g->kept.room, r->texture_serial) : NULL;
+    /* Texels are the front end's, and only for now: those that nobody keeps go
+     * along, as what is loaded from guest memory does many times a frame. A
+     * texture to keep is put in its place while the front end waits, which
+     * looks for others there. */
+    uint32_t texel_bytes = r->texture && !keeps ? r->texture_width*r->texture_height*4u : 0;
+    uint32_t bytes = (sizeof(Queued) + vertex_bytes + index_bytes + uniform_bytes + mesh_bytes + texel_bytes + 15u) & ~15u;
+    if (!g->queue.memory || !g->quick || bytes > g->queue.size/2 || (keeps && !held) || (texel_bytes && r->palette)) {
         int rc = drain(g);
         if (rc) return rc;
         uint32_t from = g->clock ? g->clock() : 0;
@@ -2839,6 +2844,11 @@ static int queued_draw(void *p, const GeVertex *vertices, uint32_t count, const 
         to += uniform_bytes;
         q->mesh.vertices = held_mesh ? NULL : to;
         if (!held_mesh) memcpy(to, m->vertices, m->bytes);
+        to += mesh_bytes;
+    }
+    if (texel_bytes) {
+        q->raster.texture = to;
+        memcpy(to, r->texture, texel_bytes);
     }
     g->queue.put += bytes;
     if (g->queue.thread && g->queue.put - g->queue.told >= TELL_BYTES) tell(g);
