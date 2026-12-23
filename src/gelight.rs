@@ -477,7 +477,7 @@ impl Lights {
             *out = [[0.0; 4], [0.0; 4], [0.0; 4], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0]];
             if !light.enabled { continue }
             out[0] = first(light);
-            if light.directional {
+            if light.directional && !light.powered_diffuse {
                 let mut half: [f32; 3] = core::array::from_fn(|i| light.position[i] + self.view_direction[i]);
                 let length2 = dot3::<Quick>(half, half);
                 if normalize::<Quick>(&mut half, length2) == 0.0 { half = [0.0, 0.0, 1.0]; }
@@ -492,11 +492,35 @@ impl Lights {
             out[4] = colour(light.diffuse, light.diffuse_factor, on(light.powered_diffuse));
             out[5] = colour(light.specular, light.specular_factor, on(light.specular));
         }
+        if programs == 1 { self.describe_directional(out[13..37].first_chunk_mut().unwrap()); }
         let shade = which.map(|which| &self.lights[(which & 3) as usize]);
         out[41] = first(shade[0]);
         out[42] = first(shade[1]);
         out[43] = [on(shade[0].specular_type), on(shade[1].specular_type), 0.0, 0.0];
         programs
+    }
+
+    /// The four lights at once, if all are directional (mesh.cg LIGHTS 1):
+    /// their directions by coordinate, the half vectors by coordinate, the
+    /// diffuse and the specular colours, and all that is ambient. What the GE
+    /// cuts off each product, half a level on average, comes off once.
+    fn describe_directional(&self, out: &mut [[f32; 4]; 24]) {
+        let mut all = [[0.0f32; 4]; 24];
+        let mut cut = 0.0;
+        for c in 0..4 { all[14][c] = self.base_ambient[c] as f32*(1.0/1024.0); }
+        for (i, light) in self.lights.iter().enumerate().filter(|(_, light)| light.enabled) {
+            for c in 0..3 { (all[c][i], all[3 + c][i]) = (out[6*i][c], out[6*i + 1][c]); }
+            if light.ambient { cut += 0.5; }
+            if light.diffuse { cut += 0.25; }
+            if light.specular { all[15][1] = 1.0; }
+            for c in 0..3 {
+                if light.ambient { all[14][c] += light.ambient_factor[c] as f32*(1.0/1024.0); }
+                if light.diffuse { all[6 + i][c] = light.diffuse_factor[c] as f32*(1.0/1024.0); }
+                if light.specular { all[10 + i][c] = light.specular_factor[c] as f32*(1.0/1024.0); }
+            }
+        }
+        all[15][0] = -cut;
+        *out = all;
     }
 
     /// The vector from a vertex to a point or spot light as the GE forms it

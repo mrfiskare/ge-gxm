@@ -311,7 +311,6 @@ pub fn describe(ge: &GeState, f: VertexFormat, layout: &VertexLayout, s: &Setup,
     let three = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
     out[..4].copy_from_slice(&s.place.0);
     let weights = if f.has_weights() { f.weight_count() } else { 0 };
-    out[4] = [0.0, 0.0, 0.0, f.position_scale()];
     out[5] = [0.0, 0.0, 0.0, if weights != 0 { f.weight_scale() } else { 0.0 }];
     (out[6], out[7]) = match s.fog {
         Some((v, end, slope)) => ([0.0, 0.0, slope, v[14] + end], [v[2], v[6], v[10], 0.0]),
@@ -325,12 +324,15 @@ pub fn describe(ge: &GeState, f: VertexFormat, layout: &VertexLayout, s: &Setup,
         else { [0.0, 0.0, s.texcoord[0]*uv_scale[0] + uv_off[0], s.texcoord[1]*uv_scale[1] + uv_off[1]] };
     out[9] = s.material.to_le_bytes().map(f32::from);
     let kind = if layout.color_offset.is_some() { f.0 >> 2 & 7 } else { 0 };
+    // One of the vertex's colours, of 16 bits or of 32, or the material's.
+    out[4] = match kind { 0 => [0.0, 0.0, 1.0, 0.0], 7 => [0.0, 1.0, 0.0, 0.0], _ => [1.0, 0.0, 0.0, 0.0] };
+    out[4][3] = f.position_scale();
     let (step, alpha, times, plus) = match kind {
         4 => ([32.0, 64.0, 32.0], 255.0, [8.0, 4.0, 8.0, 0.0], [0.25, 0.0625, 0.25, 0.0]),
         5 => ([32.0, 32.0, 32.0], 0.0, [8.0, 8.0, 8.0, 255.0], [0.25, 0.25, 0.25, 0.0]),
         _ => ([16.0, 16.0, 16.0], 0.0, [17.0; 4], [0.0; 4]),
     };
-    out[10] = three(step.map(|v: f32| 1.0/v), match kind { 0 => 0.0, 7 => 2.0, _ => 1.0 });
+    out[10] = three(step.map(|v: f32| 1.0/v), 0.0);
     out[11] = three(step, alpha);
     (out[12], out[13]) = (times, plus);
     let mut vectors = PLAIN;

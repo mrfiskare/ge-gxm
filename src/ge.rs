@@ -3265,6 +3265,8 @@ impl Visitor<'_> {
             return Ok(0);
         }
         let mut wrote_target = false;
+        let linear = ge.used(0xc6) >> 8 & 1 != 0;
+        let together = quick && textured && !clear && frame_source.is_none() && vram_overlap.is_none();
         let flat = !shade_smooth || clear;
         let clip = transformed && clip_enabled;
         // The nodes the last triangle's corners are in. A strip and a fan go on
@@ -3323,6 +3325,19 @@ impl Visitor<'_> {
                 let br = Vertex { x: x1, y: y1, u:u1, v:v1, ..b };
                 if textured {
                     let parts = sprite_uv_planes(&a, &b, through, tw, th);
+                    // The quick programs need nothing of a sprite's own: all
+                    // that read the same texels from memory are one draw.
+                    if together && in_range(&[tl, br]) {
+                        let corners = [tl, tr, bl, tr, br, bl];
+                        let planes = parts.map_or([[0.0; 4]; 6], |parts| parts.0);
+                        if let Some(shift) = if linear { Some([0.0; 2]) } else { to_texel_centers(&corners, &planes, through, tw, th) } {
+                            for (to, from) in batch[n..n+6].iter_mut().zip(&corners) { *to = on_planes(from, &planes, through, shift); }
+                            n += 6;
+                            wrote_target = true;
+                            if n == batch.len() { submit(&batch[..], &[], &[], None)?; n = 0; }
+                            continue;
+                        }
+                    }
                     let sprite_planes = Some(parts.unwrap_or(([[0.0; 4]; 6], 0.0)));
                     if n != 0 { submit(&batch[..n], &batch_r[..n], &[], None)?; n = 0; }
                     // Case A: Direct cache-sized (<= 8 KiB) self-sampled
