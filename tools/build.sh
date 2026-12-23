@@ -23,7 +23,7 @@ cargo "$nightly" build --release --locked --target "$target" -Z build-std=core,c
 mkdir -p build/vita
 # FOR_VITA3K=1 is a package for the emulator only (tools/shaders.py).
 python3 tools/shaders.py .deps/nativeres/vita/shaders build/vita/shader_bytes.h ${FOR_VITA3K:+--vita3k}
-arm-vita-eabi-gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Ibuild/vita -c src/gxm.c -o build/vita/gxm.o
+arm-vita-eabi-gcc -std=c11 -O2 ${GXM_CFLAGS:-} -Wall -Wextra -Werror -Iinclude -Ibuild/vita -c src/gxm.c -o build/vita/gxm.o
 arm-vita-eabi-gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -c src/surfaces.c -o build/vita/surfaces.o
 arm-vita-eabi-ar rcsD build/vita/libgegxm.a build/vita/gxm.o build/vita/surfaces.o
 # vita-elf-create puts its module tables after the code and fails where that
