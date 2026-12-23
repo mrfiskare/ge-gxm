@@ -3,14 +3,14 @@
 //! which of their triangles it may take, and what its vertex programs need to
 //! know (shaders/mesh.cg).
 //!
-//! The programs do the GE's own arithmetic for a vertex, but they see one
+//! The programs put a vertex where `gesimd::Place` does, but they see one
 //! vertex and never a triangle. A triangle the GE cuts at the near plane or
 //! leaves out for one corner stays with ge.rs, so a part of a mesh goes to the
 //! GPU only if the box around it keeps clear of those planes.
 
 use core::simd::{cmp::{SimdPartialOrd, SimdOrd}, num::{SimdInt, SimdUint, SimdFloat}, Select, f32x4, i16x4, u16x8, u8x8, Mask};
-use nativeres_core::{ge_math, ge_state::GeState, vertex::{VertexFormat, VertexLayout}};
-use crate::{gelight::Lights, Vertex, DEPTHS};
+use nativeres_core::{ge_state::GeState, vertex::{VertexFormat, VertexLayout}};
+use crate::{gelight::Lights, gesimd, Vertex, DEPTHS};
 
 /// What a backend draws a mesh from, as `GeMesh` in the C interface.
 #[repr(C)]
@@ -292,7 +292,7 @@ pub type Uniforms = [[f32; 4]; VECTORS];
 
 /// What a draw's uniforms are made of, beside its registers.
 pub struct Setup<'a> {
-    pub combined: &'a [f32; 16], pub scale: [f32; 3], pub centre: [f32; 3], pub off: [f32; 2],
+    pub place: &'a gesimd::Place,
     pub uv_scale: [f32; 2], pub uv_off: [f32; 2], pub material: u32,
     /// The rows of view and world matrix that a fog's depth takes, its end
     /// and slope.
@@ -309,14 +309,13 @@ pub struct Setup<'a> {
 /// vertices.
 pub fn describe(ge: &GeState, f: VertexFormat, layout: &VertexLayout, s: &Setup, out: &mut Uniforms) -> Mesh {
     let three = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
-    let m = s.combined;
-    for c in 0..4 { out[c] = [m[c], m[4 + c], m[8 + c], m[12 + c]]; }
+    out[..4].copy_from_slice(&s.place.0);
     let weights = if f.has_weights() { f.weight_count() } else { 0 };
-    out[4] = three(s.scale, f.position_scale());
-    out[5] = three(s.centre, if weights != 0 { f.weight_scale() } else { 0.0 });
+    out[4] = [0.0, 0.0, 0.0, f.position_scale()];
+    out[5] = [0.0, 0.0, 0.0, if weights != 0 { f.weight_scale() } else { 0.0 }];
     (out[6], out[7]) = match s.fog {
-        Some((v, end, slope)) => ([s.off[0], s.off[1], slope, v[14] + end], [v[2], v[6], v[10], 0.0]),
-        None => ([s.off[0], s.off[1], 1.0, 1.0], [0.0; 4]),
+        Some((v, end, slope)) => ([0.0, 0.0, slope, v[14] + end], [v[2], v[6], v[10], 0.0]),
+        None => ([0.0, 0.0, 1.0, 1.0], [0.0; 4]),
     };
     out[7][3] = if layout.normal_offset.is_some() { f.normal_scale() } else { 0.0 };
     // A generated coordinate takes the vertex's as they are.
@@ -381,13 +380,4 @@ pub fn corners(at: [f32; 4]) -> [Vertex; 2] {
 pub fn depths(minz: u32, maxz: u32, clip: bool) -> [f32; 2] {
     [if minz == 0 { if clip { f32::MIN } else { 0.0 } } else { minz as f32 },
      if maxz >= 65535 { if clip { f32::MAX } else { DEPTHS } } else { maxz as f32 }]
-}
-
-/// `ge_math::RECIP` as the vertex programs read it: start and slope.
-#[no_mangle]
-pub unsafe extern "C" fn ge_reciprocal_lines(table: *mut f32) {
-    for (i, (start, slope)) in ge_math::RECIP.iter().enumerate() {
-        table.add(2*i).write(*start as f32);
-        table.add(2*i + 1).write(*slope as f32);
-    }
 }

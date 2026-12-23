@@ -2302,6 +2302,9 @@ impl Visitor<'_> {
         let vp_center = [0u8, 1, 2].map(|a| nativeres_core::ge_state::float24(ge.used(0x45 + a)));
         let vp_off = [ge.used(0x4c) as f32 + shift[0]*16.0, ge.used(0x4d) as f32 - shift[1]*16.0];
         let vp_lanes = gesimd::Viewport::of(vp_scale, vp_center);
+        // What is cut and what is left out goes by the GE's arithmetic in the
+        // quick mode as well; what is left whole is put where the GPU puts it.
+        let place = gesimd::Place::of(&derived.combined, vp_scale, vp_center, vp_off);
         let depth_clip_off = ge.used(0x1c) == 0;
         let uv_scale = [0u8, 1].map(|a| nativeres_core::ge_state::float24(ge.used(0x48 + a)));
         let uv_off = [0u8, 1].map(|a| nativeres_core::ge_state::float24(ge.used(0x4a + a)));
@@ -2494,7 +2497,7 @@ impl Visitor<'_> {
             let [first, second] = [texgen_which & 3, texgen_which >> 8 & 3];
             mesh = mesh::Mesh { vertices: whole.vertices.as_ptr(), bytes: whole.vertices.len() as u32,
                 ..mesh::describe(ge, f, ge.vertex_layout(), &mesh::Setup {
-                    combined: &derived.combined, scale: vp_scale, centre: vp_center, off: vp_off,
+                    place: &place,
                     uv_scale, uv_off, material: mat_color, fog: fog.then_some((&derived.view_world, fog_end, fog_slope)),
                     lights: lighting, lit: lit_enabled, texgen, source: texgen_src, projective, which: [first, second],
                     texcoord: self.carried.texcoord, normal: self.carried.normal, zero_normal: if self.generated_normals { 0.0 } else { self.carried.zero_normal },
@@ -2979,6 +2982,9 @@ impl Visitor<'_> {
                 out.in_range = viewport.in_range(&clip);
                 if clip.w > 0.0 {
                     (out.v, out.r) = screen_r(&clip);
+                    if quick && out.v.z >= 0.0 && clip.visible() {
+                        if let Some(at) = place.at(model) { [out.v.x, out.v.y, out.v.z] = at; }
+                    }
                     out.v.q = q;
                     out.v.specular = specular;
                     if spills { reach.set(reach.get().max(out.v.x+shift[0])); }
@@ -3105,7 +3111,8 @@ impl Visitor<'_> {
                 for i in 0..4.min(n - from) {
                     match placed(mesh, buf, from + i) { Some(p) => for k in 0..3 { at[k][i] = p[k]; }, None => read[i] = false }
                 }
-                let placed = four.place(at, depth_clip_off);
+                let mut placed = four.place(at, depth_clip_off);
+                place.move_all(at, &mut placed);
                 let (vertices, r, flags) = (&mut mesh.vertices[from..from+4], &mut mesh.r[from..from+4], &mut mesh.flags[from..from+4]);
                 r.copy_from_slice(&placed.r);
                 for i in 0..4 {
@@ -3606,7 +3613,10 @@ impl Visitor<'_> {
                             let mut pieces = [a.v; 6];
                             let mut piece_r = [0.0f32; 6];
                             for k in 0..used {
-                                let (vx, rk) = screen_r(&cut[k].v);
+                                let (mut vx, rk) = screen_r(&cut[k].v);
+                                // One that the cut left as it was.
+                                let at = |v: &ClipVertex| [v.x, v.y, v.z, v.w].map(f32::to_bits);
+                                if let Some(was) = [a, b, c].iter().find(|n| at(&n.c.v) == at(&cut[k].v)) { [vx.x, vx.y, vx.z] = [was.v.x, was.v.y, was.v.z]; }
                                 pieces[k] = Vertex { q: cut[k].q, specular: cut[k].specular, ..vx };
                                 piece_r[k] = rk;
                             }
@@ -5290,7 +5300,9 @@ mod tests {
             };
             let ((one, each), (named, once)) = (run(0), run(1));
             assert_eq!((one.len(), each), (2*squares as usize, 6*squares as usize));
-            assert_eq!(one, named);
+            // A sixteenth is what the plain floats may differ from the GE's by.
+            assert_eq!(one.len(), named.len());
+            for (a, b) in one.iter().flatten().flatten().zip(named.iter().flatten().flatten()) { assert!((a - b).abs() <= 1.0/16.0, "{a} {b}"); }
             // A batch takes 192, and the next starts with two of them again.
             assert!(once <= 2*(squares as usize+1) + 2*(squares as usize/95 + 1), "{once}");
         }

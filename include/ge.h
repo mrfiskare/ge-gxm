@@ -214,8 +214,6 @@ int ge_vram_read(const Ge *, uint32_t address, uint8_t *dest, uint32_t bytes, Ge
 /* Fills 32768 words with the GE's reciprocals, for a backend that divides
  * texture coordinates the way it does (ge.rs). */
 void ge_reciprocals(uint32_t *table);
-/* Fills 256 floats with the 128 lines those lie on, for mesh.cg's uRecip. */
-void ge_reciprocal_lines(float *table);
 uint32_t ge_fault(const Ge *); /* failing command word or bad address */
 uint32_t ge_stage(const Ge *); /* diagnostic stage, not an implementation status */
 /* Whether submission accepts this command word: for replaying a recorded

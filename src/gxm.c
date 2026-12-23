@@ -24,8 +24,6 @@ enum { BATCH_MAX_TRIS = 256, INDEX_COUNT = BATCH_MAX_TRIS * 3, INDEX_BYTES = IND
      * bones and texture coordinates, and a vertex program for each of the
      * GE's formats they are used with. `vs` in the state is this and more. */
     MESH_PROGRAMS = 27, MESH_FORMATS = 128, MESH = 4,
-    /* 128 lines of two floats. */
-    LINE_BYTES = 1024,
     MAX_ARENA_SEGMENTS = 16 };
 #ifndef ENABLE_LIN_BATCH
 #define ENABLE_LIN_BATCH 0
@@ -71,8 +69,6 @@ struct GeGxm {
         uint32_t keys[MESH_FORMATS];
         SceGxmVertexProgram *vs[MESH_FORMATS];
         unsigned count, last;
-        /* Where the GE's reciprocals are as lines. */
-        uint32_t lines;
     } mesh;
     /* The program that brings a buffer's pixels into another of a format or a
      * stride of its own, made when first asked for. */
@@ -412,7 +408,7 @@ void ge_gxm_destroy(GeGxm *g) {
 }
 
 int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patch, const GeGxmMemory *memory) {
-    if (!out || !context || !patch || !memory || !memory->arena || (uintptr_t)memory->arena % 16 || memory->arena_bytes < TABLE + TABLE_BYTES + LINE_BYTES + 3*4096
+    if (!out || !context || !patch || !memory || !memory->arena || (uintptr_t)memory->arena % 16 || memory->arena_bytes < TABLE + TABLE_BYTES + 3*4096
         || (memory->textures && ((uintptr_t)memory->textures % 64 || memory->texture_bytes < GE_KEPT_BYTES + PALETTE_BYTES))
         || !memory->buffers || (uintptr_t)memory->buffers % 4096 || memory->buffer_bytes <= GE_GXM_READBACK || !memory->readback) return -1;
     *out = NULL;
@@ -596,9 +592,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         if (!rc) rc = sceGxmTextureSetUAddrMode(&g->reciprocals, SCE_GXM_TEXTURE_ADDR_CLAMP);
         if (!rc) rc = sceGxmTextureSetVAddrMode(&g->reciprocals, SCE_GXM_TEXTURE_ADDR_CLAMP);
         if (rc) goto fail;
-        g->mesh.lines = table + TABLE_BYTES - g->arena;
-        ge_reciprocal_lines((float *)(g->arena + g->mesh.lines));
-        g->table_end = g->mesh.lines + LINE_BYTES;
+        g->table_end = table + TABLE_BYTES - g->arena;
     }
     recycle(g);
     *out = g;
@@ -2435,10 +2429,6 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     if (mesh) {
         memcpy((uint8_t *)start + uniforms_at, mesh->uniforms, mesh->vectors*16u);
         rc = sceGxmSetVertexUniformBuffer(ctx, 0, (uint8_t *)start + uniforms_at);
-        if (!rc && !g->state.lines) {
-            rc = sceGxmSetVertexUniformBuffer(ctx, 2, g->arena + g->mesh.lines);
-            if (!rc) g->state.lines = 1;
-        }
         if (rc) return rc;
     }
     if (quick_fragment) {
