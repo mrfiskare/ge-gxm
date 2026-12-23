@@ -53,7 +53,7 @@ pub struct Raster {
     alpha: [f32;4], fixed_a: u32, fixed_b: u32,
     planes: [[f32;4];4], depth_fail: u32, texture_serial: u32, scissor: [u32;4],
     target: Surface, source: Surface, source_row: u32, source_column: u32, primitive: u32, texture_flush: u32,
-    texture_kept: u32, palette: *const u32, pixel: [[f32;4];33], mesh: *const mesh::Mesh,
+    texture_kept: u32, palette: *const u32, pixel: [[f32;4];33], mesh: *const mesh::Mesh, apart: u32,
 }
 
 impl Raster {
@@ -94,7 +94,7 @@ impl Raster {
             filter: 0, texture_func: 0x103, fog_color: 0, shader: 3, alpha: pixel[13], fixed_a: 0, fixed_b: 0,
             planes: [[0.0;4];4], depth_fail: 0, texture_serial: 0,
             scissor: [0, 0, target.stride-1, target.height-1], target: *target, source: Surface::NONE,
-            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, texture_kept: 0, palette: core::ptr::null(), pixel, mesh: core::ptr::null() }
+            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, texture_kept: 0, palette: core::ptr::null(), pixel, mesh: core::ptr::null(), apart: 0 }
     }
     /// Draws 16-bit GE depth values packed in the low two bytes of each texel
     /// into the target's depth buffer without touching colour.
@@ -105,7 +105,7 @@ impl Raster {
             filter: 0, texture_func: 0, fog_color: 0, shader: 4, alpha: [0.0;4], fixed_a: 0, fixed_b: 0,
             planes: [[0.0;4];4], depth_fail: 0, texture_serial: 0,
             scissor: [0, 0, target.stride-1, target.height-1], target: *target, source: Surface::NONE,
-            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, texture_kept: 0, palette: core::ptr::null(), pixel: [[0.0;4];33], mesh: core::ptr::null() }
+            source_row: 0, source_column: 0, primitive: 0, texture_flush: 0, texture_kept: 0, palette: core::ptr::null(), pixel: [[0.0;4];33], mesh: core::ptr::null(), apart: 0 }
     }
 }
 /// How many bits each channel of a buffer of this format keeps, for the
@@ -982,6 +982,22 @@ fn past_buffer<'a>(v: impl Iterator<Item=&'a Vertex> + Clone, size: (u32,u32), h
     past(size.0,held.0,wrap&1!=0,|v| v.u/v.q) || past(size.1,held.1,wrap&0x100!=0,|v| v.v/v.q)
 }
 
+/// Whether the texels these vertices sample, of a texture of this `size` that
+/// is `held` of a buffer, all lie beside the part of it they `cover`.
+fn beside<'a>(v: impl Iterator<Item=&'a Vertex> + Clone, size: (u32,u32), held: vram::Rect, cover: &[i32;4]) -> bool {
+    let part = |size: u32, from: u32, to: u32, of: fn(&Vertex)->f32| {
+        let (low,high) = v.clone().map(of).fold((f32::MAX,f32::MIN),|(l,h),t| (l.min(t),h.max(t)));
+        let (low,high) = (low*size as f32 - 2.0, high*size as f32 + 2.0);
+        // Past an edge it may repeat.
+        if !(low >= 0.0 && high <= size as f32) { return (from as i32, to as i32) }
+        (from as i32 + low as i32, (from as i32 + high as i32 + 1).min(to as i32))
+    };
+    if !v.clone().all(|v| v.q > 0.0) { return false }
+    let (left,right) = part(size.0, held[0], held[2], |v| v.u/v.q);
+    let (top,bottom) = part(size.1, held[1], held[3], |v| v.v/v.q);
+    right <= cover[0] || left >= cover[2] || bottom <= cover[1] || top >= cover[3]
+}
+
 /// Whether the texture matrix divides the coordinates it generates by their
 /// third component, which the GE does per pixel (PPSSPP's
 /// `MatrixNeedsProjection`, nativeres `Texgen::projective`).
@@ -1049,6 +1065,9 @@ struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_
     on_screen: bool,
     /// The rightmost place a corner of the primitive under way was at.
     reach: f32,
+    /// The buffer that has all of the one drawn into, and the column and row
+    /// of it where that one starts.
+    within: Option<(Surface,u32,u32)>,
     quick: bool,
     meshes: bool,
     /// Cached `view * projection` (invalidated on opcodes 0x3c..=0x3f).
@@ -1847,19 +1866,21 @@ impl Visitor<'_> {
         let float24 = |r: u8| nativeres_core::ge_state::float24(ge.used(r));
         let (scale, centre) = ([0x42, 0x43, 0x44].map(float24), [0x45, 0x46, 0x47].map(float24));
         self.derived.transform(ge);
+        self.within = self.window(ge);
+        let (left, top, right, bottom) = ge.scissor();
         // A draw looks at its own coordinates if its texture reaches past the
         // end of a buffer the list drew into, and one that may change what
         // it samples waits for no other; and the programs take plain numbers
         // only.
         let alone = ge.is_texture_enabled() && frame_texture(ge, self.vram).is_some_and(|found| !apart(ge, &found))
             || ge.used(0x1f) != 0 && !(float24(0xcd).is_finite() && float24(0xce).is_finite())
+            || self.within.is_some_and(|(_,column,_)| u32::from(right).min(ge.used(0x16) & 1023) + column >= ge.framebuffer_stride())
             || self.derived.unpacked.is_none() || gesimd::Viewport::of(scale, centre).is_none();
         if alone {
             for i in 0..count { let piece = self.scratch.pieces[i]; self.draw_piece(&piece, ge, mem)?; }
             return Ok(())
         }
         let clip = ge.used(0x1c) != 0;
-        let (left, top, right, bottom) = ge.scissor();
         let tall = if ge.is_texture_enabled() || ge.used(0x1f) != 0 { f32::MAX } else { 2046.0 };
         let view = mesh::View::of(&self.derived.combined, scale, centre,
             [ge.used(0x4c) as f32/16.0, ge.used(0x4d) as f32/16.0], clip,
@@ -2059,14 +2080,24 @@ impl Visitor<'_> {
         Ok(())
     }
 
+    /// The buffer a draw without depth goes into, if it starts inside another
+    /// one's rows (vram.rs).
+    fn window(&self, ge: &GeState) -> Option<(Surface,u32,u32)> {
+        if if ge.is_clear_mode() { ge.clear_writes_depth() } else { ge.used(0x23) != 0 } { return None }
+        let want = Surface { address: ge.framebuffer_address() & !15, stride: ge.framebuffer_stride(), format: ge.framebuffer_pixel_format(), ..Surface::default() };
+        self.vram.window(&want, u32::from(ge.scissor().3).min(ge.used(0x16) >> 10))
+    }
+
     /// What a draw puts past the end of the buffer's rows lands on the rows
     /// below: the GE only works out an address. The region of one narrower
     /// than the screen is often left as wide as the screen.
     fn draw(&mut self, data: u32, ge: &GeState, mem: &mut impl PspMemory, given: Option<&[Vertex]>) -> Result<i32, i32> {
         let stride = ge.framebuffer_stride();
         let right = u32::from(ge.scissor().2).min(ge.used(0x16) & 1023);
+        self.within = self.window(ge);
+        let right = right + self.within.map_or(0, |(_,column,_)| column);
         // Clearing covers every row it reaches from one end to the other.
-        let spills = right >= stride && !ge.is_clear_mode();
+        let spills = right >= stride && (!ge.is_clear_mode() || self.within.is_some());
         self.reach = if spills { 0.0 } else { f32::MAX };
         let drawn = self.draw_rows(data, ge, mem, given, 0, None)?;
         // The depth it is tested with does not wrap where the depth buffer's
@@ -2074,7 +2105,7 @@ impl Visitor<'_> {
         // it has: a test that may fail leaves those pixels out.
         if spills && (ge.depth_buffer().1 == stride || ge.used(0x23) == 0 || ge.used(0xde) == 1) {
             for over in 1..=right/stride.max(1) {
-                if self.reach <= (over*stride) as f32 { break }
+                if self.reach + self.within.map_or(0, |(_,column,_)| column) as f32 <= (over*stride) as f32 { break }
                 self.draw_rows(data, ge, mem, given, over, None)?;
             }
         }
@@ -2124,16 +2155,17 @@ impl Visitor<'_> {
         target.height = target.height.min((vram::VRAM-(target.address&(vram::VRAM-1)))/pitch).max(1);
         let (left, top, right, bottom) = ge.scissor();
         let right = right.min(region as u16 & 1023);
+        let (column, row) = self.within.map_or((0, 0), |(all, column, row)| { target = Surface { width: all.stride, ..all }; (column, row) });
+        let (left, top, right, bottom) = (left+column as u16, top+row as u16, right+column as u16, bottom+row as u16);
         let spills = u32::from(right) >= target.stride;
         let (over_x, over_y) = (over*target.stride, over);
         let (left, right) = (u32::from(left).saturating_sub(over_x) as u16, u32::from(right).saturating_sub(over_x) as u16);
         let (top, bottom) = (top+over_y as u16, bottom+over_y as u16);
-        let shift = [over_x as f32, over_y as f32];
         // A list may leave the region at its largest and cut with the
         // scissor alone. No pixel is drawn past that, and 1024 rows at twice
         // the size are more than a backend has room for. Down to a screen's
         // rows the region decides, so that a moving scissor keeps the buffer.
-        target.height = target.height.min((u32::from(bottom)+1).max(272));
+        if self.within.is_none() { target.height = target.height.min((u32::from(bottom)+1).max(272)); }
         // A backend holds no pixels past the buffer's own edge.
         let (right, bottom) = (right.min(target.width as u16 - 1), bottom.min(target.height as u16 - 1));
         let hidden = left > right || top > bottom;
@@ -2142,6 +2174,12 @@ impl Visitor<'_> {
         // a depth buffer with rows of the same length.
         let depth_wraps = over == 0 || target.depth_stride == target.stride;
         let clear = ge.is_clear_mode();
+        // The GE compares and keeps whole depths, rounded down from a plane of
+        // its own: only that program's depth is the GE's on a slope. Without
+        // the test it does not write depth either.
+        let deep = ge.used(0x23)!=0 && depth_wraps;
+        let uses_depth = if clear { ge.clear_writes_depth() } else { deep };
+        let shift = [over_x as f32 - column as f32, (over_y + row) as f32];
         let textured = !clear && ge.is_texture_enabled();
         let morph_weights = morph_weights(ge, f);
         // An equation past the last leaves the source as it is.
@@ -2225,10 +2263,6 @@ impl Visitor<'_> {
         let off_tile = |edge: u32, end: u32| edge < end && edge%32 != 0;
         let cut = (3..=5).contains(&prim) && (left%32 != 0 || top%32 != 0 ||
             off_tile(u32::from(right)+1, target.width) || off_tile(u32::from(bottom)+1, target.height));
-        // The GE compares and keeps whole depths, rounded down from a plane of
-        // its own: only that program's depth is the GE's on a slope. Without
-        // the test it does not write depth either.
-        let deep = ge.used(0x23)!=0 && depth_wraps;
         let minz = ge.used(0xd6).min(65535);
         let maxz = ge.used(0xd7).min(65535);
         let depth_range = !through && (minz > 0 || maxz < 65535);
@@ -2302,7 +2336,6 @@ impl Visitor<'_> {
         // texture declares, so the coordinates below are normalized by it.
         // Many draws, those of a blur or an overlay, use no depth: a buffer
         // that has only such draws needs no depth buffer behind it.
-        let uses_depth = if clear { ge.clear_writes_depth() } else { deep };
         let into = self.vram.target(&self.host, &target, uses_depth)?;
         let behind = self.vram.surface(into);
         (target.depth, target.depth_stride) = (behind.depth, behind.depth_stride);
@@ -2332,8 +2365,8 @@ impl Visitor<'_> {
         if let Some((source,_,row,column,w,h)) = frame_source {
             self.vram.claim(&self.host, source, [column,row,column+w,row+h], false)?;
             self.vram.touch(source);
-            if source == into { self.vram.reserve_aside(&self.host, into)?; }
         }
+        let own = frame_source.is_some_and(|(source,..)| source == into);
         let frame_source = frame_source.map(|(_,buffer,row,column,w,h)| (buffer,row,column,w,h));
         let declared = {
             let size = ge.used(0xb8);
@@ -2357,7 +2390,7 @@ impl Visitor<'_> {
             alpha, fixed_a:ge.used(0xe0), fixed_b:ge.used(0xe1), planes:[[0.0;4];4], depth_fail:0, texture_serial:0,
             scissor:[left as u32,top as u32,right as u32,bottom as u32], target,
             source:Surface::default(), source_row:0, source_column:0, primitive:self.textures.primitive, texture_flush:0,
-            texture_kept:0, palette:core::ptr::null(), pixel:[[0.0;4];33], mesh:core::ptr::null() };
+            texture_kept:0, palette:core::ptr::null(), pixel:[[0.0;4];33], mesh:core::ptr::null(), apart:0 };
         if generic {
             let packed = |v:u32| [(v&255) as f32,((v>>8)&255) as f32,((v>>16)&255) as f32,0.0];
             raster.pixel[0] = [tw as f32,th as f32,
@@ -2375,9 +2408,9 @@ impl Visitor<'_> {
             raster.pixel[7][3]=if write_alpha {0.0} else {255.0};
             if shader_stencil.is_some() || partial_clear { raster.pixel[7][3]=alpha_mask as f32; }
             if dither_enabled {
-                for row in 0..4 {
-                    let v=ge.used(0xe2+(row as u32).wrapping_sub(over_y) as u8%4);
-                    raster.pixel[8+row] = core::array::from_fn(|i| ((((v>>(4*i))&15) as i32 ^ 8)-8) as f32);
+                for down in 0..4 {
+                    let v=ge.used(0xe2+(down as u32).wrapping_sub(over_y + row) as u8%4);
+                    raster.pixel[8+down] = core::array::from_fn(|i| ((((v>>(4*((i as u32).wrapping_sub(column)%4)))&15) as i32 ^ 8)-8) as f32);
                 }
             }
             let logic=if !clear && ge.used(0x28)!=0 {ge.used(0xe6) as i32} else {-1};
@@ -2481,6 +2514,11 @@ impl Visitor<'_> {
                             (w,h,1,core::ptr::null());
                         raster.texture_serial=0;
                         (raster.texture_kept,raster.palette)=(0,core::ptr::null());
+                        raster.apart = own as u32;
+                        if own && !beside(v.iter(), (tw,th), [column,row,column+w,row+h], &reach) {
+                            raster.apart = 0;
+                            vram.reserve_aside(&host, into)?;
+                        }
                         let bpp = if buffer.format == 3 { 4u32 } else { 2 };
                         let fits = tw.saturating_mul(th).saturating_mul(bpp) <= 8192;
                         raster.texture_flush = if fits && buffer.address == target.address
@@ -2490,6 +2528,7 @@ impl Visitor<'_> {
                     None => {
                         let levels;
                         raster.source=Surface::default();
+                        raster.apart=0;
                         raster.texture_flush=0;
                         (raster.texture_width,raster.texture_height,levels,raster.texture) =
                             textures.decode(ge,vram,&host,texture_dirty.get())?;
@@ -4669,7 +4708,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     if ge.textures.kept.memory == 0 { ge.textures.kept.changed(); }
     let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
-    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, tile: NO_TILE, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, reach: f32::MAX, texture_dirty: true };
+    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, tile: NO_TILE, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, reach: f32::MAX, within: None, texture_dirty: true };
     let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
     // Once this returns, the game may change its memory.
     visitor.vram.texels.settle(&visitor.host);
