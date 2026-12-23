@@ -2761,7 +2761,8 @@ impl Visitor<'_> {
             Ok(())
         };
         if let Some(whole) = whole {
-            submit(&mesh::corners(whole.at), &[], whole.triangles, None)?;
+            let [x0, y0, x1, y1] = whole.at;
+            submit(&mesh::corners([x0-shift[0], y0+shift[1], x1-shift[0], y1+shift[1]]), &[], whole.triangles, None)?;
             drop(submit);
             self.texture_dirty = texture_dirty.get();
             return Ok(0)
