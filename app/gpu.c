@@ -135,7 +135,7 @@ int gpu_init(void) {
         if (memory_error) return memory_error;
     }
     SceGxmShaderPatcherParams pp = {.hostAllocCallback=patch_alloc, .hostFreeCallback=patch_free,
-        .bufferMemSize=64*1024, .vertexUsseMemSize=64*1024, .fragmentUsseMemSize=256*1024};
+        .bufferMemSize=256*1024, .vertexUsseMemSize=1024*1024, .fragmentUsseMemSize=256*1024};
     pp.bufferMem = alloc("ge-patch", pp.bufferMemSize, 0, NULL);
     pp.vertexUsseMem = alloc("ge-vusse", pp.vertexUsseMemSize, 1, &pp.vertexUsseOffset);
     pp.fragmentUsseMem = alloc("ge-fusse", pp.fragmentUsseMemSize, 2, &pp.fragmentUsseOffset);
@@ -157,6 +157,9 @@ int gpu_init(void) {
 #ifndef SUITE_QUICK
 #define SUITE_QUICK 0
 #endif
+#ifndef SUITE_AHEAD
+#define SUITE_AHEAD 1
+#endif
 static int quick = SUITE_QUICK;
 void gpu_quick(int how) { quick = how < 0 ? SUITE_QUICK : how; }
 unsigned gpu_meshes(void) {
@@ -169,6 +172,7 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, G
     if (progress) progress("begin", 0, 0);
     ge_quick(ge, quick);
     ge_gxm_set_quick(backend, quick != 0);
+    ge_gxm_set_ahead(backend, SUITE_AHEAD);
     CALL(ge_gxm_begin(backend, scale));
     /* A job's list stops wherever the CPU wrote to memory between draws. */
     uint32_t stall = job ? job->next(job->user) : 0;
