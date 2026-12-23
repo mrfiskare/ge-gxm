@@ -3019,7 +3019,12 @@ impl Visitor<'_> {
                 if clip.w > 0.0 {
                     (out.v, out.r) = screen_r(&clip);
                     if quick && out.v.z >= 0.0 && clip.visible() {
-                        if let Some(at) = place.at(model) { [out.v.x, out.v.y, out.v.z] = at; }
+                        if let Some(at) = place.at(model) {
+                            // (No vertex program draws lines or sprites, and
+                            // their edges lie on the centres of pixels.)
+                            if (3..=5).contains(&prim) { [out.v.x, out.v.y] = [at[0], at[1]]; }
+                            out.v.z = at[2];
+                        }
                     }
                     out.v.q = q;
                     out.v.specular = specular;
