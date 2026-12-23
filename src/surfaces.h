@@ -9,6 +9,9 @@ enum { COLORS = 32, DEPTHS = 16, SHAPES = 16, PLACES = 128 };
 typedef struct {
     GeSurface is;
     uint32_t at, bytes;
+    /* Every pixel in this part has the alpha next to it: left, top, right and
+     * bottom in PSP pixels. Nothing if it is empty. */
+    float same[4], alpha;
     SceGxmColorSurface surface;
 } Color;
 /* Whether the buffer has a depth buffer behind it (GeSurface). */

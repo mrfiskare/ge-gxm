@@ -71,6 +71,8 @@ struct GeGxm {
         uint32_t lines;
     } mesh;
     int quick;
+    /* The buffer the open scene draws into. */
+    Color *drawn;
     uint32_t quick_keys[QUICK_COUNT];
     unsigned quick_count;
     int quick_error;
@@ -933,6 +935,7 @@ static int begin(GeGxm *g, const GeSurface *target) {
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, depth ? &depth->surface : NULL);
     if (rc) return rc;
     g->open = 1;
+    g->drawn = color;
     g->ring.uniforms = g->ring.draws = 0;
     ++g->work.scenes;
     g->bare = !depth;
@@ -1465,9 +1468,12 @@ static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
                 }
             }
         }
-        q->blend.colorFunc = functions[equation];
-        q->blend.colorSrc = source;
-        q->blend.colorDst = target;
+        /* Nothing of what is there: no blending at all. */
+        if (equation || source != SCE_GXM_BLEND_FACTOR_ONE || target != SCE_GXM_BLEND_FACTOR_ZERO) {
+            q->blend.colorFunc = functions[equation];
+            q->blend.colorSrc = source;
+            q->blend.colorDst = target;
+        }
     }
     u[4][3] = cut/255;
     if (p[7][3] == 0) {
@@ -1482,13 +1488,97 @@ static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
             if (alpha_used) return 0;
             u[2][1] = 0; u[2][2] = opaque ? 1 : op == 2 ? p[15][1]/255 : 0;
         }
-        if (p[4][3] > 0) {
+        if (q->blend.colorFunc != SCE_GXM_BLEND_FUNC_NONE) {
             q->blend.alphaFunc = SCE_GXM_BLEND_FUNC_ADD;
             q->blend.alphaSrc = zero ? SCE_GXM_BLEND_FACTOR_ZERO : SCE_GXM_BLEND_FACTOR_ONE;
             q->blend.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
         }
     }
     return 1;
+}
+/* The alpha this draw leaves in every pixel it writes, -1 if that is not one
+ * value, or -2 if it leaves the alpha as it was. */
+static float alpha_left(const GeVertex *v, uint32_t count, const GeRaster *r) {
+    float alpha = -1;
+    if (r->shader != 3) {
+        if (!r->color_write || !r->frame_read || !(r->write[3] > 0)) return -2;
+    } else {
+        const float (*p)[4] = r->pixel;
+        if (p[7][3] == 255) return -2;
+        /* A 565 buffer has none and reads as opaque. */
+        if (p[24][1] > 0 && p[24][0] == 0) return 255;
+        if (p[7][3] != 0 || p[14][0] > 0 || p[14][1] < 255 || p[14][2] < 0 || r->mesh) return -1;
+        if (p[15][0] == 1) alpha = 0;
+        else if (p[15][0] == 2) alpha = p[15][1];
+    }
+    if (r->clear) {
+        if (!count) return -2;
+        for (uint32_t i = 1; i < count; ++i) if ((v[i].rgba ^ v[0].rgba) >> 24) return -1;
+        alpha = v[0].rgba >> 24;
+    }
+    /* A buffer of 16 bits keeps fewer steps, but these two. */
+    return alpha == 0 || alpha == 255 || r->target.format == 3 ? alpha : -1;
+}
+/* Whether a clear's sprites leave no gap, and the part they fill. */
+static int solid(const GeVertex *v, uint32_t count, const GeRaster *r, float part[4]) {
+    if (!r->clear || !count || count % 6) return 0;
+    part[0] = part[2] = v[0].x; part[1] = v[0].y; part[3] = v[4].y;
+    for (uint32_t i = 0; i < count; i += 6) {
+        const GeVertex *q = v + i;
+        if (q[0].x != part[2] || q[0].y != part[1] || q[4].y != part[3] || !(q[4].x > q[0].x)
+            || q[1].x != q[4].x || q[1].y != q[0].y || q[2].x != q[0].x || q[2].y != q[4].y
+            || q[3].x != q[1].x || q[3].y != q[1].y || q[5].x != q[2].x || q[5].y != q[2].y) return 0;
+        part[2] = q[4].x;
+    }
+    for (unsigned j = 0; j < 2; ++j) {
+        part[j] = ceilf(part[j] > r->scissor[j] ? part[j] : r->scissor[j]);
+        part[j+2] = floorf(part[j+2] < r->scissor[j+2] + 1.0f ? part[j+2] : r->scissor[j+2] + 1.0f);
+    }
+    return part[0] < part[2] && part[1] < part[3];
+}
+static int inside(const float a[4], const float b[4]) {
+    return a[0] >= b[0] && a[1] >= b[1] && a[2] <= b[2] && a[3] <= b[3];
+}
+/* Keeps what is known of a buffer's alpha right through a draw. */
+static void follow_alpha(Color *c, const GeVertex *v, uint32_t count, const GeRaster *r) {
+    float alpha = alpha_left(v, count, r), part[4];
+    if (alpha == -2) return;
+    if (alpha >= 0 && solid(v, count, r, part)) {
+        float *s = c->same;
+        if (alpha == c->alpha && s[0] < s[2]) {
+            if (inside(part, s)) return;
+            /* Games clear in columns, one draw for each. */
+            unsigned across = part[1] == s[1] && part[3] == s[3] && part[0] <= s[2] && part[2] >= s[0];
+            unsigned down = part[0] == s[0] && part[2] == s[2] && part[1] <= s[3] && part[3] >= s[1];
+            if (across || down) { join(s, part); return; }
+            if ((part[2] - part[0])*(part[3] - part[1]) <= (s[2] - s[0])*(s[3] - s[1])) return;
+        }
+        if (alpha == c->alpha || inside(s, part) || !overlap(s, part)
+            || (part[2] - part[0])*(part[3] - part[1]) > (s[2] - s[0])*(s[3] - s[1])) {
+            memcpy(s, part, sizeof part);
+            c->alpha = alpha;
+            return;
+        }
+    }
+    if (alpha == c->alpha) return;
+    covered(v, count, r, part);
+    if (overlap(c->same, part)) memset(c->same, 0, sizeof c->same);
+}
+/* A draw that leaves the alpha as it was has GXM read what is there, and draw
+ * even what a later surface hides. Where the alpha is known it is written
+ * again instead. */
+static void whole_colour(const Color *c, const GeRaster *r, Quick *q) {
+    if (q->blend.colorMask != (SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B)
+        || q->blend.colorFunc != SCE_GXM_BLEND_FUNC_NONE) return;
+    float alpha = c->alpha;
+    if (r->pixel[24][1] > 0 && r->pixel[24][0] == 0) alpha = 255;
+    else {
+        const float part[4] = {r->scissor[0], r->scissor[1], r->scissor[2] + 1.0f, r->scissor[3] + 1.0f};
+        if (!inside(part, c->same)) return;
+    }
+    q->blend.colorMask = SCE_GXM_COLOR_MASK_ALL;
+    q->uniforms[2][1] = 0;
+    q->uniforms[2][2] = alpha/255;
 }
 /* The place in `fs` of a quick program that blends so, made when a draw first
  * asks for it, or 0. */
@@ -1500,8 +1590,11 @@ static unsigned quick_program(GeGxm *g, const Quick *q) {
     for (unsigned i = 0; i < g->quick_count; ++i) if (g->quick_keys[i] == key) return g->fs[QUICK + i] ? QUICK + i : 0;
     if (g->quick_count == QUICK_COUNT) return 0;
     unsigned at = g->quick_count;
+    /* Without any blending GXM only shades what stays in sight. */
+    unsigned plain = b->colorMask == SCE_GXM_COLOR_MASK_ALL && b->colorFunc == SCE_GXM_BLEND_FUNC_NONE
+        && b->alphaFunc == SCE_GXM_BLEND_FUNC_NONE;
     int rc = sceGxmShaderPatcherCreateFragmentProgram(g->patch, g->ids[QUICK_IDS + q->program], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
-        SCE_GXM_MULTISAMPLE_NONE, b, (const SceGxmProgram *)pixel_v, &g->fs[QUICK + at]);
+        SCE_GXM_MULTISAMPLE_NONE, plain ? NULL : b, (const SceGxmProgram *)pixel_v, &g->fs[QUICK + at]);
     if (rc) { g->fs[QUICK + at] = NULL; g->quick_error = rc; }
     g->ring.of[QUICK + at] = g->quick_uniforms[q->program];
     /* One that cannot be made is not tried again. */
@@ -1755,6 +1848,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         join(g->aside.now, part);
     }
     join(g->over, g->covers);
+    if (g->drawn) follow_alpha(g->drawn, vertices, count, r);
     Texture *kept = NULL;
     const void *kept_texels = NULL, *palette = NULL;
     if (textured && !r->source.address && r->texture_kept && g->kept.memory) {
@@ -1964,7 +2058,10 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
             quick.sampling = quick.linear;
             if (sampled && kept && kept->size > kept_size(r) && r->pixel[23][2] < -1)
                 kept_texels = g->kept.memory + kept->at + kept_size(r) + quick_levels(r, &quick)*(palette ? 1 : 4);
-            quick_fragment = quick_state(g, r, &quick) ? quick_program(g, &quick) : 0;
+            if (quick_state(g, r, &quick)) {
+                if (g->drawn) whole_colour(g->drawn, r, &quick);
+                quick_fragment = quick_program(g, &quick);
+            }
             fragment = quick_fragment ? quick_fragment : ANY + sampled;
         } else {
             quick.linear = quick.height = quick.sampling = 0;
