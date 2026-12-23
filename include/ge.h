@@ -249,15 +249,17 @@ void ge_layout(uint32_t out[GE_LAYOUTS]);
  * thread at a time. The words are, times first: outside of ge_run_buffers,
  * walking the list, joining draws, reading indices, reading vertices, judging
  * meshes, their triangles, state, describing meshes, textures, video memory,
- * vertices on the CPU, the draw callback, and this counting itself. Then:
+ * vertices on the CPU, the draw callback, this counting itself, and room
+ * for a copy of a buffer that is drawn from itself. Then:
  * changes of part, list words, PRIMs, meshes, their triangles, PRIMs in them,
  * other draws, their vertices, calls of the draw callback; bytes of vertices,
  * those that the last frame or this one had at the same address already, those
  * one of the last two or this one had anywhere, those this one had anywhere;
  * the same four of indices and of list words; and states of meshes, those the
  * last two or this one had already, and those this one had; and meshes drawn
- * with a state prepared before. */
-#define GE_PROFILE 39
+ * with a state prepared before; and kept textures looked through for changes,
+ * and their bytes. */
+#define GE_PROFILE 42
 void ge_profile_clock(uint32_t (*clock)(void));
 void ge_profile_frame(void);
 void ge_profile_take(uint32_t out[GE_PROFILE]);

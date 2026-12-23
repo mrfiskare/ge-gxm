@@ -366,8 +366,12 @@ impl Textures {
             if !plain(vram) { return None }
         }
         let mut sums = kept::EMPTY;
+        prof::count(Count::Looked, 1);
         for &(address,len) in sources {
-            sums = kept::joined(sums, ranges.digest(TextureCache::place(address), len, || (host.read)(host.user,TextureCache::place(address),len))?);
+            sums = kept::joined(sums, ranges.digest(TextureCache::place(address), len, || {
+                prof::count(Count::LookedBytes, len);
+                (host.read)(host.user,TextureCache::place(address),len)
+            })?);
         }
         Some(sums)
     }
@@ -2841,6 +2845,7 @@ impl Visitor<'_> {
                         raster.apart = own as u32;
                         if own && !beside(v.iter(), (tw,th), [column,row,column+w,row+h], &reach) {
                             raster.apart = 0;
+                            let _in = section(Section::Aside);
                             vram.reserve_aside(&host, into)?;
                         }
                         let bpp = if buffer.format == 3 { 4u32 } else { 2 };

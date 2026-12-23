@@ -7,8 +7,10 @@
 /// The order is that of `GE_PROFILE_*` in ge.h.
 #[derive(Clone, Copy)]
 #[repr(u32)]
-pub(crate) enum Section { Outside, Walk, Join, Gather, Copy, Judge, Triangles, State, Describe, Texture, Memory, Vertices, Backend, Counting }
-pub(crate) const SECTIONS: usize = 14;
+pub(crate) enum Section { Outside, Walk, Join, Gather, Copy, Judge, Triangles, State, Describe, Texture, Memory, Vertices, Backend, Counting,
+    /// Room for a copy of a buffer that is drawn from itself.
+    Aside }
+pub(crate) const SECTIONS: usize = 15;
 #[derive(Clone, Copy)]
 #[repr(u32)]
 pub(crate) enum Count {
@@ -22,8 +24,10 @@ pub(crate) enum Count {
     States, StatesFound, StatesNow,
     /// Meshes drawn with a state prepared before.
     Prepared,
+    /// Kept textures looked through for changes, and their bytes.
+    Looked, LookedBytes,
 }
-pub(crate) const COUNTS: usize = 25;
+pub(crate) const COUNTS: usize = 27;
 /// Kinds of draws on the CPU that are told apart; the last takes the rest.
 #[cfg(feature = "profile")]
 pub(crate) const KINDS: usize = 16;
