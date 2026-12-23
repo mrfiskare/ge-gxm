@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// shacc: precise
+#define FOG 1
+#define TESTED 0
+#include "short_f.cg"

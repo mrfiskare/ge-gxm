@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// What quick_f.cg draws for most of a 3D game's surfaces, in a third of the
+// instructions: a texture that the sampler has whole, no second colour, no
+// scissor but GXM's. The coordinates come with what they are over, so that the
+// GPU divides them and has the texel ready before the program starts. gxm.c
+// quick_short() says which draws it is for; the uniforms are quick_f.cg's.
+// FOG is whether there is fog, TESTED whether the alpha drops fragments.
+half4 main(
+    float3 uv:TEXCOORD0, half4 color:TEXCOORD1,
+#if FOG
+    float3 fog:TEXCOORD2,
+#endif
+    uniform sampler2D tex:TEXUNIT0,
+    uniform float4 part, uniform float4 least, uniform float4 alpha, uniform float4 fogColor,
+    uniform float4 fixedSource, uniform float4 test
+    ) : COLOR {
+    half4 t=tex2Dproj<half4>(tex,uv);
+    t=max(t,half4(0,0,0,(half)alpha.x));
+    half4 c=max(color,(half4)least)*t;
+    c.rgb=saturate(c.rgb*(half)part.z);
+#if FOG
+    c.rgb=lerp((half3)fogColor.rgb,c.rgb,(half)saturate(fog.x));
+#endif
+#if TESTED
+    half a=floor(c.a*255+0.5h);
+    if ((a-(half)test.x)*((half)test.y-a)*(half)test.z<0) discard;
+#endif
+    half4 times=half4((half3)fixedSource.rgb,(half)alpha.y);
+    half4 plus=half4((half3)fixedSource.www,(half)alpha.z);
+    return c*times+plus;
+}
