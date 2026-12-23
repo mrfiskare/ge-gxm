@@ -7,6 +7,8 @@ use crate::vram::{Host, VRAM};
 #[derive(Clone,Copy)]
 pub(crate) struct TextureCacheLine { pub valid: u128, pub bytes: [u8;128] }
 impl TextureCacheLine { const EMPTY:Self=Self{valid:0,bytes:[0;128]}; }
+const KINDS: usize = 256;
+fn kind(line: u32) -> usize { (line>>7 ^ line>>15) as usize % KINDS }
 /// How many reads the texture cache can be behind with.
 const OWED: usize = 32;
 /// No address: a line that holds nothing.
@@ -18,23 +20,73 @@ pub(crate) struct TextureCache {
     pub lines: [u32;64],
     pub used: [u32;64],
     tick: u32,
+    /// The lines in the order of their last use, as a ring: the one used
+    /// after and before each. After the one used last (`recent`) comes the
+    /// one unused for longest.
+    after: [u8;64],
+    before: [u8;64],
     /// The line used last.
     recent: usize,
+    /// How many lines hold an address of each kind (`kind`): most lines asked
+    /// for are not there, which this tells without a look at all of them.
+    kinds: [u8;KINDS],
     /// What the cache should have read since, for kept textures, whose
     /// bytes nothing read: address and length, the oldest first (`settle`).
     owed: [(u32,u32);OWED],
     pub owing: usize,
 }
 impl TextureCache {
-    pub(crate) const fn new() -> Self { Self { cache: [TextureCacheLine::EMPTY;64], lines: [NO_LINE;64], used: [0;64], tick: 0, recent: 0, owed: [(0,0);OWED], owing: 0 } }
-    pub(crate) fn flush(&mut self) { self.lines.fill(NO_LINE); self.used.fill(0); self.tick = 0; self.owing = 0; }
+    pub(crate) const fn new() -> Self {
+        let (mut after, mut before) = ([0;64], [0;64]);
+        let mut i = 0;
+        while i < 64 { (after[i], before[i]) = ((i as u8+1)&63, (i as u8+63)&63); i += 1; }
+        Self { cache: [TextureCacheLine::EMPTY;64], lines: [NO_LINE;64], used: [0;64], tick: 0, after, before, recent: 63, kinds: [0;KINDS], owed: [(0,0);OWED], owing: 0 }
+    }
+    pub(crate) fn flush(&mut self) { self.lines.fill(NO_LINE); self.used.fill(0); self.kinds.fill(0); self.tick = 0; self.owing = 0; }
+    /// The slot that holds this line.
+    fn find(&self, line: u32) -> Option<usize> {
+        // Lines read in a row are often held in a row.
+        let next = self.after[self.recent] as usize;
+        if self.lines[next] == line { return Some(next) }
+        if self.kinds[kind(line)] == 0 { return None }
+        self.lines.iter().position(|&held| held == line)
+    }
+    /// Has a slot hold a line, or none.
+    fn put(&mut self, slot: usize, line: u32) {
+        let before = core::mem::replace(&mut self.lines[slot], line);
+        if before != NO_LINE { self.kinds[kind(before)] -= 1; }
+        if line != NO_LINE { self.kinds[kind(line)] += 1; }
+    }
+    /// Takes a slot out of the ring and puts it in behind another.
+    fn follow(&mut self, slot: usize, other: usize) {
+        if slot == other { return }
+        let (before, after) = (self.before[slot], self.after[slot]);
+        (self.after[before as usize], self.before[after as usize]) = (after, before);
+        let after = self.after[other];
+        (self.before[slot], self.after[slot]) = (other as u8, after);
+        (self.after[other], self.before[after as usize]) = (slot as u8, slot as u8);
+    }
+    /// This slot is the one used last.
+    fn renew(&mut self, slot: usize) {
+        self.follow(slot, self.recent);
+        self.recent = slot;
+        self.tick = self.tick.wrapping_add(1);
+        self.used[slot] = self.tick;
+    }
+    /// This slot is free, and the next one to take.
+    fn free(&mut self, slot: usize) {
+        self.put(slot, NO_LINE);
+        self.used[slot] = 0;
+        if slot == self.recent { self.recent = self.before[slot] as usize; } else { self.follow(slot, self.recent); }
+    }
     /// Drops cached texture lines overlapping physical VRAM `[lo, hi)` so a
     /// self-aliasing draw re-decodes freshly written target bytes.
     pub(crate) fn invalidate_range(&mut self, lo: u32, hi: u32) {
-        for (line, used) in self.lines.iter_mut().zip(&mut self.used) {
-            if *line != NO_LINE && *line & 0x3f80_0000 == 0x0400_0000 {
-                let off = *line & (VRAM - 1);
-                if off < hi && off + 128 > lo { (*line, *used) = (NO_LINE, 0); }
+        for slot in 0..64 {
+            let line = self.lines[slot];
+            if line != NO_LINE && line & 0x3f80_0000 == 0x0400_0000 {
+                let off = line & (VRAM - 1);
+                if off < hi && off + 128 > lo { self.free(slot); }
             }
         }
     }
@@ -110,8 +162,12 @@ impl TextureCache {
             self.cache[i].valid = !0;
         }
         self.cache[LINES as usize-1] = end;
-        for i in 0..LINES { (self.lines[i as usize], self.used[i as usize]) = (first+i*128, i+1); }
-        self.tick = LINES;
+        self.kinds.fill(0);
+        self.lines.fill(NO_LINE);
+        for i in 0..LINES {
+            self.put(i as usize, first+i*128);
+            self.renew(i as usize);
+        }
         true
     }
     /// These bytes of memory as the texture cache gives them: what a line
@@ -119,25 +175,24 @@ impl TextureCache {
     pub(crate) fn read(&mut self,address:u32,bytes:&[u8],out:&mut [u8]) {
         out.copy_from_slice(bytes);
         let mut i=0;
+        // Of a long read that finds nothing here only the last lines stay.
+        let end=address+bytes.len() as u32;
+        if bytes.len()>65*128 && !self.lines.iter().fold(false,|held,&line| held | (line!=NO_LINE && line<end && line.wrapping_add(128)>address)) {
+            i=((end-1&!127)-63*128-address) as usize;
+        }
         while i<bytes.len() {
             let a=address+i as u32;
             let (base,from)=(a&!127,(a&127) as usize);
             let n=(128-from).min(bytes.len()-i);
-            // The line for this address, or else the one unused for longest;
-            // an empty one has never been used. Lines read in a row are often
-            // held in a row.
-            let after=(self.recent+1)&63;
-            let held=self.lines[after]==base || self.lines.iter().fold(false,|held,&line|held|(line==base));
-            let slot=if self.lines[after]==base { Some(after) } else if held { self.lines.iter().position(|&line|line==base) } else { None }.unwrap_or_else(|| {
-                let oldest=self.used.iter().fold(u32::MAX,|oldest,&used|oldest.min(used));
-                let slot=self.used.iter().position(|&used|used==oldest).unwrap_or(0);
-                self.lines[slot]=base;
+            // The slot for this line, or else the one unused for longest; an
+            // empty one has never been used.
+            let slot=self.find(base).unwrap_or_else(|| {
+                let slot=self.after[self.recent] as usize;
+                self.put(slot,base);
                 self.cache[slot].valid=0;
                 slot
             });
-            self.tick=self.tick.wrapping_add(1);
-            self.used[slot]=self.tick;
-            self.recent=slot;
+            self.renew(slot);
             let line=&mut self.cache[slot];
             let wanted=(!0u128>>(128-n))<<from;
             let held=line.valid&wanted;

@@ -6770,6 +6770,45 @@ mod tests {
         }
     }
 
+    /// The cache against one that is written as plainly as can be.
+    #[test]
+    fn the_texture_cache_gives_up_the_line_unused_for_longest() {
+        let mut state = 5u32;
+        let mut next = |n: u32| { state ^= state<<13; state ^= state>>17; state ^= state<<5; state%n };
+        let mut cache = Box::new(TextureCache::new());
+        // Each line's address and the bytes it holds, the one used last last.
+        let mut plain: Vec<(u32,[Option<u8>;128])> = vec![];
+        for round in 0..20000u32 {
+            match next(40) {
+                0 => { cache.flush(); plain.clear(); }
+                1 | 2 => {
+                    let (lo, len) = (next(0x6000), 1+next(0x800));
+                    cache.invalidate_range(lo, lo+len);
+                    plain.retain(|&(line,_)| line >= 0x0800_0000 || line&0x1f_ffff >= lo+len || (line&0x1f_ffff)+128 <= lo);
+                }
+                _ => {
+                    let len = [16,32,32,64,200,1024,4096,8319,8321,12000][next(10) as usize];
+                    let address = [0x0400_0000,0x0880_0000][next(2) as usize] + next(0x600)*16;
+                    let bytes: Vec<u8> = (0..len).map(|i| (i*31+round) as u8).collect();
+                    let mut out = vec![0;len as usize];
+                    cache.read(address, &bytes, &mut out);
+                    for (i, &byte) in bytes.iter().enumerate() {
+                        let at = address+i as u32;
+                        if i == 0 || at%128 == 0 {
+                            let line = plain.iter().position(|l| l.0 == at&!127).map(|i| plain.remove(i)).unwrap_or_else(|| {
+                                if plain.len() == 64 { plain.remove(0); }
+                                (at&!127, [None;128])
+                            });
+                            plain.push(line);
+                        }
+                        let held = plain.last_mut().unwrap().1[(at%128) as usize].get_or_insert(byte);
+                        assert_eq!(out[i], *held, "round {round}, byte {i} of {len} at {address:x}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn texture_cache_keeps_read_blocks_until_texflush() {
         let mut cache=TextureCache::new();
