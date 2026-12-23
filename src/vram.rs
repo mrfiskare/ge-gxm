@@ -27,6 +27,33 @@ const NEWER: u8 = 0x80;
 /// The most rows asked of the backend at once.
 const STORE_ROWS: u32 = 512;
 
+/// Blocks a buffer takes from another without guest memory.
+struct Turned { from: usize, blocks: [u32;BLOCKS/32], first: usize, last: usize }
+/// Rectangles on their way to the backend, all drawn alike. `at` gives the
+/// texture coordinates of a pixel's corner.
+struct Batch<'a, F> { draw: Draw, user: *mut c_void, raster: &'a Raster, at: F, vertices: [Vertex;192], count: usize }
+impl<'a, F: Fn(u32,u32) -> (f32,f32)> Batch<'a, F> {
+    fn new(draw: Draw, user: *mut c_void, raster: &'a Raster, at: F) -> Self {
+        Self { draw, user, raster, at, vertices: [Vertex::default();192], count: 0 }
+    }
+    fn rect(&mut self, r: Rect) -> Result<(),i32> {
+        let corner = |x: u32, y: u32| {
+            let (u, v) = (self.at)(x, y);
+            Vertex { x: x as f32, y: y as f32, rgba: !0, w: 1.0, q: 1.0, u, v, ..Vertex::default() }
+        };
+        let corners = [corner(r[0],r[1]), corner(r[2],r[1]), corner(r[0],r[3]), corner(r[2],r[1]), corner(r[2],r[3]), corner(r[0],r[3])];
+        self.vertices[self.count..self.count+6].copy_from_slice(&corners);
+        self.count += 6;
+        if self.count == self.vertices.len() { self.send() } else { Ok(()) }
+    }
+    fn send(&mut self) -> Result<(),i32> {
+        if self.count == 0 { return Ok(()) }
+        let code = (self.draw)(self.user, self.vertices.as_ptr(), self.count as u32, core::ptr::null(), 0, self.raster);
+        self.count = 0;
+        if code == 0 { Ok(()) } else { Err(if code < 0 {code} else {-5}) }
+    }
+}
+
 /// How many rows this wide are brought in from guest memory at once: a console
 /// running a game has little memory left, so they take 128 KiB at most.
 fn strip(stride: u32) -> u32 { (32768/stride.max(1)).max(1) }
@@ -81,6 +108,7 @@ pub struct Buffers {
     pub(crate) texture: Option<extern "C" fn(*mut c_void, u32) -> i32>,
     pub(crate) aside: Option<extern "C" fn(*mut c_void, *const Surface) -> i32>,
     pub(crate) forget_depth: Option<extern "C" fn(*mut c_void, *const Surface) -> i32>,
+    pub(crate) recasts: u32,
 }
 
 /// The callbacks one submission came with.
@@ -815,24 +843,8 @@ impl Vram {
         let result = (|| {
             unsafe { texels.write_bytes(0, count); }
             let (base, pitch) = (target.depth & (VRAM-1), target.depth_stride*2);
-            let mut batch = [Vertex::default();192];
-            let mut n = 0;
-            let mut rect = |r: Rect| -> Result<(),i32> {
-                let raster = Raster::load_depth(target, texels.cast(), tex_w, rows);
-                if r[1] != r[3] {
-                    let corner = |x: u32, y: u32| Vertex { x: x as f32, y: y as f32, rgba: !0, w: 1.0, q: 1.0,
-                        u: x as f32/tex_w as f32, v: (y-first_row) as f32/rows as f32, ..Vertex::default() };
-                    batch[n..n+6].copy_from_slice(&[corner(r[0],r[1]), corner(r[2],r[1]), corner(r[0],r[3]),
-                        corner(r[2],r[1]), corner(r[2],r[3]), corner(r[0],r[3])]);
-                    n += 6;
-                }
-                if n == batch.len() || (r[1] == r[3] && n != 0) {
-                    let code = draw(host.user, batch.as_ptr(), n as u32, core::ptr::null(), 0, &raster);
-                    n = 0;
-                    if code != 0 { return Err(if code < 0 {code} else {-5}) }
-                }
-                Ok(())
-            };
+            let raster = Raster::load_depth(target, texels.cast(), tex_w, rows);
+            let mut batch = Batch::new(draw, host.user, &raster, |x, y| (x as f32/tex_w as f32, (y-first_row) as f32/rows as f32));
             let mut open: [Rect;16] = [[0;4];16];
             let mut opened = 0;
             for y in first_row..=last_row {
@@ -864,13 +876,13 @@ impl Vram {
                 }
                 let same = found == opened && (0..found).all(|i| (open[i][0],open[i][2]) == runs[i]);
                 if same { for r in &mut open[..opened] { r[3] = y+1; } } else {
-                    for r in &open[..opened] { rect(*r)?; }
+                    for r in &open[..opened] { batch.rect(*r)?; }
                     for i in 0..found { open[i] = [runs[i].0, y, runs[i].1, y+1]; }
                     opened = found;
                 }
             }
-            for r in &open[..opened] { rect(*r)?; }
-            rect([0,first_row,0,first_row])
+            for r in &open[..opened] { batch.rect(*r)?; }
+            batch.send()
         })();
         unsafe { crate::free(texels.cast()); }
         result
@@ -1087,6 +1099,7 @@ impl Vram {
         let mut missing = [0u32;BLOCKS/32];
         let (mut first, mut last) = (usize::MAX, 0);
         let (mut colours, mut depths) = (0u32, 0u8);
+        let mut turned: Option<Turned> = None;
         for range in self.spans(&s, &rect) {
             // Nothing to do for a row where nothing changes, and little where
             // only what guest memory has was read back since.
@@ -1101,13 +1114,27 @@ impl Vram {
                 let owner = self.owner[block];
                 if owner & !NEWER != mine {
                     if self.deeper(block..block+1) { self.surface_depth(host, block..block+1)?; }
-                    if owner & NEWER != 0 { self.store(host, (owner & !NEWER) as usize-1)?; }
+                    let other = ((owner & !NEWER) as usize).wrapping_sub(1);
+                    if owner & NEWER != 0 && self.recastable(host, other, &s, block) {
+                        // From one buffer at a time.
+                        if turned.as_ref().is_some_and(|t| t.from != other) { if let Some(t) = turned.take() { self.recast(host, index, t)?; } }
+                        let t = turned.get_or_insert(Turned { from: other, blocks: [0;BLOCKS/32], first: block, last: block });
+                        t.blocks[block/32] |= 1<<(block%32);
+                        (t.first, t.last) = (t.first.min(block), t.last.max(block));
+                        colours |= 1 << other;
+                        // Guest memory never had them.
+                        self.owner[block] = mine | NEWER;
+                        self.claims = self.claims.wrapping_add(1);
+                        if !drawn { continue }
+                    } else {
+                    if owner & NEWER != 0 { self.store(host, other)?; }
                     if owner != 0 { colours |= 1 << ((owner & !NEWER) - 1); }
                     self.owner[block] = mine;
                     self.claims = self.claims.wrapping_add(1);
                     missing[block/32] |= 1<<(block%32);
                     first = first.min(block);
                     last = last.max(block);
+                    }
                 }
                 if drawn {
                     if self.deeper(block..block+1) { self.surface_depth(host, block..block+1)?; }
@@ -1118,6 +1145,7 @@ impl Vram {
                 }
             }
         }
+        if let Some(t) = turned { self.recast(host, index, t)?; }
         self.lose(colours, depths);
         let (sunk, owners) = (&self.sunk, &self.owner);
         self.held[index].known[!drawn as usize].learn(&rect, (0, rect[2].max(s.width.min(s.stride)), s.height), |y, left, right| {
@@ -1129,6 +1157,71 @@ impl Vram {
             else { owners[row].iter().all(|&o| o & !NEWER == mine) }
         });
         if first != usize::MAX && host.buffers.is_some() { self.load(host, &s, &missing, first, last)?; }
+        Ok(())
+    }
+
+    /// Whether the backend can bring a block of one buffer into another
+    /// without guest memory: where both have all of its bytes.
+    fn recastable(&self, host: &Host, from: usize, into: &Surface, block: usize) -> bool {
+        let at = block as u32*BLOCK;
+        host.draw.is_some() && host.buffers.is_some_and(|b| b.recasts != 0)
+            && [&self.held[from].surface, into].iter().all(|s| at >= s.offset() && at + BLOCK <= s.offset() + s.pitch()*s.height)
+    }
+    /// Draws these blocks of one buffer into another that has the same bytes
+    /// in a format or a stride of its own.
+    fn recast(&mut self, host: &Host, into: usize, mut turned: Turned) -> Result<(),i32> {
+        let Some(draw) = host.draw else { return Err(-25) };
+        let (s, from) = (&self.held[into].surface, &self.held[turned.from].surface);
+        // With what little is left as well: the other one then has nothing to
+        // read back once its room is needed.
+        let theirs = turned.from as u8+1 | NEWER;
+        let (low, high) = (s.offset().max(from.offset()), (s.offset() + s.pitch()*s.height).min(from.offset() + from.pitch()*from.height).min(VRAM));
+        let shared = low.div_ceil(BLOCK) as usize..(high/BLOCK) as usize;
+        let (owner, sunk) = (&mut self.owner, &self.sunk);
+        let left = |owner: &[u8;BLOCKS], b: usize| owner[b] == theirs && sunk[b*4..b*4+4].iter().all(|&s| s == 0);
+        let taken: u32 = turned.blocks.iter().map(|b| b.count_ones()).sum();
+        let few = taken as usize + 1;
+        if shared.clone().filter(|&b| left(owner, b)).take(few).count() < few {
+            for block in shared {
+                if !left(owner, block) { continue }
+                turned.blocks[block/32] |= 1<<(block%32);
+                (turned.first, turned.last) = (turned.first.min(block), turned.last.max(block));
+                owner[block] = into as u8+1 | NEWER;
+            }
+        }
+        let raster = Raster::recast(s, from);
+        let rows = |block: usize| block as u32*BLOCK - s.offset();
+        let mut batch = Batch::new(draw, host.user, &raster, |x, y| (x as f32, y as f32));
+        Self::parts(s, &turned.blocks, rows(turned.first)/s.pitch(), rows(turned.last+1).div_ceil(s.pitch()), |r| batch.rect(r))?;
+        batch.send()
+    }
+    /// The parts of these rows of a buffer that these blocks are.
+    fn parts(s: &Surface, blocks: &[u32;BLOCKS/32], top: u32, bottom: u32, mut rect: impl FnMut(Rect) -> Result<(),i32>) -> Result<(),i32> {
+        let (bpp, pitch, base) = (s.bpp(), s.pitch(), s.offset());
+        // Runs of blocks, cut into rows, with equal ones below each other
+        // joined.
+        let mut open: [Rect;16] = [[0;4];16];
+        let mut opened = 0;
+        for y in top..bottom {
+            let mut runs: [(u32,u32);16] = [(0,0);16];
+            let mut found = 0;
+            let row = base + y*pitch;
+            for block in Self::blocks(row, pitch) {
+                if blocks[block/32]>>(block%32)&1 == 0 { continue }
+                let from = ((block as u32*BLOCK).max(row)-row)/bpp;
+                let to = ((block as u32+1)*BLOCK).min(row+pitch).saturating_sub(row)/bpp;
+                if found > 0 && (runs[found-1].1 == from || found == runs.len()) { runs[found-1].1 = to; }
+                else { runs[found] = (from,to); found += 1; }
+            }
+            if found == opened && (0..found).all(|i| (open[i][0],open[i][2]) == runs[i]) {
+                for r in &mut open[..opened] { r[3] = y+1; }
+                continue
+            }
+            for r in &open[..opened] { rect(*r)?; }
+            for i in 0..found { open[i] = [runs[i].0, y, runs[i].1, y+1]; }
+            opened = found;
+        }
+        for r in &open[..opened] { rect(*r)?; }
         Ok(())
     }
 
@@ -1170,48 +1263,9 @@ impl Vram {
                 decode_run(s.format, &guest[from as usize..to as usize], &mut texels[(from/bpp) as usize..(to/bpp) as usize]);
             }
             let raster = Raster::load(s, texels.as_ptr().cast(), rows);
-            let mut batch = [Vertex::default();192];
-            let mut n = 0;
-            let mut rect = |r: Rect| -> Result<(),i32> {
-                let corner = |x: u32, y: u32| Vertex { x: x as f32, y: y as f32, rgba: !0, w: 1.0, q: 1.0,
-                    u: x as f32/s.stride as f32, v: (y-top) as f32/rows as f32, ..Vertex::default() };
-                batch[n..n+6].copy_from_slice(&[corner(r[0],r[1]), corner(r[2],r[1]), corner(r[0],r[3]),
-                    corner(r[2],r[1]), corner(r[2],r[3]), corner(r[0],r[3])]);
-                n += 6;
-                if n == batch.len() || r[1] == r[3] {
-                    let code = draw(host.user, batch.as_ptr(), n as u32, core::ptr::null(), 0, &raster);
-                    n = 0;
-                    if code != 0 { return Err(if code < 0 {code} else {-5}) }
-                }
-                Ok(())
-            };
-            // Runs of blocks, cut into rows, with equal ones below each other
-            // joined.
-            let mut open: [Rect;16] = [[0;4];16];
-            let mut opened = 0;
-            let mut y = top;
-            while y < bottom {
-                let mut runs: [(u32,u32);16] = [(0,0);16];
-                let mut found = 0;
-                let row = base + y*pitch;
-                for block in Self::blocks(row, pitch) {
-                    if missing[block/32]>>(block%32)&1 == 0 { continue }
-                    let from = ((block as u32*BLOCK).max(row)-row)/bpp;
-                    let to = ((block as u32+1)*BLOCK).min(row+pitch).saturating_sub(row)/bpp;
-                    if found > 0 && (runs[found-1].1 == from || found == runs.len()) { runs[found-1].1 = to; }
-                    else { runs[found] = (from,to); found += 1; }
-                }
-                let same = found == opened && (0..found).all(|i| (open[i][0],open[i][2]) == runs[i]);
-                if same { for r in &mut open[..opened] { r[3] = y+1; } } else {
-                    for r in &open[..opened] { rect(*r)?; }
-                    for i in 0..found { open[i] = [runs[i].0, y, runs[i].1, y+1]; }
-                    opened = found;
-                }
-                y += 1;
-            }
-            for r in &open[..opened] { rect(*r)?; }
-            // An empty one sends what is left.
-            rect([0,top,0,top])
+            let mut batch = Batch::new(draw, host.user, &raster, |x, y| (x as f32/s.stride as f32, (y-top) as f32/rows as f32));
+            Self::parts(s, missing, top, bottom, |r| batch.rect(r))?;
+            batch.send()
         })();
         unsafe { crate::free(texels.cast()); }
         result
@@ -1225,11 +1279,11 @@ mod tests {
 
     /// A backend that draws untextured and loaded rectangles one pixel at a
     /// time, which is all these lists hold.
-    struct Screen { ram: Vec<u8>, vram: Vec<u8>, held: Vec<(Surface, Vec<u32>)>, room: usize, stores: usize, out: Vec<u32>, depth: std::collections::HashMap<u32,Vec<u32>>,
+    struct Screen { ram: Vec<u8>, vram: Vec<u8>, held: Vec<(Surface, Vec<u32>)>, room: usize, stores: usize, recasts: usize, turns: u32, out: Vec<u32>, depth: std::collections::HashMap<u32,Vec<u32>>,
         /// The depth buffers with a surface behind them, and how many fit.
         deep: Vec<u32>, deep_room: usize }
     impl Screen {
-        fn new() -> Self { Self { ram: vec![0;65536], vram: vec![0;VRAM as usize], held: vec![], room: 99, stores: 0, out: vec![], depth: Default::default(), deep: vec![], deep_room: 99 } }
+        fn new() -> Self { Self { ram: vec![0;65536], vram: vec![0;VRAM as usize], held: vec![], room: 99, stores: 0, recasts: 0, turns: 0, out: vec![], depth: Default::default(), deep: vec![], deep_room: 99 } }
         fn at(&mut self, s: &Surface) -> &mut (Surface, Vec<u32>) { self.held.iter_mut().find(|h| h.0.same(s)).unwrap() }
         fn user(&mut self) -> *mut c_void { (self as *mut Self).cast() }
         fn half(&self, at: usize) -> u16 { u16::from_le_bytes([self.vram[at], self.vram[at+1]]) }
@@ -1280,6 +1334,20 @@ mod tests {
                     let (tx, ty) = ((u*r.texture_width as f32) as u32, (w*r.texture_height as f32) as u32);
                     let z = unsafe { r.texture.cast::<u32>().add((ty*r.texture_width+tx) as usize).read() } & 0xffff;
                     depth[(y*1024+x) as usize] = z;
+                } }
+            }
+            return 0
+        }
+        if r.shader == 5 {
+            let (from, held) = s.at(&r.source).clone();
+            let bytes: Vec<u8> = held.iter().flat_map(|&p| encode(from.format, p).to_le_bytes().into_iter().take(from.bpp() as usize)).collect();
+            s.recasts += 1;
+            let (to, pixels) = s.at(&r.target);
+            for q in v.chunks_exact(6) {
+                for y in q[0].y as u32..q[4].y as u32 { for x in q[0].x as u32..q[4].x as u32 {
+                    let at = (to.offset() + y*to.pitch() + x*to.bpp() - from.offset()) as usize;
+                    let stored = bytes[at..at+to.bpp() as usize].iter().rev().fold(0, |v, &b| v<<8 | u32::from(b));
+                    pixels[(y*to.stride+x) as usize] = decode(to.format, stored);
                 } }
             }
             return 0
@@ -1347,7 +1415,7 @@ mod tests {
         s.depth.insert(s.deep.remove(i), vec![0; 1024*512]);
         1
     }
-    const CALLS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None, aside: None, forget_depth: Some(forget_depth) };
+    const CALLS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None, aside: None, forget_depth: Some(forget_depth), recasts: 0 };
 
     struct List { words: Vec<u32>, data: Vec<u32> }
     impl List {
@@ -1382,7 +1450,7 @@ mod tests {
             for (i, w) in self.data.iter().enumerate() { screen.ram[0x8000+i*4..0x8004+i*4].copy_from_slice(&w.to_le_bytes()); }
             unsafe {
                 assert_eq!(ge_start(ge, 0x0800_0000), 0);
-                let code = ge_run_buffers(ge, 0, 1<<20, Some(read), Some(write), &CALLS, Some(draw), screen.user());
+                let code = ge_run_buffers(ge, 0, 1<<20, Some(read), Some(write), &Buffers { recasts: screen.turns, ..CALLS }, Some(draw), screen.user());
                 assert_eq!((code, crate::ge_fault(ge)), (0, 0));
             }
         }
@@ -1417,23 +1485,29 @@ mod tests {
     /// Whatever is drawn into and out of windows, and past the ends of their
     /// rows, memory ends up as if there were only memory.
     #[test]
-    fn windows_leave_memory_as_the_ge_does() {
-        let mut seed = 1u32;
+    fn windows_leave_memory_as_the_ge_does() { random_copies(0); }
+    #[test]
+    fn a_buffer_taken_over_in_another_format_has_the_same_bytes() { assert!(random_copies(1) > 1000); }
+    /// Lists that draw between buffers all over each other, against a model
+    /// that keeps every byte. Gives how often one took over from another.
+    fn random_copies(turns: u32) -> usize {
+        let (mut seed, mut recasts) = (1u32, 0);
         let mut below = |n: u32| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; (seed >> 4) % n };
         for case in 0..300 {
             let (mut screen, mut list) = (Screen::new(), List::new());
             if case % 3 == 2 { screen.room = 2; }
+            screen.turns = turns;
             let mut memory = vec![0u8; VRAM as usize];
             let ge = ge_create();
             for _ in 0..1+below(3) {
                 for _ in 0..1+below(12) {
-                    let (stride, format) = [(1024, 0), (512, 3), (512, 0)][below(3) as usize];
+                    let (stride, format) = [(1024, 0), (512, 3), (512, 0), (512, 1), (1024, 2)][below(5) as usize];
                     let bpp = if format == 3 { 4 } else { 2 };
                     let mut place = || 0x20000 + below(3)*0x20000 + below(3)*stride*bpp + below(8)*128;
                     let (to, mut from) = (place(), place());
                     let (x, y) = (below(3)*32, below(3)*32);
                     // Not what it draws over itself.
-                    if from + 64*stride*bpp > to + y*stride*bpp && from < to + (y+65)*stride*bpp { from = 0x100000 + from%0x20000; }
+                    if from + 65*stride*bpp > to + y*stride*bpp && from < to + (y+65)*stride*bpp { from = 0x100000 + from%0x20000; }
                     let r = [x, y, x+64, y+64];
                     let at = |start: u32, x: u32, y: u32| (start + (y*stride + x)*bpp) as usize;
                     let texels: Option<Vec<u32>> = (below(3) != 0).then(|| (0..64*64).map(|i| {
@@ -1454,7 +1528,9 @@ mod tests {
             unsafe { assert_eq!(ge_sync(ge, 0x0400_0000, VRAM, 0, Some(read), Some(write), &CALLS, screen.user()), 0); ge_destroy(ge); }
             let wrong = screen.vram.iter().zip(&memory).position(|(a, b)| a != b);
             assert_eq!(wrong, None, "case {case}");
+            recasts += screen.recasts;
         }
+        recasts
     }
 
     /// God of War draws a blur into a buffer of its own. With depth behind

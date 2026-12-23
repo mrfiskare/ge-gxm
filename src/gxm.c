@@ -18,6 +18,8 @@ enum { BATCH_MAX_TRIS = 256, INDEX_COUNT = BATCH_MAX_TRIS * 3, INDEX_BYTES = IND
     /* The quick programs, one for each way to blend that a draw has asked for. */
     QUICK = ANY + 2, QUICK_COUNT = 64, QUICK_UNIFORMS = 7,
     QUICK_IDS = 24,
+    /* The uniforms of recast_f.cg. */
+    RECAST = 9,
     /* The programs that move a mesh's vertices themselves (mesh.cg): by lights,
      * bones and texture coordinates, and a vertex program for each of the
      * GE's formats they are used with. `vs` in the state is this and more. */
@@ -70,6 +72,9 @@ struct GeGxm {
         /* Where the GE's reciprocals are as lines. */
         uint32_t lines;
     } mesh;
+    /* The program that brings a buffer's pixels into another of a format or a
+     * stride of its own, made when first asked for. */
+    struct { SceGxmShaderPatcherId id; SceGxmFragmentProgram *fs; uint32_t uniforms; int16_t slots[RECAST]; } recast;
     int quick;
     /* The buffer the open scene draws into. */
     Color *drawn;
@@ -392,6 +397,8 @@ void ge_gxm_destroy(GeGxm *g) {
         if (g->fs[i]) sceGxmShaderPatcherReleaseFragmentProgram(g->patch, g->fs[i]);
     for (unsigned i = 0; i < sizeof(g->vs)/sizeof(g->vs[0]); ++i)
         if (g->vs[i]) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->vs[i]);
+    if (g->recast.fs) sceGxmShaderPatcherReleaseFragmentProgram(g->patch, g->recast.fs);
+    if (g->recast.id) sceGxmShaderPatcherUnregisterProgram(g->patch, g->recast.id);
     for (unsigned i = 0; i < g->mesh.count; ++i) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->mesh.vs[i]);
     for (unsigned i = 0; i < MESH_PROGRAMS; ++i) if (g->mesh.ids[i]) sceGxmShaderPatcherUnregisterProgram(g->patch, g->mesh.ids[i]);
     surfaces_destroy(&g->surfaces);
@@ -1285,8 +1292,8 @@ static int forget_depth(void *p, const GeSurface *of) {
     int rc = split(g);
     return rc ? rc : surfaces_forget_depth(&g->surfaces, of);
 }
-static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL, room_aside, forget_depth};
-static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held, room_aside, forget_depth};
+static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL, room_aside, forget_depth, 1};
+static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held, room_aside, forget_depth, 1};
 static const GeBuffers *calls(const GeGxm *g) { return g->kept.memory ? &keeping_calls : &buffer_calls; }
 
 /* Whether the region clip alone makes the scissor: it leaves whole tiles of 32
@@ -1689,6 +1696,85 @@ static inline int differ(const void *a, const void *b, size_t bytes) {
     return all != 0;
 }
 
+/* Draws pixels of another buffer that has the same bytes of video memory in a
+ * format or a stride of its own, as they are when read in the target's: what
+ * going through guest memory gives, without a wait for the GPU. */
+static int recast(GeGxm *g, const GeVertex *vertices, uint32_t count, const GeRaster *r) {
+    static const char *const names[RECAST] = {"uTarget", "uSource", "uCut", "uPlace", "uShift", "uValues", "uTimes", "uAgain", "uLeast"};
+    /* How each format stores a pixel (vram.rs encode and decode). */
+    static const struct { float cut[4], place[4], shift[4], values[4], times[4], again[4], least[4]; } formats[4] = {
+        {{1/8.0f,1/4.0f,1/8.0f,0}, {1,32,2048,0}, {1,1/32.0f,1/2048.0f,0}, {32,64,32,1}, {8,4,8,0}, {1/4.0f,1/16.0f,1/4.0f,0}, {0,0,0,255}},
+        {{1/8.0f,1/8.0f,1/8.0f,1/128.0f}, {1,32,1024,32768}, {1,1/32.0f,1/1024.0f,1/32768.0f}, {32,32,32,2}, {8,8,8,255}, {1/4.0f,1/4.0f,1/4.0f,0}, {0}},
+        {{1/16.0f,1/16.0f,1/16.0f,1/16.0f}, {1,16,256,4096}, {1,1/16.0f,1/256.0f,1/4096.0f}, {16,16,16,16}, {17,17,17,17}, {0}, {0}},
+        {{0}, {0}, {0}, {1,1,1,1}, {0}, {0}, {0}},
+    };
+    SceGxmContext *ctx = g->ctx;
+    const Color *from = surfaces_color(&g->surfaces, &r->source);
+    if (!from) return -24;
+    const SceGxmProgram *program = (const SceGxmProgram *)recast_f;
+    int rc = 0;
+    if (!g->recast.fs) {
+        if (!g->recast.id && ((rc = sceGxmProgramCheck(program)) || (rc = sceGxmShaderPatcherRegisterProgram(g->patch, program, &g->recast.id)))) return rc;
+        for (unsigned i = 0; i < RECAST; ++i)
+            if ((g->recast.slots[i] = float4_slot(program, names[i], 1)) < 0) return -5;
+        g->recast.uniforms = (sceGxmProgramGetDefaultUniformBufferSize(program) + 15u) & ~15u;
+        rc = sceGxmShaderPatcherCreateFragmentProgram(g->patch, g->recast.id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+            SCE_GXM_MULTISAMPLE_NONE, NULL, (const SceGxmProgram *)nativeres_texture_v, &g->recast.fs);
+        if (rc) return rc;
+    }
+    uint32_t bytes = count*sizeof(*vertices), at = 0;
+    rc = arena_alloc(g, bytes, 16, &at);
+    if (rc > 0) {
+        rc = begin(g, &r->target);
+        if (!rc) rc = arena_alloc(g, bytes, 16, &at);
+    }
+    if (rc) return rc > 0 ? -6 : rc;
+    memcpy(g->arena + at, vertices, bytes);
+    g->work.vertex_bytes += bytes;
+    ++g->work.draws;
+    ++g->work.loads;
+    /* What is known of the target from here on. */
+    if (g->drawn && r->target.format) memset(g->drawn->same, 0, sizeof g->drawn->same);
+    if (g->aside.valid && same_buffer(&g->aside.of, &r->target)) {
+        g->aside.valid = g->aside.full = 0;
+        g->aside.cached_flush = 0;
+        g->aside.cached_bands = 0;
+    }
+    join(g->over, g->covers);
+    /* Nothing of the state another draw goes on from stays. */
+    context(g, g->scale);
+    sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetVertexProgram(ctx, g->vs[1]);
+    sceGxmSetFragmentProgram(ctx, g->recast.fs);
+    unsigned width = from->is.stride*g->scale, height = from->is.height*g->scale;
+    SceGxmTexture t;
+    rc = sceGxmTextureInitLinearStrided(&t, sceGxmColorSurfaceGetData(&from->surface), SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width, height, width*4);
+    if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
+    if (!rc) rc = sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    if (!rc) rc = sceGxmSetFragmentTexture(ctx, 0, &t);
+    void *matrix = NULL, *f = NULL;
+    if (!rc) rc = sceGxmReserveVertexDefaultUniformBuffer(ctx, &matrix);
+    if (!rc) rc = sceGxmSetUniformDataF(matrix, g->wvp[1], 0, 16, projection);
+    if (!rc) rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
+    if (rc) return rc;
+    g->ring.uniforms += g->recast.uniforms;
+    if (g->recast.uniforms > g->ring.largest) g->ring.largest = g->recast.uniforms;
+    float to_pixel = r->target.format == 3 ? 4 : 2, from_pixel = r->source.format == 3 ? 4 : 2;
+    const float target[4] = {r->target.stride*to_pixel, to_pixel, (float)((int32_t)(r->target.address & 0x1fffff) - (int32_t)(r->source.address & 0x1fffff)), g->scale};
+    const float source[4] = {r->source.stride*from_pixel, from_pixel, 1.0f/width, 1.0f/height};
+    const float *values[RECAST] = {target, source, formats[r->source.format & 3].cut, formats[r->source.format & 3].place,
+        formats[r->target.format & 3].shift, formats[r->target.format & 3].values, formats[r->target.format & 3].times,
+        formats[r->target.format & 3].again, formats[r->target.format & 3].least};
+    for (unsigned i = 0; i < RECAST; ++i) memcpy((float *)f + g->recast.slots[i], values[i], 16);
+    rc = sceGxmSetVertexStream(ctx, 0, g->arena + at);
+    if (rc) return rc;
+    ++g->work.submits;
+    ++g->ring.draws;
+    return sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g->arena, count);
+}
+
 static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
     Submission *s = p;
     GeGxm *g = s->g;
@@ -1745,6 +1831,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         if (!rc && (uniform > g->ring.most_uniforms || draws > g->ring.most_draws)) rc = begin(g, &r->target);
         if (rc) return rc;
     }
+    if (r->shader == 5) return count > INDEX_COUNT ? -47 : recast(g, vertices, count, r);
     if (g->bare && (r->depth_test || r->depth_write)) return -27;
     uint32_t bytes = mesh ? mesh->bytes : count * sizeof(*vertices);
     if (count > INDEX_COUNT || (indices && !mesh && index_count > INDEX_COUNT)) return -47;

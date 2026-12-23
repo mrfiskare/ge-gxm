@@ -166,7 +166,12 @@ int ge_run_memory(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, GeDraw
  * `forget_depth`, which may be NULL, gives up the depth behind a buffer once
  * guest memory has its values, or with NULL the one used longest ago: 1, 0 if
  * there was none, or an error. With it, neither `reserve` nor `aside` may give
- * up depth on its own: a later frame may still test against it. */
+ * up depth on its own: a later frame may still test against it.
+ * With `recasts`, a buffer takes over what another one has of the same bytes of
+ * video memory by a draw with `shader` 5: `source` is that buffer, and texture
+ * coordinates are the target's own pixels. Each becomes what it is once the
+ * source's pixels are stored in its format and read in the target's, at the
+ * target's stride. Without it they are stored and drawn from guest memory. */
 typedef struct {
     int (*reserve)(void *, const GeSurface *);
     int (*store)(void *, const GeSurface *, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch);
@@ -175,6 +180,7 @@ typedef struct {
     int (*texture)(void *, uint32_t serial);
     int (*aside)(void *, const GeSurface *);
     int (*forget_depth)(void *, const GeSurface *);
+    uint32_t recasts;
 } GeBuffers;
 int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
 /* Call before anything but the list touches video memory: the CPU, or a

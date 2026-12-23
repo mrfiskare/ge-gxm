@@ -34,7 +34,7 @@ lines = ["/* NativeRes shader assets, GPL-3.0-or-later. See THIRD_PARTY.md. */"]
 for name in ("nativeres_color_v", "nativeres_color_f", "nativeres_texture_v", "nativeres_texture_tint_f",
              "nativeres_color_read_f", "nativeres_textured_v", "nativeres_textured_fix_ge_f",
              "nativeres_textured_read_nodepth_f", "planes_f", "pixel_f", "pixel_v", "depth_f", "pixel_depth_f",
-             "pixel_fixed_f", "pixel_fixed_depth_f", "depth_load_f",
+             "pixel_fixed_f", "pixel_fixed_depth_f", "depth_load_f", "recast_f",
              "pixel_fast_f", "pixel_fast_depth_f", "pixel_fast_lin_depth_f",
              "pixel_fast_batched_f", "pixel_fast_depth_batched_f", "pixel_fast_lin_depth_batched_f",
              "pixel_quick_plain_f", "pixel_quick_textured_f",
