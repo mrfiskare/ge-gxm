@@ -1889,9 +1889,11 @@ impl Visitor<'_> {
             let piece = self.scratch.pieces[count - 1];
             (ge.vertex_address, ge.index_address) = (piece.vertices, piece.indices);
             let weights = if f.has_weights() { f.weight_count() as usize } else { 0 };
-            let last = fetch(ge, mem, f, piece.count - 1, &[0.0; 8], weights, true)?;
-            if f.has_texcoords() { self.carried.texcoord = last.texcoord; }
-            if let Some(normal) = last.normal { self.carried.normal = normal; }
+            // (A mesh nobody sees may lie where nothing can be read.)
+            if let Ok(last) = fetch(ge, mem, f, piece.count - 1, &[0.0; 8], weights, true) {
+                if f.has_texcoords() { self.carried.texcoord = last.texcoord; }
+                if let Some(normal) = last.normal { self.carried.normal = normal; }
+            }
         }
         Ok(())
     }
