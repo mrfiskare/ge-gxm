@@ -63,6 +63,19 @@ fn valid(address: u32) -> bool {
     matches!(address, 0x0400_0000..=0x047f_ffff | 0x0800_0000..=0x0bff_ffff | 0x0001_0000..=0x0001_3fff)
 }
 
+/// The commands that do nothing at all when their register has the value
+/// already. A matrix's number says where its next one goes each time, and one
+/// that is not supported is refused.
+static NOTHING_NEW: [bool;256] = {
+    let mut nothing = ONLY_A_REGISTER;
+    let mut i = 0;
+    while i < 256 {
+        if matches!(i, 0x2a..=0x2b | 0x3a..=0x41 | 0xf0..=0xf9) || !crate::supported(i as u8, 0) { nothing[i] = false; }
+        i += 1;
+    }
+    nothing
+};
+
 impl List {
     pub(crate) const EMPTY: Self = Self::new(0);
     pub(crate) const fn new(pc: u32) -> Self {
@@ -100,42 +113,66 @@ impl List {
 
     fn run(&mut self, ge: &mut GeState, mem: &mut impl PspMemory, visitor: &mut Visitor, stall: u32, budget: u32) -> Walked {
         let mut window = Window { words: [0;16], start: 0, count: 0 };
-        for _ in 0..budget {
-            let pc = self.pc;
+        let mut left = budget;
+        while left != 0 {
+            let mut pc = self.pc;
             if stall != 0 && pc == stall { return Walked::Stalled }
             let Some(word) = window.word(mem, pc) else { return Walked::BadAddress(pc) };
-            let command = Command(word);
+            let mut command = Command(word);
+            let most = if stall > pc { ((stall - pc)/4).min(left) } else { left };
+            let words = window.rest(pc, most);
+            // Most of a list's words set a register, and many of them do
+            // nothing at all.
+            let mut other = None;
+            for (i, &word) in words.iter().enumerate() {
+                command = Command(word);
+                let opcode = command.opcode();
+                match opcode {
+                    op::NOP | 0xff => continue,
+                    // Where the next vertices lie, and more of the same mesh.
+                    op::VERTEX_ADDRESS | op::INDEX_ADDRESS => {
+                        ge.apply_address(command);
+                        ge.set_plain_register(command);
+                        continue
+                    }
+                    op::PRIM if visitor.joins(command, ge) => {
+                        ge.set_plain_register(command);
+                        ge.advance_after_draw(command.data() & 0xffff);
+                        continue
+                    }
+                    _ => (),
+                }
+                if ONLY_A_REGISTER[opcode as usize] {
+                    // Games set the same state again before every draw.
+                    if NOTHING_NEW[opcode as usize] && ge.register(opcode) == command.data() {
+                        if matches!(opcode, 0xa0..=0xc9) { visitor.texture_dirty = true; }
+                        continue
+                    }
+                    if !matches!(opcode, 0x2b | 0x3b | 0x3d | 0x3f | 0x41) {
+                        self.pc = pc.wrapping_add(4*i as u32);
+                        if visitor.holds_up(command, ge) && visitor.draw_waiting(ge, mem) != 0 { return Walked::Failed }
+                        ge.set_plain_register(command);
+                        if !visitor.register(command) { return Walked::Failed }
+                        continue
+                    }
+                }
+                other = Some(i);
+                break
+            }
+            let Some(at) = other else {
+                self.pc = pc.wrapping_add(4*words.len() as u32);
+                left -= words.len() as u32;
+                continue
+            };
+            left -= at as u32 + 1;
+            pc = pc.wrapping_add(4*at as u32);
+            self.pc = pc;
             let data = command.data();
             let mut next = pc.wrapping_add(4);
-            // What most of a list's words are: nothing, where the next
-            // vertices lie, and more of the same mesh.
-            match command.opcode() {
-                op::NOP | 0xff => { self.pc = next; continue }
-                op::VERTEX_ADDRESS | op::INDEX_ADDRESS => {
-                    ge.apply_address(command);
-                    ge.set_plain_register(command);
-                    self.pc = next;
-                    continue
-                }
-                op::PRIM if visitor.joins(command, ge) => {
-                    ge.set_plain_register(command);
-                    ge.advance_after_draw(data & 0xffff);
-                    self.pc = next;
-                    continue
-                }
-                _ => (),
-            }
             if visitor.holds_up(command, ge) && visitor.draw_waiting(ge, mem) != 0 { return Walked::Failed }
-            // Nine in ten commands set a register and do nothing else.
-            if matches!(command.opcode(), 0x2b | 0x3b | 0x3d | 0x3f | 0x41) {
-                let most = if stall > pc { (stall - pc)/4 } else { u32::MAX };
-                self.pc = pc.wrapping_add(4*ge.upload_matrix_run(window.rest(pc, most)) as u32);
-                continue
-            }
             if ONLY_A_REGISTER[command.opcode() as usize] {
-                ge.set_plain_register(command);
-                if !visitor.register(command) { return Walked::Failed }
-                self.pc = next;
+                // A matrix's numbers.
+                self.pc = pc.wrapping_add(4*ge.upload_matrix_run(&words[at..]) as u32);
                 continue
             }
             let mut end = None;
