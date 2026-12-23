@@ -1343,7 +1343,14 @@ static int is_fast_opaque(const GeVertex *v, uint32_t count, const GeRaster *r) 
 /* How the quick mode draws this: which program (1 textured, 2 tested), the
  * texture, and for the quick programs, their uniforms and how GXM blends what
  * they return. */
-typedef struct { float uniforms[QUICK_UNIFORMS][4]; unsigned program, linear, height, sampling, width, mips, bias; SceGxmBlendInfo blend; } Quick;
+typedef struct { float uniforms[QUICK_UNIFORMS][4]; unsigned program, linear, repeats, height, sampling, width, mips, bias; SceGxmBlendInfo blend; } Quick;
+/* Whether the sampler repeats this drawn buffer: a texture of whole rows, with
+ * nothing missing, and a power of two each way. */
+static int repeats_buffer(const GeRaster *r) {
+    uint32_t w = r->texture_width, h = r->texture_height;
+    return r->source.address && (r->texture_wrap & 0x101) != 0x101 && w == r->source.stride && !r->source_column
+        && !(w & (w - 1)) && h && !(h & (h - 1)) && r->pixel[23][0] == 1 && r->pixel[23][1] == 1;
+}
 /* Whether the sampler can give a quick program this draw's texture. */
 static int quick_texture(const GeVertex *v, uint32_t count, const GeRaster *r, Quick *q) {
     const float (*p)[4] = r->pixel;
@@ -1361,8 +1368,10 @@ static int quick_texture(const GeVertex *v, uint32_t count, const GeRaster *r, Q
         q->height = (unsigned)p[0][1];
         q->uniforms[0][1] = 1;
     }
-    /* A drawn buffer has a stride, and the sampler repeats no such texture. */
-    if (r->source.address && (r->texture_wrap & 0x101) != 0x101)
+    /* Most drawn buffers have a stride, and the sampler repeats no such
+     * texture. A mesh's vertices are the GPU's to look at. */
+    q->repeats = repeats_buffer(r);
+    if (r->source.address && (r->texture_wrap & 0x101) != 0x101 && !q->repeats)
         for (uint32_t i = 0; i < count; ++i) {
             float s = v[i].u/v[i].q, t = v[i].v/v[i].q;
             if (!(s >= 0 && s <= 1 && t >= 0 && t <= 1)) return 0;
@@ -2294,6 +2303,10 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
             if (!rc) rc = sceGxmTextureSetMagFilter(&t, filter);
             if (!rc) rc = sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
             if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+            /* (All of its rows, without a stride: quick_texture.) */
+            if (!rc && quick.repeats && pitch == width*feedback)
+                rc = texture_init(&t, (const uint32_t *)drawn + (uint64_t)r->source_row*feedback*pitch, NULL,
+                    width*feedback, height*feedback, r->texture_wrap, quick.linear);
         } else {
             rc = texture_init(&t, texels, palette, width, shown, r->texture_wrap, quick.linear);
             if (!rc && quick.mips > 1) {
