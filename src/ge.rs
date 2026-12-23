@@ -1072,14 +1072,22 @@ impl Side {
 }
 
 const NO_TILE: [(*const u8, usize); 2] = [(core::ptr::null(), 0); 2];
+/// These bytes of the vertices or the indices that are drawn from there
+/// (`Visitor::tile`).
+fn in_tile(tile: &[(*const u8, usize); 2], address: u32, bytes: u32) -> Option<*const u8> {
+    tile.iter().zip([patch::VERTEX_BASE, patch::INDEX_BASE]).find_map(|(&(at, size), base)| {
+        let from = address.checked_sub(base)? as usize;
+        (from + bytes as usize <= size).then(|| unsafe { at.add(from) })
+    })
+}
 
 struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, host: Host, vram: &'a mut Vram, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
     kept: &'a mut Kept, carried: &'a mut Carried,
     scratch: &'a mut Scratch, derived: &'a mut Derived,
     /// Whether the normals drawn now are a patch's own.
     generated_normals: bool,
-    /// The vertices and the indices of the curve's tile being drawn, and how
-    /// many bytes they are.
+    /// The vertices and the indices of the curve's tile being drawn, or of the
+    /// PRIMs drawn as one, and how many bytes they are.
     tile: [(*const u8, usize); 2],
     on_screen: bool,
     /// The rightmost place a corner of the primitive under way was at.
@@ -1818,17 +1826,18 @@ impl Visitor<'_> {
         self.draw(data, ge, mem, None)
     }
 
-    /// Whether a PRIM is one to draw as a mesh of the backend's, which then
-    /// waits for others that differ in nothing but their vertices.
+    /// Whether a PRIM is one to draw as a mesh of the backend's, or already
+    /// lies on the screen: it then waits for others that differ in nothing but
+    /// their vertices.
     fn waits(&mut self, data: u32, ge: &GeState) -> bool {
         let (prim, count, f) = (data >> 16 & 7, data & 65535, ge.vertex_format());
-        if !self.meshes || !matches!(prim, 3..=5) || count < 3 || f.is_through() || ge.is_clear_mode() { return false }
+        if !self.meshes || !matches!(prim, 3..=5) || count < 3 || ge.is_clear_mode() { return false }
         let first = self.scratch.waiting == 0;
         // All that follow the first one have its state.
         if first {
             // A flat triangle has one corner's colour, which a vertex program
             // does not know.
-            if f.0 & 0x180 == 0 || f.morph_count() != 1 || ge.used(0x50) == 0 && (ge.used(0x17) != 0 || f.has_color())
+            if f.0 & 0x180 == 0 || f.morph_count() != 1 || !f.is_through() && ge.used(0x50) == 0 && (ge.used(0x17) != 0 || f.has_color())
                 || !check(Command((u32::from(op::VERTEX_TYPE) << 24) | f.0))
                 || u32::from(ge.scissor().2).min(ge.used(0x16) & 1023) >= ge.framebuffer_stride() { return false }
         }
@@ -1894,7 +1903,7 @@ impl Visitor<'_> {
         let alone = ge.is_texture_enabled() && frame_texture(ge, self.vram).is_some_and(|found| !apart(ge, &found))
             || ge.used(0x1f) != 0 && !(float24(0xcd).is_finite() && float24(0xce).is_finite())
             || self.within.is_some_and(|(_,column,_)| u32::from(right).min(ge.used(0x16) & 1023) + column >= ge.framebuffer_stride())
-            || self.derived.unpacked.is_none() || gesimd::Viewport::of(scale, centre).is_none();
+            || !f.is_through() && (self.derived.unpacked.is_none() || gesimd::Viewport::of(scale, centre).is_none());
         if alone || !self.scratch.packs() {
             for i in 0..count { let piece = self.scratch.pieces[i]; self.draw_piece(&piece, ge, mem)?; }
             return Ok(())
@@ -1921,7 +1930,7 @@ impl Visitor<'_> {
                 if from >= piece.triangles() { (i, from) = (i + 1, 0); }
             }
             self.close(n, &mut packing, stride)?;
-            self.judge(n, &view, ge, stride as usize);
+            if !f.is_through() { self.judge(n, &view, ge, stride as usize); }
             self.emit(n, ge, mem, index_size)?;
         }
         // What the next draw carries is this one's last vertex's.
@@ -1940,12 +1949,7 @@ impl Visitor<'_> {
 
     /// Guest memory, or the tile of a curve that is being drawn.
     fn look(&self, address: u32, bytes: u32) -> *const u8 {
-        for ((words, size), base) in self.tile.into_iter().zip([patch::VERTEX_BASE, patch::INDEX_BASE]) {
-            if let Some(at) = address.checked_sub(base) {
-                if at as usize + bytes as usize <= size { return unsafe { words.add(at as usize) } }
-            }
-        }
-        (self.read)(self.user, address, bytes)
+        in_tile(&self.tile, address, bytes).unwrap_or_else(|| (self.read)(self.user, address, bytes))
     }
 
     /// Reads a part's indices and notes its vertices, which `close` reads with
@@ -2053,6 +2057,49 @@ impl Visitor<'_> {
         }
     }
 
+    /// Names the corners of these parts' triangles, among the vertices packed
+    /// from `first` on. They stay until the next ones.
+    fn triangles<'a>(&mut self, parts: core::ops::Range<usize>, first: u32, index_size: u32, wanted: impl Fn(&mesh::Part) -> bool) -> Result<&'a [u16], i32> {
+        let Some(room) = self.scratch.triangles.room(6*Packing::TRIANGLES as usize) else { return Err(-6) };
+        let triangles = unsafe { slice::from_raw_parts_mut(room.as_mut_ptr().cast::<u16>(), 3*Packing::TRIANGLES as usize) };
+        let indices: &[u8] = if index_size == 0 { &[] } else { self.scratch.packed_indices.room(Packing::INDICES as usize).ok_or(-6)? };
+        let mut so_far = 0;
+        for part in self.scratch.parts[parts].iter().filter(|part| wanted(part)) {
+            let base = part.first - first;
+            let out = &mut triangles[so_far..][..3*part.triangles as usize];
+            if index_size == 0 {
+                for (i, out) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    *out = mesh::Piece::corners(part.piece.prim, i as u32).map(|k| (base + k) as u16);
+                }
+            } else {
+                let own = &indices[part.indices as usize..];
+                for (i, out) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    *out = mesh::Piece::corners(part.piece.prim, i as u32).map(|k| (base + named(own, index_size, k) - part.low) as u16);
+                }
+            }
+            so_far += out.len();
+        }
+        Ok(&triangles[..so_far])
+    }
+
+    /// Draws parts the backend can't draw as one list of triangles, the way
+    /// every other draw goes.
+    fn draw_joined(&mut self, parts: core::ops::Range<usize>, ge: &mut GeState, mem: &mut impl PspMemory, index_size: u32) -> Result<(), i32> {
+        let triangles = self.triangles(parts, 0, index_size, |_| true)?;
+        let vertices = self.scratch.packed.room(Packing::ROOM).ok_or(-6)?;
+        let words = |bytes: *const u8, n: usize| unsafe { slice::from_raw_parts(bytes.cast::<u32>(), n) };
+        let mut view = patch::CurveMemory { inner: mem, vertices: words(vertices.as_ptr(), vertices.len()/4),
+            indices: words(triangles.as_ptr().cast(), triangles.len().div_ceil(2)) };
+        let f = ge.vertex_format().0;
+        ge.set_register(Command(u32::from(op::VERTEX_TYPE) << 24 | f & !0x1800 | 0x1000));
+        (ge.vertex_address, ge.index_address) = (patch::VERTEX_BASE, patch::INDEX_BASE);
+        let before = core::mem::replace(&mut self.tile, [(vertices.as_ptr(), vertices.len()), (triangles.as_ptr().cast(), 2*triangles.len())]);
+        let drawn = self.draw(3 << 16 | triangles.len() as u32, ge, &mut view, None);
+        self.tile = before;
+        ge.set_register(Command(u32::from(op::VERTEX_TYPE) << 24 | f));
+        drawn.map(|_| ())
+    }
+
     /// Draws the parts in their order, those the backend may draw together.
     fn emit(&mut self, n: usize, ge: &mut GeState, mem: &mut impl PspMemory, index_size: u32) -> Result<(), i32> {
         use mesh::Verdict::{Inside, Outside, Unsure};
@@ -2062,7 +2109,12 @@ impl Visitor<'_> {
             let part = self.scratch.parts[from];
             match part.verdict {
                 Outside => { from += 1; continue }
-                Unsure => { self.draw_piece(&part.piece, ge, mem)?; from += 1; continue }
+                Unsure => {
+                    let run = self.scratch.parts[from..n].iter().take_while(|part| part.verdict == Unsure && part.vertices != 0).count();
+                    if run > 1 { self.draw_joined(from..from + run, ge, mem, index_size)?; } else { self.draw_piece(&part.piece, ge, mem)?; }
+                    from += run.max(1);
+                    continue
+                }
                 Inside(_) => (),
             }
             let rest = &self.scratch.parts[from..n];
@@ -2073,27 +2125,9 @@ impl Visitor<'_> {
                 (first, last) = (first.min(part.first), last.max(part.first + part.vertices));
                 at = [at[0].min(place[0]), at[1].min(place[1]), at[2].max(place[2]), at[3].max(place[3])];
             }
-            let Some(room) = self.scratch.triangles.room(6*Packing::TRIANGLES as usize) else { return Err(-6) };
-            let triangles = unsafe { slice::from_raw_parts_mut(room.as_mut_ptr().cast::<u16>(), 3*Packing::TRIANGLES as usize) };
-            let indices: &[u8] = if index_size == 0 { &[] } else { self.scratch.packed_indices.room(Packing::INDICES as usize).ok_or(-6)? };
-            let mut named_so_far = 0;
-            for (part, _) in drawn() {
-                let base = part.first - first;
-                let out = &mut triangles[named_so_far..][..3*part.triangles as usize];
-                if index_size == 0 {
-                    for (i, out) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                        *out = mesh::Piece::corners(part.piece.prim, i as u32).map(|k| (base + k) as u16);
-                    }
-                } else {
-                    let own = &indices[part.indices as usize..];
-                    for (i, out) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                        *out = mesh::Piece::corners(part.piece.prim, i as u32).map(|k| (base + named(own, index_size, k) - part.low) as u16);
-                    }
-                }
-                named_so_far += out.len();
-            }
+            let triangles = self.triangles(from..from + run, first, index_size, |part| matches!(part.verdict, Inside(_)))?;
             let vertices = &self.scratch.packed.room(Packing::ROOM).ok_or(-6)?[first as usize*stride..last as usize*stride];
-            self.draw_rows(named_so_far as u32, ge, mem, None, 0, Some(&Whole { vertices, triangles: &triangles[..named_so_far], at }))?;
+            self.draw_rows(triangles.len() as u32, ge, mem, None, 0, Some(&Whole { vertices, triangles, at }))?;
             from += run;
         }
         Ok(())
@@ -2810,10 +2844,12 @@ impl Visitor<'_> {
         // reads next, a texture, in the same place.
         let v_layout = ge.vertex_layout();
         let v_stride = v_layout.size as usize;
-        let (read, user) = (self.read, self.user);
+        let (read, user, tile) = (self.read, self.user, self.tile);
         let bulk = |held: &mut Held, address: u32, total: usize| -> Result<Option<&[u8]>, i32> {
             let phys = physical(address);
             if total == 0 || (phys as usize).checked_add(total).is_none_or(|e| e > 0x1000_0000) { return Ok(None) }
+            // (What is drawn from there stays where it is.)
+            if let Some(p) = in_tile(&tile, phys, total as u32) { return Ok(Some(unsafe { slice::from_raw_parts(p, total) })) }
             let p = read(user, phys, total as u32);
             if p.is_null() { Ok(None) } else { held.copy(p, total).ok_or(-6).map(Some) }
         };
