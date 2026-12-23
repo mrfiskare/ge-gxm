@@ -69,6 +69,10 @@ void ge_gxm_forget(GeGxm *);
  * resolution; pass the same to ge_quick. Draws that need more of the GE than
  * GXM has get a longer program. Not while a scene is open. */
 void ge_gxm_set_quick(GeGxm *, int quick);
+/* How many ended scenes the GPU may be behind with before the next one waits:
+ * 1, unless told otherwise, up to 15. A Vita can take more; Vita3K 4691 draws
+ * some recorded frames wrong with more than one. */
+void ge_gxm_set_ahead(GeGxm *, unsigned scenes);
 /* What GXM last said to a quick program it could not make, or 0. Its draws take
  * the longer program instead, which costs several times the GPU's time. All of
  * the renderer's programs need more than 64 KiB of the shader patcher's

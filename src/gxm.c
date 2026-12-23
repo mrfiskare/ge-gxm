@@ -107,12 +107,14 @@ struct GeGxm {
     volatile uint32_t *completion;
     uint32_t sequence;
     /* Bounded arena segment ring for nonblocking pipelined frames. */
-    struct { uint32_t seq, end; } segments[MAX_ARENA_SEGMENTS];
+    struct { uint32_t seq, end, uniforms, draws; } segments[MAX_ARENA_SEGMENTS];
     unsigned seg_count;
+    /* How many of them may still be drawing when a scene ends. */
+    unsigned ahead;
     uint32_t seg_tail;
     uint32_t scene_start;
     /* What the open scene has taken of the context's rings, uniform bytes and
-     * draws, what the scene before it has, and what the two may take. */
+     * draws, what the scenes still drawing have, and what all may take. */
     struct { uint32_t uniforms, draws, before_uniforms, before_draws, most_uniforms, most_draws, largest; uint32_t of[FRAGMENTS]; } ring;
     int async_dirty;
     /* What the lists cost since ge_gxm_begin, and the clock for it. */
@@ -176,6 +178,7 @@ static void recycle(GeGxm *g) {
     g->seg_tail = g->table_end;
     g->scene_start = g->table_end;
     g->seg_count = 0;
+    g->ring.before_uniforms = g->ring.before_draws = 0;
     g->async_dirty = 0;
     g->texture_bytes = 0;
     g->last_texture = NULL;
@@ -185,6 +188,8 @@ static void arena_release(GeGxm *g, uint32_t done) {
     unsigned released = 0;
     while (released < g->seg_count && fence_done(done, g->segments[released].seq)) {
         g->seg_tail = g->segments[released].end;
+        g->ring.before_uniforms -= g->segments[released].uniforms;
+        g->ring.before_draws -= g->segments[released].draws;
         ++released;
     }
     if (released > 0) {
@@ -221,9 +226,10 @@ static int arena_wait_fence(GeGxm *g, uint32_t fence) {
     return rc;
 }
 
-/* Waits until every ended scene is drawn. */
-static int wait_earlier(GeGxm *g) {
-    uint32_t seq = g->segments[g->seg_count-1].seq;
+/* Waits until at most this many of the ended scenes are still drawing. */
+static int wait_earlier(GeGxm *g, unsigned drawing) {
+    if (g->seg_count <= drawing) return 0;
+    uint32_t seq = g->segments[g->seg_count-1-drawing].seq;
     if (fence_done(*g->completion, seq)) return arena_wait_fence(g, seq);
     uint32_t from = g->clock ? g->clock() : 0;
     int rc = arena_wait_fence(g, seq);
@@ -397,6 +403,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     if (!g) return -1;
     g->ctx = context; g->patch = patch; g->arena = memory->arena; g->bytes = memory->arena_bytes;
     g->readback = memory->readback;
+    g->ahead = 1;
     if (memory->textures) { g->kept.memory = memory->textures; g->kept.bytes = memory->texture_bytes; }
     const SceGxmProgram *vp = (const SceGxmProgram *)nativeres_color_v;
     const SceGxmProgram *fp = (const SceGxmProgram *)nativeres_color_f;
@@ -746,13 +753,10 @@ static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     }
     int frc = flush_batch(g);
     if (frc) return frc;
-    /* One earlier scene may still be drawing while this one is recorded, so
-     * that the GPU always has the next one. With more of them in flight,
-     * Vita3K 4691 draws some recorded frames wrong. */
-    if (g->seg_count) {
-        int wr = wait_earlier(g);
-        if (wr) return wr;
-    }
+    /* Some earlier scenes may still be drawing while this one is recorded, so
+     * that the GPU always has the next one (ge_gxm_set_ahead). */
+    int wr = wait_earlier(g, g->ahead - 1);
+    if (wr) return wr;
     g->open = 0;
     uint32_t seq = ++g->sequence;
     SceGxmNotification notify = {.address = g->completion, .value = seq};
@@ -766,9 +770,11 @@ static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     }
     g->segments[g->seg_count].seq = seq;
     g->segments[g->seg_count].end = g->used;
+    g->segments[g->seg_count].uniforms = g->ring.uniforms;
+    g->segments[g->seg_count].draws = g->ring.draws;
     ++g->seg_count;
-    g->ring.before_uniforms = g->ring.uniforms;
-    g->ring.before_draws = g->ring.draws;
+    g->ring.before_uniforms += g->ring.uniforms;
+    g->ring.before_draws += g->ring.draws;
     g->async_dirty = 1;
     g->texture_bytes = 0;
     g->last_texture = NULL;
@@ -820,6 +826,9 @@ void ge_gxm_set_clock(GeGxm *g, uint32_t (*now)(void)) { if (g) g->clock = now; 
 void ge_gxm_work(const GeGxm *g, GeGxmWork *out) { if (g && out) *out = g->work; }
 
 void ge_gxm_set_quick(GeGxm *g, int quick) { if (g && !g->open) g->quick = quick != 0; }
+void ge_gxm_set_ahead(GeGxm *g, unsigned scenes) {
+    if (g) g->ahead = scenes < 1 ? 1 : scenes < MAX_ARENA_SEGMENTS ? scenes : MAX_ARENA_SEGMENTS - 1;
+}
 int ge_gxm_quick_error(const GeGxm *g) { return g ? g->quick_error : -1; }
 void ge_gxm_set_notification(GeGxm *g, volatile uint32_t *slot) {
     if (!g || !slot) return;
@@ -1623,9 +1632,9 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     {
         uint32_t uniform = g->ring.uniforms + 2*g->ring.largest, draws = g->ring.draws + 2;
         int rc = 0;
-        if (g->seg_count && (uniform + g->ring.before_uniforms > g->ring.most_uniforms
+        while (!rc && g->seg_count && (uniform + g->ring.before_uniforms > g->ring.most_uniforms
             || draws + g->ring.before_draws > g->ring.most_draws))
-            rc = wait_earlier(g);
+            rc = wait_earlier(g, g->seg_count - 1);
         if (!rc && (uniform > g->ring.most_uniforms || draws > g->ring.most_draws)) rc = begin(g, &r->target);
         if (rc) return rc;
     }
