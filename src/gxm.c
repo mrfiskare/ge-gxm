@@ -3,6 +3,7 @@
 #include "surfaces.h"
 #include "shader_bytes.h"
 #include <math.h>
+#include <psp2/kernel/threadmgr.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,6 +79,8 @@ struct GeGxm {
      * stride of its own, made when first asked for. */
     struct { SceGxmShaderPatcherId id; SceGxmFragmentProgram *fs; uint32_t uniforms; int16_t slots[RECAST]; } recast;
     int quick;
+    /* The GPU did not finish a scene in 20 seconds: nothing more is drawn. */
+    int stopped;
     /* The buffer the open scene draws into. */
     Color *drawn;
     uint32_t quick_keys[QUICK_COUNT];
@@ -224,6 +227,19 @@ static void arena_release(GeGxm *g, uint32_t done) {
     }
 }
 
+/* Waits for the scene of this number. sceGxmNotificationWait waits for the
+ * very number, for ever: where more than one scene is under way, the GPU may
+ * have gone past it by then, and one that has stopped never gets there. */
+static int wait_done(GeGxm *g, uint32_t fence) {
+    enum { STEP_US = 100, STEPS = 20000000/STEP_US };
+    if (g->stopped) return -60;
+    for (unsigned i = 0; !fence_done(*g->completion, fence); ++i) {
+        if (i == STEPS) { g->stopped = 1; return -60; }
+        sceKernelDelayThread(STEP_US);
+    }
+    return 0;
+}
+
 static int arena_wait_fence(GeGxm *g, uint32_t fence) {
     if (!g->completion) return -1;
     uint32_t done = *g->completion;
@@ -231,12 +247,8 @@ static int arena_wait_fence(GeGxm *g, uint32_t fence) {
         arena_release(g, done);
         return 0;
     }
-    SceGxmNotification notify = {.address = g->completion, .value = fence};
-    int rc = sceGxmNotificationWait(&notify);
-    if (rc) {
-        sceGxmFinish(g->ctx);
-        *g->completion = g->sequence;
-    }
+    int rc = wait_done(g, fence);
+    if (rc) return rc;
     arena_release(g, *g->completion);
     return rc;
 }
@@ -820,16 +832,15 @@ static int end(GeGxm *g) {
         int erc = sceGxmEndScene(g->ctx, NULL, &notify);
         if (!rc) rc = erc;
         if (!erc) {
-            int wrc = sceGxmNotificationWait(&notify);
-            if (!rc) rc = wrc;
+            int wrc = wait_done(g, notify.value);
+            if (wrc) return wrc;
         }
         sceGxmFinish(g->ctx);
         *g->completion = g->sequence;
         recycle(g);
     } else if (g->async_dirty || g->seg_count > 0) {
-        SceGxmNotification notify = {.address = g->completion, .value = g->sequence};
-        if (!fence_done(*g->completion, g->sequence))
-            rc = sceGxmNotificationWait(&notify);
+        rc = wait_done(g, g->sequence);
+        if (rc) return rc;
         sceGxmFinish(g->ctx);
         *g->completion = g->sequence;
         recycle(g);
@@ -1209,6 +1220,10 @@ int ge_gxm_depth(GeGxm *g, uint32_t address, uint32_t stride, const uint32_t **v
 int ge_gxm_begin(GeGxm *g, unsigned s) {
     if (!g || (s != 1 && s != 2)) return -1;
     int rc = 0;
+    if (g->stopped) {
+        if (!fence_done(*g->completion, g->sequence)) return -60;
+        g->stopped = 0;
+    }
     if (g->scale != s) {
         rc = end(g);
         surfaces_forget_all(&g->surfaces);
