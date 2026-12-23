@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// quick_f.cg for draws that look at the pixel they go over in a way GXM's
+// blending can't: a stencil test, which the GE does on the alpha, an alpha that
+// both blends and gives way to the stencil, a test of some bits. The blending
+// is the GE's own. gxm.c read_state() says what it draws.
+// A sum that is used again is never compared with 0 (pixel_f.cg).
+__nativecolor __regformat unsigned char4 main(
+    __regformat unsigned char4 target:FRAGCOLOR,
+    float2 uv:TEXCOORD0, half4 color:TEXCOORD1, float3 fog:TEXCOORD2,
+    float2 pixelPos:TEXCOORD3, half3 specular:TEXCOORD4,
+    uniform sampler2D tex:TEXUNIT0,
+    // As in quick_f.cg.
+    uniform float4 part, uniform float4 least, uniform float4 alpha, uniform float4 fogColor,
+    // Between which levels the alpha is, inside or outside, and its bits.
+    uniform float4 test, uniform float4 scissor,
+    // The same for the alpha that is there.
+    uniform float4 stencil,
+    // What each side of the blend is multiplied by: a colour of its own and in
+    // w what the product is times, then how much of the other side's colour,
+    // of the source's alpha and of the alpha there goes with it.
+    uniform float4 sourceFixed, uniform float4 sourceFrom,
+    uniform float4 targetFixed, uniform float4 targetFrom,
+    // The alpha left: of the one there, of the source's, and a level.
+    uniform float4 alphaOut
+    ) : COLOR {
+    float4 there=(float4)target;
+    float held=(float)((unsigned char)target.a & (unsigned char)stencil.w);
+    if ((held-stencil.x)*(stencil.y-held)*stencil.z<-0.01) discard;
+    if (any(pixelPos<scissor.xy) || any(pixelPos>=scissor.zw+1)) discard;
+    half4 c=max(color,(half4)least);
+#if TEXTURED
+    half4 t=tex2D<half4>(tex,uv/fog.z*part.xy);
+    t.a=max(t.a,(half)alpha.x);
+    c*=t;
+#endif
+    c.rgb=saturate((c.rgb+specular)*(half)part.z);
+    c.rgb=lerp((half3)fogColor.rgb,c.rgb,(half)max(saturate(fog.x),fogColor.w));
+    float4 source=floor((float4)c*255+float4(0.1,0.1,0.1,0.5));
+    float a=(float)((unsigned char)source.a & (unsigned char)test.w);
+    if ((a-test.x)*(test.y-a)*test.z<-0.01) discard;
+    float3 own=sourceFixed.rgb+sourceFrom.x*there.rgb+(sourceFrom.y*source.a+sourceFrom.z*there.a);
+    float3 other=targetFixed.rgb+targetFrom.x*source.rgb+(targetFrom.y*source.a+targetFrom.z*there.a);
+    float3 mixed=floor((source.rgb+0.5)*(own+0.5)*(1.0/256))*sourceFixed.w
+        +floor((there.rgb+0.5)*(other+0.5)*(1.0/256))*targetFixed.w;
+    float left=alphaOut.x*there.a+alphaOut.y*source.a+alphaOut.z;
+    return (unsigned char4)clamp(float4(mixed,left),0,255);
+}
