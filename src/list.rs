@@ -28,6 +28,11 @@ pub(crate) enum Walked { Stalled, Finished, Paused, Budget, BadAddress(u32), Fai
 /// Commands are read a block at a time.
 struct Window { words: [u32;16], start: u32, count: u32 }
 impl Window {
+    /// The words read already from this one on, at most `most`.
+    fn rest(&self, pc: u32, most: u32) -> &[u32] {
+        let from = pc.wrapping_sub(self.start)/4;
+        &self.words[from as usize..(from + most.min(self.count - from)) as usize]
+    }
     fn word(&mut self, mem: &mut impl PspMemory, pc: u32) -> Option<u32> {
         if pc.wrapping_sub(self.start) >= self.count*4 {
             let words = 16 - (pc/4)%16;
@@ -102,8 +107,31 @@ impl List {
             let command = Command(word);
             let data = command.data();
             let mut next = pc.wrapping_add(4);
+            // What most of a list's words are: nothing, where the next
+            // vertices lie, and more of the same mesh.
+            match command.opcode() {
+                op::NOP | 0xff => { self.pc = next; continue }
+                op::VERTEX_ADDRESS | op::INDEX_ADDRESS => {
+                    ge.apply_address(command);
+                    ge.set_plain_register(command);
+                    self.pc = next;
+                    continue
+                }
+                op::PRIM if visitor.joins(command, ge) => {
+                    ge.set_plain_register(command);
+                    ge.advance_after_draw(data & 0xffff);
+                    self.pc = next;
+                    continue
+                }
+                _ => (),
+            }
             if visitor.holds_up(command, ge) && visitor.draw_waiting(ge, mem) != 0 { return Walked::Failed }
             // Nine in ten commands set a register and do nothing else.
+            if matches!(command.opcode(), 0x2b | 0x3b | 0x3d | 0x3f | 0x41) {
+                let most = if stall > pc { (stall - pc)/4 } else { u32::MAX };
+                self.pc = pc.wrapping_add(4*ge.upload_matrix_run(window.rest(pc, most)) as u32);
+                continue
+            }
             if ONLY_A_REGISTER[command.opcode() as usize] {
                 ge.set_plain_register(command);
                 if !visitor.register(command) { return Walked::Failed }

@@ -8,7 +8,7 @@
 //! leaves out for one corner stays with ge.rs, so a part of a mesh goes to the
 //! GPU only if the box around it keeps clear of those planes.
 
-use core::simd::{cmp::{SimdPartialOrd, SimdOrd}, num::{SimdInt, SimdFloat}, Select, f32x4, i16x4};
+use core::simd::{cmp::{SimdPartialOrd, SimdOrd}, num::{SimdInt, SimdUint, SimdFloat}, Select, f32x4, i16x4, u16x8, u8x8, Mask};
 use nativeres_core::{ge_math, ge_state::GeState, vertex::{VertexFormat, VertexLayout}};
 use crate::{gelight::Lights, Vertex, DEPTHS};
 
@@ -141,20 +141,36 @@ impl Bounds {
     pub fn skinned(&self, f: VertexFormat, bones: &[f32; 96], at: *const u8, stride: usize, n: usize) -> Option<Bounds> {
         let (count, scale) = (f.weight_count() as usize, f.weight_scale());
         let (mut most, mut sum) = ([0.0f32; 8], [f32::MAX, 0.0f32]);
-        for i in 0..n {
-            let mut total = 0.0;
-            for (k, most) in most[..count].iter_mut().enumerate() {
+        if f.0 >> 9 & 3 != 3 {
+            // Whole numbers, all of a vertex at once. There are 16 bytes to
+            // read here too.
+            let bytes = f.0 >> 9 & 3 == 1;
+            let kept = Mask::<i16, 8>::from_bitmask((1 << count) - 1);
+            let (mut top, mut least, mut largest) = (u16x8::splat(0), u32::MAX, 0);
+            for i in 0..n {
                 let p = unsafe { at.add(i*stride) };
-                let w = unsafe { match f.0 >> 9 & 3 {
-                    1 => f32::from(*p.add(k)),
-                    2 => f32::from(p.add(2*k).cast::<u16>().read_unaligned()),
-                    _ => p.add(4*k).cast::<f32>().read_unaligned(),
-                } }*scale;
-                if !(w >= 0.0 && w <= 65536.0) { return None }
-                *most = most.max(w);
-                total += w;
+                let w = if bytes { unsafe { p.cast::<u8x8>().read_unaligned() }.cast::<u16>() } else { unsafe { p.cast::<u16x8>().read_unaligned() } };
+                let w = kept.select(w, u16x8::splat(0));
+                top = top.simd_max(w);
+                let total = if count == 1 { u32::from(w[0]) } else {
+                    let w = w.to_array();
+                    w.into_iter().map(u32::from).sum()
+                };
+                (least, largest) = (least.min(total), largest.max(total));
             }
-            sum = [sum[0].min(total), sum[1].max(total)];
+            most = top.to_array().map(|w| f32::from(w)*scale);
+            sum = [least as f32*scale, largest as f32*scale];
+        } else {
+            for i in 0..n {
+                let mut total = 0.0;
+                for (k, most) in most[..count].iter_mut().enumerate() {
+                    let w = unsafe { at.add(i*stride + 4*k).cast::<f32>().read_unaligned() }*scale;
+                    if !(w >= 0.0 && w <= 65536.0) { return None }
+                    *most = most.max(w);
+                    total += w;
+                }
+                sum = [sum[0].min(total), sum[1].max(total)];
+            }
         }
         let out = self.moved(bones, &most[..count], sum)?;
         (0..3).all(|k| out.low[k].is_finite() && out.high[k].is_finite()).then_some(out)
@@ -206,30 +222,40 @@ impl View {
         let [ex, ey, ez, ew] = (size*f32x4::splat(1.0/8192.0)).to_array();
         // (Numbers this large leave a float on the way.)
         if !size.simd_lt(f32x4::splat(1e18)).all() { return Verdict::Unsure }
-        let ends = |k: usize| [self.columns[k]*f32x4::splat(b.low[k]), self.columns[k]*f32x4::splat(b.high[k])];
-        let (x, y, z) = (ends(0), ends(1), ends(2));
+        // The box's corners four at a time, those with the least z and those
+        // with the most.
+        let splat = f32x4::splat;
+        let flat: [[f32x4; 2]; 4] = core::array::from_fn(|row| {
+            let at = |k: usize| self.columns[k].to_array()[row];
+            let (x, y, z) = ([at(0)*b.low[0], at(0)*b.high[0]], [at(1)*b.low[1], at(1)*b.high[1]], [at(2)*b.low[2], at(2)*b.high[2]]);
+            let face = splat(at(3)) + f32x4::from_array([x[0], x[1], x[0], x[1]]) + f32x4::from_array([y[0], y[0], y[1], y[1]]);
+            [face + splat(z[0]), face + splat(z[1])]
+        });
+        let [xs, ys, zs, ws] = flat;
         let mut past = 63u32;
         let mut cut = false;
-        let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for corner in 0..8 {
-            let [cx, cy, cz, cw] = (self.columns[3] + x[corner & 1] + y[corner >> 1 & 1] + z[corner >> 2]).to_array();
-            let beyond = [cx - cw > ex + ew, -cx - cw > ex + ew, cy - cw > ey + ew, -cy - cw > ey + ew, cz - cw > ez + ew, -cz - cw > ez + ew];
-            let near = [cx - cw > -ex - ew, -cx - cw > -ex - ew, cy - cw > -ey - ew, -cy - cw > -ey - ew, cz - cw > -ez - ew];
-            cut |= near.into_iter().enumerate().fold(0, |all, (i, past)| all | (past as u32) << i) & self.seen != 0;
-            past &= beyond.into_iter().enumerate().fold(0, |all, (i, past)| all | (past as u32) << i);
-            if !(cw > 2.0*ew + 1e-12) || self.near && !(cz + cw > ez + ew) { cut = true; }
-            if cut { continue }
-            let over = 1.0/cw;
-            for (k, (c, e)) in [(cx, ex), (cy, ey), (cz, ez)].into_iter().enumerate() {
-                let at = c*over;
-                let spare = (e + at.abs()*ew)*over*self.scale[k].abs()*2.0;
-                let at = at*self.scale[k] + self.centre[k];
-                low[k] = low[k].min(at - spare);
-                high[k] = high[k].max(at + spare);
+        for half in 0..2 {
+            let (x, y, z, w) = (xs[half], ys[half], zs[half], ws[half]);
+            for (plane, (over, e)) in [(x - w, ex), (-x - w, ex), (y - w, ey), (-y - w, ey), (z - w, ez), (-z - w, ez)].into_iter().enumerate() {
+                if !over.simd_gt(splat(e + ew)).all() { past &= !(1 << plane); }
+                if plane < 5 && self.seen >> plane & 1 != 0 { cut |= over.simd_gt(splat(-e - ew)).any(); }
             }
+            cut |= !w.simd_gt(splat(2.0*ew + 1e-12)).all() || self.near && !(z + w).simd_gt(splat(ez + ew)).all();
         }
         if past != 0 { return Verdict::Outside }
-        if cut || !(low[0] > 2.0 && low[1] > 2.0 && high[0] < 4093.0 && high[1] < 4093.0) || !(high[1] - low[1] < self.tall)
+        if cut { return Verdict::Unsure }
+        let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
+        let over = ws.map(|w| splat(1.0)/w);
+        for (k, (c, e)) in [(xs, ex), (ys, ey), (zs, ez)].into_iter().enumerate() {
+            for half in 0..2 {
+                let at = c[half]*over[half];
+                let spare = (splat(e) + at.abs()*splat(ew))*over[half]*splat(self.scale[k].abs()*2.0);
+                let at = at*splat(self.scale[k]) + splat(self.centre[k]);
+                low[k] = low[k].min((at - spare).reduce_min());
+                high[k] = high[k].max((at + spare).reduce_max());
+            }
+        }
+        if !(low[0] > 2.0 && low[1] > 2.0 && high[0] < 4093.0 && high[1] < 4093.0) || !(high[1] - low[1] < self.tall)
             || !(low[2] > self.depth[0] && high[2] < self.depth[1]) { return Verdict::Unsure }
         let at = [low[0] - self.off[0] - 1.0, low[1] - self.off[1] - 1.0, high[0] - self.off[0] + 1.0, high[1] - self.off[1] + 1.0];
         let [left, top, right, bottom] = self.scissor;
