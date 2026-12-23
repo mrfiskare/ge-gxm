@@ -29,7 +29,16 @@ fn spread(sums: u32x4) -> u32x4 {
 pub(crate) fn digest(sums: Digest, bytes: &[u8]) -> Digest {
     let (blocks, rest) = bytes.as_chunks::<16>();
     let mut sums = u32x4::from_array(sums);
-    for block in blocks { sums = mix(spread(sums), words(block)); }
+    // By cache lines, each asked for before it is needed: most of the time
+    // here goes by waiting for memory.
+    let (lines, last) = blocks.as_chunks::<2>();
+    for line in lines {
+        #[cfg(target_arch = "arm")]
+        unsafe { core::arch::asm!("pld [{}, #160]", in(reg) line.as_ptr(), options(nostack, preserves_flags, readonly)); }
+        sums = mix(spread(sums), words(&line[0]));
+        sums = mix(spread(sums), words(&line[1]));
+    }
+    for block in last { sums = mix(spread(sums), words(block)); }
     // Of the last block, byte by byte into the four sums by turns.
     let mut left = rest;
     while !left.is_empty() {
@@ -51,6 +60,37 @@ pub(crate) fn digest_words(sums: Digest, words: &[u32]) -> Digest {
         sums = some(rest.len(), mix(sums, u32x4::from_array(words)), sums);
     }
     sums.to_array()
+}
+/// A digest of several others.
+pub(crate) fn joined(sums: Digest, one: Digest) -> Digest { digest_words(sums, &one) }
+/// The digests of ranges of plain memory, for as long as it can't have changed:
+/// what several textures or models are read from is looked at once.
+pub(crate) struct Ranges {
+    known: [(u32, u32, u32, Digest); Self::COUNT],
+    /// Counts the times memory may have changed.
+    now: u32,
+}
+impl Ranges {
+    const COUNT: usize = 256;
+    pub const NONE: Self = Self { known: [(0, 0, 0, EMPTY); Self::COUNT], now: 1 };
+    pub fn changed(&mut self) {
+        self.now = self.now.wrapping_add(1);
+        // Once around, what is old would seem new.
+        if self.now == 0 { *self = Self::NONE; }
+    }
+    /// Of `len` bytes at `address`, which `read` finds.
+    pub fn digest(&mut self, address: u32, len: u32, read: impl FnOnce() -> *const u8) -> Option<Digest> {
+        let hash = (address.rotate_left(16) ^ address ^ len.rotate_left(9)).wrapping_mul(0x9e37_79b1);
+        let known = &mut self.known[(hash >> 24) as usize % Self::COUNT];
+        let plain = address & 0x3fff_ffff >= 0x0800_0000;
+        if plain && (known.0, known.1, known.2) == (address, len, self.now) { return Some(known.3) }
+        let bytes = read();
+        if bytes.is_null() { return None }
+        let sums = digest(EMPTY, unsafe { core::slice::from_raw_parts(bytes, len as usize) });
+        // The backend draws into video memory all the time.
+        if plain { *known = (address, len, self.now, sums); }
+        Some(sums)
+    }
 }
 /// For the backend (room.h), which compares textures that nobody keeps.
 #[no_mangle]

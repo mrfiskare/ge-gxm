@@ -16,6 +16,7 @@ mod vram;
 mod texels;
 mod list;
 mod prof;
+mod tally;
 
 use core::{ffi::c_void, slice};
 use vram::{Host, Vram, Buffers};
@@ -48,7 +49,7 @@ pub struct Vertex { x: f32, y: f32, z: f32, w: f32, u: f32, v: f32, rgba: u32, f
 pub struct Surface { address: u32, stride: u32, format: u32, width: u32, height: u32, depth: u32, depth_stride: u32 }
 
 #[repr(C)]
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,PartialEq)]
 pub struct Raster {
     clear: u32, depth_test: u32, depth_func: u32, depth_write: u32, color_write: u32, blend: u32,
     texture_width: u32, texture_height: u32, texture_wrap: u32, texture_levels: u32,
@@ -172,6 +173,7 @@ struct Textures {
     indexed: bool,
     /// Which one of `kept` the last decode's is.
     at: Option<usize>,
+    ranges: kept::Ranges,
     colors: [u32;256],
 }
 /// The most texels the backend is asked to keep of one texture
@@ -200,7 +202,7 @@ impl Decoded {
 impl Textures {
     const fn new() -> Self { Self { primitive: 0, flush: 1, palette: [0;512], loaded: None, reached: core::cell::Cell::new(None), pixels: core::ptr::null_mut(), capacity: 0,
         raw:core::ptr::null_mut(),raw_capacity:0,serial:0,opaque:None,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0),
-        bytes:None,kept:kept::Kept::new(),keeps:false,indexed:false,at:None,colors:[0;256] } }
+        bytes:None,kept:kept::Kept::new(),keeps:false,indexed:false,at:None,ranges:kept::Ranges::NONE,colors:[0;256] } }
 
     fn flush(&mut self) { self.last=None; self.flush=self.flush.wrapping_add(1).max(1); }
     /// Whether every texel of a texture, as decoded last, is opaque, with all
@@ -285,7 +287,7 @@ impl Textures {
             let fresh = entry.seen.0 == now.0 && (!in_vram || entry.seen.1 == now.1 && !sources.iter().any(|&(at,len)| vram.newer(at,len)));
             if !fresh {
                 // Every entry with this key was read from the same places.
-                if bytes.is_none() { bytes = Some(Self::digest_of(sources, vram, host)); }
+                if bytes.is_none() { bytes = Some(Self::digest_of(sources, &mut self.ranges, vram, host)); }
                 let entry = self.kept.entry(i);
                 if bytes != Some(Some(entry.bytes)) { continue }
                 entry.seen = now;
@@ -327,7 +329,7 @@ impl Textures {
         let sources = &entry.sources.0[..entry.sources.1];
         let in_vram = sources.iter().any(|s| s.0 < 0x0800_0000);
         if entry.seen.0 != now.0 || in_vram && (entry.seen.1 != now.1 || sources.iter().any(|&(at,len)| vram.newer(at,len))) {
-            if Self::digest_of(sources, vram, host) != Some(entry.bytes) { return false }
+            if Self::digest_of(sources, &mut self.ranges, vram, host) != Some(entry.bytes) { return false }
             self.kept.entry(i).seen = now;
         }
         if held(host.user, serial) == 0 { return false }
@@ -354,7 +356,7 @@ impl Textures {
         self.reached.set(Some((words.start, words.end, digest)));
         digest
     }
-    fn digest_of(sources: &[(u32,u32)], vram: &mut Vram, host: &Host) -> Option<kept::Digest> {
+    fn digest_of(sources: &[(u32,u32)], ranges: &mut kept::Ranges, vram: &mut Vram, host: &Host) -> Option<kept::Digest> {
         // What the cache is behind with is as memory has it. Reading it can
         // only take away lines that are not.
         let plain = |vram: &Vram| sources.iter().all(|&(address,len)| vram.plain(address,len,host));
@@ -365,9 +367,7 @@ impl Textures {
         }
         let mut sums = kept::EMPTY;
         for &(address,len) in sources {
-            let bytes = (host.read)(host.user,TextureCache::place(address),len);
-            if bytes.is_null() { return None }
-            sums = kept::digest(sums, unsafe { slice::from_raw_parts(bytes,len as usize) });
+            sums = kept::joined(sums, ranges.digest(TextureCache::place(address), len, || (host.read)(host.user,TextureCache::place(address),len))?);
         }
         Some(sums)
     }
@@ -524,7 +524,7 @@ impl Textures {
             vram.texels.read(at,original,&mut raw[done as usize..(done+part) as usize]);
             done+=part;
         }
-        self.bytes=self.bytes.map(|sums| kept::digest(sums,raw));
+        self.bytes=self.bytes.map(|sums| kept::joined(sums,kept::digest(kept::EMPTY,raw)));
         Ok(unsafe{slice::from_raw_parts(self.raw,len as usize)})
     }
 
@@ -921,7 +921,7 @@ pub unsafe extern "C" fn ge_destroy(ge: *mut Ge) {
 pub unsafe extern "C" fn ge_reset(ge: *mut Ge) {
     if let Some(g) = ge.as_mut() {
         g.state = GeState::new(); g.derived = Derived::NONE; g.list = List::EMPTY; g.active = false; g.fault = 0; g.stage = 0;
-        g.textures.palette.fill(0); g.textures.loaded = None; g.textures.reached.set(None); g.scratch.prepared.clear(); g.scratch.models.clear(); g.textures.flush(); g.textures.kept.changed(); g.kept = Kept::NONE; Vram::write_new(&mut g.vram); g.carried = Carried::NONE;
+        g.textures.palette.fill(0); g.textures.loaded = None; g.textures.reached.set(None); g.scratch.prepared.clear(); g.scratch.models.clear(); g.textures.ranges.changed(); g.textures.flush(); g.textures.kept.changed(); g.kept = Kept::NONE; Vram::write_new(&mut g.vram); g.carried = Carried::NONE;
     }
 }
 
@@ -949,13 +949,13 @@ pub unsafe extern "C" fn ge_restore_state(ge: *mut Ge, slot: u32) -> i32 {
 pub unsafe extern "C" fn ge_memory(ge: *mut Ge, name: u32) {
     let Some(ge) = ge.as_mut() else { return };
     let kept = &mut ge.textures.kept;
-    if kept.memory != name { kept.changed(); ge.scratch.models.changed(); }
+    if kept.memory != name { kept.changed(); ge.scratch.models.changed(); ge.textures.ranges.changed(); }
     kept.memory = name;
 }
 /// Says that guest memory has changed, but no texture in it.
 #[no_mangle]
 pub unsafe extern "C" fn ge_memory_changed(ge: *mut Ge) {
-    if let Some(ge) = ge.as_mut() { ge.scratch.models.changed(); }
+    if let Some(ge) = ge.as_mut() { ge.scratch.models.changed(); ge.textures.ranges.changed(); }
 }
 
 #[no_mangle]
@@ -1750,7 +1750,7 @@ impl Visitor<'_> {
         self.textures.last = None;
         // Only what it writes changes: video memory, or else anything.
         if physical((ge.used(0xb4) & !15) | (ge.used(0xb5) & 0xff0000) << 8) < 0x0800_0000 { self.vram.note_written(); }
-        else { self.textures.kept.changed(); self.scratch.models.changed(); }
+        else { self.textures.kept.changed(); self.scratch.models.changed(); self.textures.ranges.changed(); }
         let bpp = 2 << (mode & 1);
         let size = ge.used(0xee);
         let cols = (size & 1023) + 1;
@@ -2031,13 +2031,15 @@ impl Visitor<'_> {
             [f32::from(left), f32::from(top), f32::from(right) + 1.0, f32::from(bottom) + 1.0], tall);
         let (stride, index_size) = (ge.vertex_layout().size, match f.index_format() { IndexFormat::None => 0, IndexFormat::U8 => 1, IndexFormat::U16 => 2, IndexFormat::U32 => 4 });
         let mut known = None;
-        let mut key = None;
-        if let Some(held) = self.host.buffers.and_then(|b| b.mesh_held).filter(|_| self.names && !f.is_through()) {
+        let (mut key, mut checking) = (None, false);
+        if let Some(held) = self.host.buffers.and_then(|b| b.mesh_held).filter(|_| self.names && !f.is_through() && self.scratch.models.tally.trusted()) {
             let name = models::Models::key(&self.scratch.pieces[..count], f.0);
             let host = &self.host;
-            known = self.scratch.models.find(&name, |sources| Self::digest_of(sources, host));
+            let ranges = &mut self.textures.ranges;
+            known = self.scratch.models.find(&name, |sources| Self::digest_of(sources, ranges, host));
             key = Some(name);
-            if let Some(model) = &known {
+            checking = known.is_some() && self.scratch.models.tally.check();
+            if let Some(model) = known.as_ref().filter(|_| !checking) {
                 use mesh::Verdict::{Inside, Outside, Unsure};
                 let bounds = match &model.weights { Some(weights) => model.bounds.skinned(&ge.matrices.bones, weights), None => Some(model.bounds) };
                 let whole = match bounds.map_or(Unsure, |bounds| view.verdict(&bounds)) {
@@ -2069,20 +2071,27 @@ impl Visitor<'_> {
             let around = if f.is_through() { None } else { self.judge(n, &view, ge, stride as usize) };
             // Only one that is read in one go.
             if !(all && i == count) { known = None; }
-            else if let (Some(key), None, Some((bounds, weights))) = (key, &known, around) {
-                let (size, host) = (packing.at*stride, &self.host);
-                let opaque = self.scratch.packed.room(Packing::ROOM).is_some_and(|room| mesh::Mesh::opaque_colors(f, ge.vertex_layout(), &room[..size as usize]));
-                self.scratch.models.keep(key, packing.sources, |sources| Self::digest_of(sources, host), bounds, weights, size, 3*packing.triangles, opaque);
+            else if let (Some(key), Some((bounds, weights))) = (key.filter(|_| checking || known.is_none()), around) {
+                let triangles = if checking || self.scratch.models.stays(&key) { self.triangles(0..n, 0, index_size, |_| true)? } else { &[] };
+                let vertices = &self.scratch.packed.room(Packing::ROOM).ok_or(-6)?[..(packing.at*stride) as usize];
+                let opaque = mesh::Mesh::opaque_colors(f, ge.vertex_layout(), vertices);
+                match &known {
+                    Some(model) => if !self.scratch.models.check(model, bounds, weights, vertices, triangles, opaque) { known = None; },
+                    None => {
+                        let (host, ranges) = (&self.host, &mut self.textures.ranges);
+                        self.scratch.models.keep(key, packing.sources, |sources| Self::digest_of(sources, ranges, host), bounds, weights, vertices, triangles, 3*packing.triangles, opaque);
+                    }
+                }
             }
             self.emit(n, ge, mem, index_size, known.as_ref())?;
         }
         self.carry(count, ge, mem)
     }
     /// The digest of bytes in plain memory, `None` if some can't be read.
-    fn digest_of(sources: &[(u32,u32)], host: &Host) -> Option<kept::Digest> {
+    fn digest_of(sources: &[(u32,u32)], ranges: &mut kept::Ranges, host: &Host) -> Option<kept::Digest> {
         sources.iter().try_fold(kept::EMPTY, |sums, &(at, bytes)| {
-            let p = (host.read)(host.user, at, bytes);
-            (!p.is_null()).then(|| kept::digest(kept::digest_words(sums, &[at, bytes]), unsafe { slice::from_raw_parts(p, bytes as usize) }))
+            let one = ranges.digest(at, bytes, || (host.read)(host.user, at, bytes))?;
+            Some(kept::joined(kept::digest_words(sums, &[at, bytes]), one))
         })
     }
     /// What the next draw carries is this one's last vertex's.
@@ -2315,8 +2324,8 @@ impl Visitor<'_> {
     /// it is not, or no longer good.
     fn draw_prepared(&mut self, ge: &GeState, whole: &Whole) -> Result<bool, i32> {
         let _in = section(Section::State);
-        self.scratch.state = None;
-        if !self.stores || self.within.is_some() || ge.is_clear_mode() { return Ok(false) }
+        (self.scratch.state, self.scratch.prepared.checking) = (None, false);
+        if !self.stores || !self.scratch.prepared.tally.trusted() || self.within.is_some() || ge.is_clear_mode() { return Ok(false) }
         let f = ge.vertex_format();
         let textured = ge.is_texture_enabled();
         // One of the list's own buffers is looked at each time.
@@ -2330,7 +2339,11 @@ impl Visitor<'_> {
         let others = u32::from(texgen == 1 && projective_texgen(ge)) | u32::from(lights.is_some_and(|l| l.separate_specular)) << 1;
         let key = prepared::Store::key(ge, palette, others);
         self.scratch.state = Some(key);
-        let Some(one) = self.scratch.prepared.find(&key, ge) else { return Ok(false) };
+        let store = &mut self.scratch.prepared;
+        store.tally.asked = store.tally.asked.wrapping_add(1);
+        if store.find(&key, ge).is_none() { return Ok(false) }
+        if store.tally.check() { store.checking = true; return Ok(false) }
+        let Some(one) = store.find(&key, ge) else { return Ok(false) };
         let into = self.vram.target(&self.host, &one.want, one.deep)?;
         let behind = self.vram.surface(into);
         if (one.raster.target.depth, one.raster.target.depth_stride) != (behind.depth, behind.depth_stride) { return Ok(false) }
@@ -5022,6 +5035,13 @@ pub unsafe extern "C" fn ge_quick(ge: *mut Ge, quick: i32) {
     if ge.meshes { ge.scratch.packs(); }
 }
 
+/// How often the stores of ge_quick had what was looked for, and whether it was
+/// right (ge.h).
+#[no_mangle]
+pub unsafe extern "C" fn ge_stores(ge: *const Ge, out: *mut [tally::Tally; 2]) {
+    if let Some(ge) = ge.as_ref() { *out = [ge.scratch.prepared.tally, ge.scratch.models.tally]; }
+}
+
 /// Copy a CPU view of synchronized VRAM through one of its mirrors.
 #[no_mangle]
 pub unsafe extern "C" fn ge_vram_read(ge: *const Ge, address: u32, dest: *mut u8, bytes: u32, read: Option<Read>, user: *mut c_void) -> i32 {
@@ -5076,7 +5096,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     if !ge.active || budget == 0 || stall & 3 != 0 { return -1; }
     // The caller may have written anything since the last call.
     ge.textures.last = None;
-    if ge.textures.kept.memory == 0 { ge.textures.kept.changed(); ge.scratch.models.changed(); }
+    if ge.textures.kept.memory == 0 { ge.textures.kept.changed(); ge.scratch.models.changed(); ge.textures.ranges.changed(); }
     let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
     let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, tile: NO_TILE, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, stores: ge.stores, names: ge.names, reach: f32::MAX, within: None, texture_dirty: true };

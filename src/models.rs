@@ -9,7 +9,7 @@
 //! is the same.
 // SPDX-License-Identifier: GPL-3.0-or-later
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use crate::{kept::{self, Digest}, malloc, free, mesh::{Bounds, Piece}};
+use crate::{kept::{self, Digest}, malloc, free, mesh::{Bounds, Piece}, tally::Tally};
 
 /// Counted across every `Ge`, and never set back: a backend that outlives one
 /// or forgets everything never takes another's model for its own. Four
@@ -64,6 +64,19 @@ pub(crate) struct Model {
     pub size: u32, pub corners: u32,
     /// Whether every vertex has an opaque colour of its own.
     pub opaque: bool,
+    /// What `made` says of the vertices and triangles, if they were kept.
+    made: Option<u64>,
+}
+/// A sum of vertices and triangles as the backend gets them, to compare with.
+/// It is not `kept::digest`, which has said that they are the same.
+fn made(vertices: &[u8], triangles: &[u16]) -> u64 {
+    let step = |sum: u64, word: u64| (sum.rotate_left(23) ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let sum = vertices.chunks(8).fold(vertices.len() as u64, |sum, bytes| {
+        let mut word = [0; 8];
+        word[..bytes.len()].copy_from_slice(bytes);
+        step(sum, u64::from_le_bytes(word))
+    });
+    triangles.iter().fold(sum, |sum, &corner| step(sum, corner.into()))
 }
 
 /// A frame of a large scene has several hundred, each with one of four places.
@@ -72,9 +85,9 @@ const WAYS: usize = 4;
 /// None until there is one to keep, or without the memory.
 pub(crate) struct Models { all: *mut Model,
     /// A part of each one's name, 0 for none.
-    short: [u16; COUNT], tick: u32, pub now: u32 }
+    short: [u16; COUNT], tick: u32, pub now: u32, pub tally: Tally }
 impl Models {
-    pub const fn new() -> Self { Self { all: core::ptr::null_mut(), short: [0; COUNT], tick: 0, now: 1 } }
+    pub const fn new() -> Self { Self { all: core::ptr::null_mut(), short: [0; COUNT], tick: 0, now: 1, tally: Tally::NONE } }
     /// Memory may hold something else from here on.
     pub fn changed(&mut self) { self.now = self.now.wrapping_add(1); }
     pub fn clear(&mut self) { self.short = [0; COUNT]; }
@@ -96,6 +109,7 @@ impl Models {
     /// The model, if what it was read from is still the same. `digest` is of
     /// all of these bytes now, `None` if they can't be read.
     pub fn find(&mut self, key: &[u32; 5], digest: impl FnOnce(&[(u32, u32)]) -> Option<Digest>) -> Option<Model> {
+        self.tally.asked = self.tally.asked.wrapping_add(1);
         let at = self.place(key)?;
         self.tick = self.tick.wrapping_add(1);
         let model = unsafe { &mut *self.all.add(at) };
@@ -111,10 +125,15 @@ impl Models {
         if model.serial == 0 { model.serial = serial(); }
         Some(*model)
     }
+    /// Whether the next `keep` of this one is for good, and wants to know its
+    /// triangles as well.
+    pub fn stays(&self, key: &[u32; 5]) -> bool {
+        self.place(key).is_some_and(|at| { let was = unsafe { &*self.all.add(at) }; was.bytes.is_none() && was.wait <= 1 })
+    }
     /// Keeps what is known of one just read. One that changes all the time is not worth the look at its
     /// bytes, but may still be drawn several times until it does.
     pub fn keep(&mut self, key: [u32; 5], sources: Sources, digest: impl FnOnce(&[(u32, u32)]) -> Option<Digest>,
-        bounds: Bounds, weights: Option<([f32; 8], [f32; 2])>, size: u32, corners: u32, opaque: bool) {
+        bounds: Bounds, weights: Option<([f32; 8], [f32; 2])>, vertices: &[u8], triangles: &[u16], corners: u32, opaque: bool) {
         let Some(from) = sources.get() else { return };
         if self.all.is_null() {
             self.all = unsafe { malloc(COUNT*core::mem::size_of::<Model>()) }.cast();
@@ -130,12 +149,21 @@ impl Models {
         let (mut wait, mut next) = (1, 0);
         if let Some(was) = &was {
             // Its bytes were looked at and others, or not yet.
+            // (As `stays` has it.)
             (wait, next) = if was.bytes.is_some() { let n = (2*was.next + 1).min(63); (n, n) } else { (was.wait.saturating_sub(1), was.next) };
         }
         let bytes = if wait == 0 { digest(from) } else { None };
-        let model = Model { key, seen: self.now, used: self.tick, sources, bytes, wait, next, bounds, weights, serial: 0, size, corners, opaque };
+        let made = bytes.map(|_| made(vertices, triangles));
+        let size = vertices.len() as u32;
+        let model = Model { made, key, seen: self.now, used: self.tick, sources, bytes, wait, next, bounds, weights, serial: 0, size, corners, opaque };
         unsafe { self.all.add(at).write(model); }
         self.short[at] = short;
+    }
+    /// Compares a model that was found with what its PRIMs come to now. False
+    /// if it was another.
+    pub fn check(&mut self, model: &Model, bounds: Bounds, weights: Option<([f32; 8], [f32; 2])>, vertices: &[u8], triangles: &[u16], opaque: bool) -> bool {
+        self.tally.checked((model.bounds, model.weights, model.size as usize, model.corners as usize, model.opaque) == (bounds, weights, vertices.len(), triangles.len(), opaque)
+            && model.made.is_none_or(|was| was == made(vertices, triangles)))
     }
 }
 impl Drop for Models { fn drop(&mut self) { unsafe { free(self.all.cast()); } } }

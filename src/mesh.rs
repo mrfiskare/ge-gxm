@@ -87,7 +87,7 @@ impl Part {
 }
 
 /// The smallest box around some positions; empty with `low` above `high`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Bounds { low: [f32; 3], high: [f32; 3] }
 impl Bounds {
     pub const EMPTY: Self = Self { low: [f32::MAX; 3], high: [f32::MIN; 3] };

@@ -5,10 +5,10 @@
 //! and what it reaches is each draw's own.
 // SPDX-License-Identifier: GPL-3.0-or-later
 use nativeres_core::{ge_state::GeState, vertex::VertexFormat};
-use crate::{gelight::Lights, gesimd, kept::{self, Digest}, malloc, free, mesh, Raster, Surface};
+use crate::{gelight::Lights, gesimd, kept::{self, Digest}, malloc, free, mesh, Raster, Surface, tally::Tally};
 
 /// What the registers say of a mesh's uniforms.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Fixed {
     pub scale: [f32; 3], pub centre: [f32; 3], pub off: [f32; 2],
     pub uv_scale: [f32; 2], pub uv_off: [f32; 2], pub material: u32,
@@ -30,7 +30,7 @@ impl Fixed {
 }
 
 /// What an alpha test and the blending come to where all of a draw is opaque.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Mixes {
     /// The test, as `Raster::pixel[13]` has it, and whether to blend, the
     /// source by its own alpha or some other way.
@@ -66,7 +66,9 @@ pub(crate) struct Prepared {
 
 const COUNT: usize = 96;
 /// None until there is one to keep, or without the memory.
-pub(crate) struct Store { all: *mut Prepared, keys: [Digest; COUNT] }
+pub(crate) struct Store { all: *mut Prepared, keys: [Digest; COUNT], pub tally: Tally,
+    /// Whether the next one to be kept is there already, and to be compared.
+    pub checking: bool }
 /// The registers a draw may ask for: not where its vertices are, nor what a
 /// matrix's or a palette's loading leaves behind.
 const ASKED: [core::ops::Range<usize>; 7] = [0x12..0x13, 0x15..0x2a, 0x2c..0x3a, 0x42..0xb0, 0xb8..0xc4, 0xc5..0xcb, 0xcd..0xea];
@@ -76,7 +78,7 @@ const ASKED_WORDS: usize = {
     n
 };
 impl Store {
-    pub const fn new() -> Self { Self { all: core::ptr::null_mut(), keys: [[0; 4]; COUNT] } }
+    pub const fn new() -> Self { Self { all: core::ptr::null_mut(), keys: [[0; 4]; COUNT], tally: Tally::NONE, checking: false } }
     /// Names a state: `others` is what else decides, beside the registers and
     /// the palette.
     pub fn key(ge: &GeState, palette: Digest, others: u32) -> Digest {
@@ -110,6 +112,7 @@ impl Store {
             if self.all.is_null() { return }
         }
         let at = Self::at(&one.key);
+        if core::mem::take(&mut self.checking) && self.keys[at] == one.key { self.tally.checked(unsafe { (*self.all.add(at)).agrees(&one) }); }
         self.keys[at] = one.key;
         unsafe { self.all.add(at).write(one); }
     }
@@ -122,6 +125,19 @@ impl Prepared {
         let mut raster = *raster;
         raster.lent_no_more();
         Self { key, registers, want, deep, fixed, texture, mixes, raster }
+    }
+    /// Whether another of the same name comes to the same, but for what each
+    /// draw has of its own.
+    fn agrees(&self, other: &Self) -> bool {
+        let raster = |one: &Self| {
+            let mut raster = one.raster;
+            raster.primitive = 0;
+            if let Some((mixes, _, _)) = &one.mixes { mixes.settle(&mut raster, false); }
+            raster
+        };
+        (self.registers, self.want, self.deep, self.fixed, self.texture, self.mixes) == (other.registers, other.want, other.deep, other.fixed, other.texture, other.mixes)
+            // (One with a number that is none equals nothing.)
+            && (raster(self) == raster(other) || raster(other) != raster(other))
     }
 }
 impl Drop for Store { fn drop(&mut self) { unsafe { free(self.all.cast()); } } }

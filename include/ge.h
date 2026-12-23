@@ -221,10 +221,16 @@ int ge_address_translation(Ge *, uint32_t translation);
 #define GE_MESHES 2
 /* With GE_MESHES: keep what the registers decide of a mesh's draw for the next
  * with the same, and name meshes seen before (GeMesh.serial). Neither changes a
- * picture. */
+ * picture. One of 64 finds is worked out as well and compared: a store that was
+ * wrong once is not used again by this Ge. */
 #define GE_STORE_STATES 4
 #define GE_NAME_MESHES 8
 void ge_quick(Ge *, int quick);
+/* Since ge_create, for GE_STORE_STATES and then for GE_NAME_MESHES: draws that
+ * looked for something, that found it, finds that were compared, and those that
+ * were wrong, which should be none. */
+typedef struct { uint32_t asked, found, checked, wrong; } GeStoreTally;
+void ge_stores(const Ge *, GeStoreTally out[2]);
 /* Copy synchronized guest bytes through any VRAM mirror, wrapping within the
  * mirror. The output must not overlap memory returned by read. Call ge_sync
  * first so rendered pixels are visible; this function does not submit draws. */
