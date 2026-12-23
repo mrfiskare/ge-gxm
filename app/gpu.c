@@ -20,16 +20,19 @@
 #define JOB_GROWTH (JOB_MEMORY - 6*MIB + 2*JOB_READ_PAGE)
 #define HEAP_BYTES (64*MIB)
 #define VDM_RING (32u*SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE)
-#define VERTEX_RING (32u*SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE)
+#define VERTEX_RING (8u*SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE)
 #define FRAGMENT_RING (64u*SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE)
 #define ARENA_BYTES (16*MIB)
+/* What the GPU keeps of a scene's vertices until it draws it, up to 88 bytes
+ * for each: GXM's default. With less it draws large scenes in several parts. */
+#define PARAMETER_BYTES (16*MIB)
 /* Textures kept between draws, which the suite is to cover as well. */
 #define TEXTURE_BYTES (8*MIB)
 /* Pixels read back, and the small blocks. */
 #define OTHER_BYTES (16*MIB)
 /* Video memory for the buffers a list draws into. */
 #define BUFFER_BYTES (64*MIB)
-_Static_assert(HEAP_BYTES + VDM_RING + VERTEX_RING + FRAGMENT_RING + ARENA_BYTES + TEXTURE_BYTES + OTHER_BYTES + JOB_GROWTH <= USER_BUDGET,
+_Static_assert(HEAP_BYTES + VDM_RING + VERTEX_RING + FRAGMENT_RING + ARENA_BYTES + PARAMETER_BYTES + TEXTURE_BYTES + OTHER_BYTES + JOB_GROWTH <= USER_BUDGET,
     "the conformance app does not fit in a console's main memory");
 unsigned int _newlib_heap_size_user = HEAP_BYTES;
 
@@ -107,7 +110,7 @@ static void display_queue(const void *p) {
 #define CALL(expr) do { int e = (expr); if (e) return e; } while (0)
 int gpu_init(void) {
     SceGxmInitializeParams g = {.displayQueueMaxPendingCount=2, .displayQueueCallback=display_queue,
-        .displayQueueCallbackDataSize=sizeof(void *), .parameterBufferSize=4*1024*1024};
+        .displayQueueCallbackDataSize=sizeof(void *), .parameterBufferSize=PARAMETER_BYTES};
     log_memory("at start");
     CALL(sceGxmInitialize(&g)); initialized = 1;
     SceGxmContextParams c = {

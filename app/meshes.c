@@ -1,14 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Meshes that the GPU moves, lights and textures against the same ones as the
  * front end does it: every program of shaders/mesh.cg and every vertex format
- * by turns, with numbers from a fixed seed. */
+ * by turns, with numbers from a fixed seed. In the second half each mesh comes
+ * twice: first with flat shading, which only the front end does, and then only
+ * where its depth is the same. */
 #include "gpu.h"
 #include "meshes.h"
 #include <math.h>
 #include <string.h>
 
 enum { BASE = 0x08000000, LIST = 0, VERTICES = 0x8000, INDICES = 0x20000, TEXELS = 0x28000, BYTES = 0x30000,
-    WIDTH = 480, HEIGHT = 272, MOST = 72 };
+    WIDTH = 480, HEIGHT = 272, KINDS = 72, MOST = 2*KINDS };
 static union { uint32_t words[BYTES/4]; uint8_t bytes[BYTES]; } memory;
 static uint32_t drawn[4*WIDTH*HEIGHT];
 static uint32_t at, seed;
@@ -40,7 +42,8 @@ static uint8_t *part(uint8_t *p, unsigned format, const float *values, unsigned 
 }
 static unsigned up(unsigned n, unsigned size) { return size ? (n + size - 1)/size*size : n; }
 
-static void scene(unsigned n) {
+static void scene(unsigned number_of) {
+    const unsigned n = number_of % KINDS, twice = number_of / KINDS;
     static const unsigned size[] = {0, 1, 2, 4};
     unsigned lights = n % 3, texgen = n/3 % 3, weights = n/9 % 3 == 0 ? 0 : n/9 % 3 == 1 ? 1 + below(4) : 5 + below(4);
     seed = (n + 1)*2654435761u;
@@ -121,8 +124,13 @@ static void scene(unsigned n) {
                 if (index == 1) order[count] = (uint8_t)name; else memcpy(order + 2*count, &name, 2);
             }
         }
-        cmd(0x10, 8 << 16); cmd(1, VERTICES + k*0x4000); if (index) cmd(2, INDICES + k*0x1000);
-        cmd(4, 3 << 16 | (index ? count : 63));
+        cmd(0x10, 8 << 16);
+        for (unsigned again = 0; again <= twice; ++again) {
+            /* The addresses move on with every draw. */
+            cmd(1, VERTICES + k*0x4000); if (index) cmd(2, INDICES + k*0x1000);
+            if (twice) { cmd(0x50, again); cmd(0xde, again ? 2 : 6); }
+            cmd(4, 3 << 16 | (index ? count : 63));
+        }
     }
     cmd(0x0f, 0); cmd(0x0c, 0);
 }
@@ -158,7 +166,7 @@ unsigned check_meshes(Ge *ge, uint8_t *vram, void (*record)(const char *, ...)) 
         gpu_quick(-1);
         /* A pixel here and there on an edge or a texel's seam may go either
          * way. */
-        int bad = rc || meshes != 3 || 8*wide > lit || !lit;
+        int bad = rc || meshes < 3 || 8*wide > lit || !lit;
         failed += bad;
         record("MESH %u scale=%u rc=%d meshes=%u drawn=%u different=%u wide=%u most=%u%s\n", n, scale, rc, meshes, lit, different, wide, most, bad ? " BAD" : "");
     }
