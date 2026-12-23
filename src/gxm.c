@@ -1518,6 +1518,16 @@ static unsigned mesh_attributes(const GeMesh *m, const SceGxmProgram *program, S
     }
     return n;
 }
+/* Gives up every program for meshes, none of which may be in use by the GPU,
+ * nor the context. */
+static int mesh_forget(GeGxm *g) {
+    int rc = end(g);
+    if (rc) return rc;
+    for (unsigned i = 0; i < g->mesh.count; ++i) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->mesh.vs[i]);
+    memset(g->mesh.keys, 0, sizeof g->mesh.keys);
+    g->mesh.count = g->mesh.last = 0;
+    return 0;
+}
 /* Finds or makes the vertex program for a mesh, `mesh.vs[*at]`. */
 static int mesh_program(GeGxm *g, const GeMesh *m, unsigned *at) {
     unsigned variant = 9*m->lights + 3*(m->bones/4) + m->texgen;
@@ -1528,12 +1538,8 @@ static int mesh_program(GeGxm *g, const GeMesh *m, unsigned *at) {
     if (g->mesh.keys[g->mesh.last] == key) { *at = g->mesh.last; return 0; }
     for (unsigned i = 0; i < g->mesh.count; ++i) if (g->mesh.keys[i] == key) { *at = g->mesh.last = i; return 0; }
     if (g->mesh.count == MESH_FORMATS) {
-        /* None of them may be in use by the GPU, nor the context. */
-        int rc = end(g);
+        int rc = mesh_forget(g);
         if (rc) return rc;
-        for (unsigned i = 0; i < g->mesh.count; ++i) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->mesh.vs[i]);
-        memset(g->mesh.keys, 0, sizeof g->mesh.keys);
-        g->mesh.count = 0;
     }
     const SceGxmProgram *program = (const SceGxmProgram *)mesh_programs[variant];
     int rc = 0;
@@ -1545,10 +1551,18 @@ static int mesh_program(GeGxm *g, const GeMesh *m, unsigned *at) {
         g->mesh.wvp[variant] = wvp;
     }
     SceGxmVertexAttribute attributes[6];
-    unsigned n = mesh_attributes(m, program, attributes), i = g->mesh.count;
+    unsigned n = mesh_attributes(m, program, attributes);
     SceGxmVertexStream stream = {.stride = m->stride, .indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
-    rc = sceGxmShaderPatcherCreateVertexProgram(g->patch, g->mesh.ids[variant], attributes, n, &stream, 1, &g->mesh.vs[i]);
+    SceGxmVertexProgram *made = NULL;
+    rc = sceGxmShaderPatcherCreateVertexProgram(g->patch, g->mesh.ids[variant], attributes, n, &stream, 1, &made);
+    if (rc && g->mesh.count) {
+        /* The patcher has no room for one more (0x805b0023 on a Vita). */
+        rc = mesh_forget(g);
+        if (!rc) rc = sceGxmShaderPatcherCreateVertexProgram(g->patch, g->mesh.ids[variant], attributes, n, &stream, 1, &made);
+    }
     if (rc) return rc;
+    unsigned i = g->mesh.count;
+    g->mesh.vs[i] = made;
     g->mesh.keys[i] = key;
     *at = g->mesh.last = i;
     ++g->mesh.count;

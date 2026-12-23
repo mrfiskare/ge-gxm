@@ -135,7 +135,7 @@ int gpu_init(void) {
         if (memory_error) return memory_error;
     }
     SceGxmShaderPatcherParams pp = {.hostAllocCallback=patch_alloc, .hostFreeCallback=patch_free,
-        .bufferMemSize=64*1024, .vertexUsseMemSize=64*1024, .fragmentUsseMemSize=256*1024};
+        .bufferMemSize=256*1024, .vertexUsseMemSize=1024*1024, .fragmentUsseMemSize=256*1024};
     pp.bufferMem = alloc("ge-patch", pp.bufferMemSize, 0, NULL);
     pp.vertexUsseMem = alloc("ge-vusse", pp.vertexUsseMemSize, 1, &pp.vertexUsseOffset);
     pp.fragmentUsseMem = alloc("ge-fusse", pp.fragmentUsseMemSize, 2, &pp.fragmentUsseOffset);
