@@ -46,6 +46,9 @@ typedef struct {
      * (GeBuffers.mesh_held) need not be there: `vertices` and the indices may
      * be NULL then, but `bytes` and the number of indices are the same. */
     uint32_t serial;
+    /* Of a mesh whose vertices are NULL: which of the indices it is held with
+     * the draw begins at. Else 0. */
+    uint32_t first;
 } GeMesh;
 typedef struct {
     uint32_t clear, depth_test, depth_func, depth_write, color_write, blend;
@@ -194,6 +197,10 @@ typedef struct {
     /* May be NULL. Nonzero if the backend holds the mesh with this serial
      * number, for the draw that comes next at the least. */
     int (*mesh_held)(void *, uint32_t serial);
+    /* NULL if that is. Has the backend keep a mesh with a serial number before
+     * any draw: `bytes` of vertices and all of its indices. Nonzero
+     * if it now holds it, as mesh_held says it. */
+    int (*mesh_keep)(void *, uint32_t serial, const uint8_t *vertices, uint32_t bytes, const uint16_t *indices, uint32_t index_count);
 } GeBuffers;
 int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
 /* Call before anything but the list touches video memory: the CPU, or a
@@ -240,8 +247,8 @@ int ge_vram_read(const Ge *, uint32_t address, uint8_t *dest, uint32_t bytes, Ge
  * own, GE_LAYOUT, and refuses to start if one differs. */
 #define GE_LAYOUTS 7
 void ge_layout(uint32_t out[GE_LAYOUTS]);
-#define GE_LAYOUT {sizeof(GeVertex), sizeof(GeRaster), offsetof(GeRaster, mesh), sizeof(GeMesh), offsetof(GeMesh, serial), \
-    sizeof(GeBuffers), offsetof(GeBuffers, mesh_held)}
+#define GE_LAYOUT {sizeof(GeVertex), sizeof(GeRaster), offsetof(GeRaster, mesh), sizeof(GeMesh), offsetof(GeMesh, first), \
+    sizeof(GeBuffers), offsetof(GeBuffers, mesh_keep)}
 /* Only in a build with the Cargo feature "profile": where ge_run_buffers spends
  * its time. With a clock, in any unit, each part's own time is added up,
  * without that of the parts it calls. Call `frame` after each frame that is

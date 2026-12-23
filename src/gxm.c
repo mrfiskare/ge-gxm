@@ -1419,6 +1419,7 @@ static int mesh_held(void *p, uint32_t serial) {
     GeGxm *g = ((Submission *)p)->g;
     return g->meshes.room && ge_room_find(g->meshes.room, serial) != NULL;
 }
+static int mesh_keep(void *p, uint32_t serial, const uint8_t *vertices, uint32_t bytes, const uint16_t *indices, uint32_t index_count);
 static int room_aside(void *p, const GeSurface *of) {
     GeGxm *g = ((Submission *)p)->g;
     const Color *c = &g->surfaces.shade;
@@ -1438,8 +1439,8 @@ static int forget_depth(void *p, const GeSurface *of) {
     if (!rc) rc = split(g);
     return rc ? rc : surfaces_forget_depth(&g->surfaces, of);
 }
-static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL, room_aside, forget_depth, 1, mesh_held};
-static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held, room_aside, forget_depth, 1, mesh_held};
+static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL, room_aside, forget_depth, 1, mesh_held, mesh_keep};
+static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held, room_aside, forget_depth, 1, mesh_held, mesh_keep};
 static const GeBuffers *calls(const GeGxm *g) { return g->kept.memory ? &keeping_calls : &buffer_calls; }
 
 /* Whether the region clip alone makes the scissor: it leaves whole tiles of 32
@@ -2381,7 +2382,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     const void *order = g->arena, *stream = start;
     if (held_mesh) {
         stream = g->meshes.memory + held_mesh->at;
-        order = (const uint8_t *)stream + ((mesh->bytes + 15u) & ~15u);
+        order = (const uint8_t *)stream + ((mesh->bytes + 15u) & ~15u) + mesh->first*2u;
     } else memcpy(start, mesh ? (const void *)mesh->vertices : vertices, bytes);
     if (indices && !held_mesh) {
         order = (uint8_t *)start + indices_at;
@@ -2758,18 +2759,21 @@ static int drain(GeGxm *g) {
  * there yet: NULL if it has to go the way of every other. Only what no draw of
  * this frame or the last one has used makes room, so none that waits is
  * touched. */
-static GeHeld *keep_mesh(GeGxm *g, const GeMesh *m, const uint16_t *indices, uint32_t index_count) {
-    if (!m || !m->serial || !g->meshes.room) return NULL;
-    GeHeld *held = ge_room_find(g->meshes.room, m->serial);
-    if (held) { ++g->meshes.again; return held; }
-    uint32_t vertices = (m->bytes + 15u) & ~15u, size = vertices + index_count*2u;
-    if (!m->vertices || !indices || size > g->meshes.bytes/8
-        || ge_room_take(g->meshes.room, m->serial, size, __atomic_load_n(g->completion, __ATOMIC_ACQUIRE), &held)) return NULL;
+static GeHeld *keep_mesh(GeGxm *g, uint32_t serial, const uint8_t *vertices, uint32_t bytes, const uint16_t *indices, uint32_t index_count) {
+    if (!serial || !g->meshes.room) return NULL;
+    GeHeld *held = ge_room_find(g->meshes.room, serial);
+    if (held) return held;
+    uint32_t indices_at = (bytes + 15u) & ~15u, size = indices_at + index_count*2u;
+    if (!vertices || !indices || size > g->meshes.bytes/8
+        || ge_room_take(g->meshes.room, serial, size, __atomic_load_n(g->completion, __ATOMIC_ACQUIRE), &held)) return NULL;
     uint8_t *to = g->meshes.memory + held->at;
-    memcpy(to, m->vertices, m->bytes);
-    memcpy(to + vertices, indices, index_count*2u);
+    memcpy(to, vertices, bytes);
+    memcpy(to + indices_at, indices, index_count*2u);
     g->meshes.put += size;
     return held;
+}
+static int mesh_keep(void *p, uint32_t serial, const uint8_t *vertices, uint32_t bytes, const uint16_t *indices, uint32_t index_count) {
+    return keep_mesh(((Submission *)p)->g, serial, vertices, bytes, indices, index_count) != NULL;
 }
 static int queued_draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
     GeGxm *g = ((Submission *)p)->g;
@@ -2788,8 +2792,10 @@ static int queued_draw(void *p, const GeVertex *vertices, uint32_t count, const 
         m = &named;
     }
 #endif
-    GeHeld *held_mesh = keep_mesh(g, m, indices, index_count);
+    uint32_t put = g->meshes.put;
+    GeHeld *held_mesh = m ? keep_mesh(g, m->serial, m->vertices, m->bytes, indices, index_count) : NULL;
     if (m && !held_mesh && (!m->vertices || !indices)) return -5;
+    g->meshes.again += held_mesh && g->meshes.put == put;
     uint32_t vertex_bytes = count*sizeof *vertices, index_bytes = indices && !held_mesh ? (index_count*2u + 15u) & ~15u : 0;
     uint32_t uniform_bytes = m ? m->vectors*16u : 0, mesh_bytes = m && !held_mesh ? (m->bytes + 15u) & ~15u : 0;
     uint32_t bytes = (sizeof(Queued) + vertex_bytes + index_bytes + uniform_bytes + mesh_bytes + 15u) & ~15u;

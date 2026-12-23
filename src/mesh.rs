@@ -21,6 +21,8 @@ pub struct Mesh {
     pub uniforms: *const [f32; 4], pub vectors: u32,
     /// Names the vertices and the triangles, 0 for nothing.
     pub serial: u32,
+    /// Of a mesh the backend holds: which corner to begin with.
+    pub first: u32,
 }
 impl Mesh {
     /// Whether each of these vertices has an opaque colour of its own.
@@ -79,11 +81,15 @@ impl Piece {
 /// being number `low` of its PRIM, and where its indices start. One with no
 /// vertices could not be read here.
 #[derive(Clone, Copy)]
-pub struct Part { pub piece: Piece, pub triangles: u32, pub first: u32, pub vertices: u32, pub indices: u32, pub low: u32, pub bounds: Bounds, pub verdict: Verdict }
+pub struct Part { pub piece: Piece, pub triangles: u32, pub first: u32, pub vertices: u32, pub indices: u32, pub low: u32,
+    /// Around its vertices as they are, and as the bones move them.
+    pub local: Bounds, pub bounds: Bounds,
+    /// Those bones, a bit each.
+    pub bones: u8, pub verdict: Verdict }
 
 impl Part {
     pub const MOST: usize = 384;
-    pub const NONE: Self = Self { piece: Piece::NONE, triangles: 0, first: 0, vertices: 0, indices: 0, low: 0, bounds: Bounds::EMPTY, verdict: Verdict::Unsure };
+    pub const NONE: Self = Self { piece: Piece::NONE, triangles: 0, first: 0, vertices: 0, indices: 0, low: 0, local: Bounds::EMPTY, bounds: Bounds::EMPTY, bones: 0, verdict: Verdict::Unsure };
 }
 
 /// The smallest box around some positions; empty with `low` above `high`.
@@ -377,7 +383,7 @@ pub fn describe(ge: &GeState, f: VertexFormat, layout: &VertexLayout, s: &Setup,
         position: layout.position_offset, texcoord: layout.texcoord_offset.unwrap_or(NOWHERE), color: layout.color_offset.unwrap_or(NOWHERE),
         normal: layout.normal_offset.unwrap_or(NOWHERE), weights: if weights != 0 { 0 } else { NOWHERE },
         lights, bones: match weights { 0 => 0, 1..=4 => 4, _ => 8 }, texgen: s.texgen, cull: s.cull,
-        uniforms: out.as_ptr(), vectors: vectors as u32, serial: 0 }
+        uniforms: out.as_ptr(), vectors: vectors as u32, serial: 0, first: 0 }
 }
 
 /// The corners of the pixels a mesh covers, for all that asks where a draw is.

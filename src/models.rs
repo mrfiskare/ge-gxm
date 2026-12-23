@@ -79,15 +79,54 @@ fn made(vertices: &[u8], triangles: &[u16]) -> u64 {
     triangles.iter().fold(sum, |sum, &corner| step(sum, corner.into()))
 }
 
+/// Some of a model's triangles, in their order, and the box around them.
+#[derive(Clone, Copy)]
+pub(crate) struct Section {
+    pub bounds: Bounds,
+    /// The bones that move them, a bit each.
+    pub bones: u8,
+    /// Where the first is: in which PRIM, and which triangle of that.
+    pub piece: u16, pub triangle: u16,
+    /// Which corner of the model's is its first one, and how many there are.
+    pub first: u16, pub corners: u16,
+}
+/// The sections of a model that was partly outside. Only those that are cut
+/// have to be read then.
+#[derive(Clone, Copy)]
+pub(crate) struct Split { serial: u32, used: u32, count: usize, all: [Section; Self::MOST] }
+impl Split {
+    pub const MOST: usize = 16;
+    pub fn new(serial: u32) -> Self {
+        Self { serial, used: 0, count: 0, all: [Section { bounds: Bounds::EMPTY, bones: 0, piece: 0, triangle: 0, first: 0, corners: 0 }; Self::MOST] }
+    }
+    pub fn sections(&self) -> &[Section] { &self.all[..self.count] }
+    /// Adds a part to the last section, or as a new one once that has `full`
+    /// corners.
+    pub fn add(&mut self, part: Section, full: u32) {
+        if let Some(last) = self.count.checked_sub(1) {
+            let last = &mut self.all[last];
+            if u32::from(last.corners) < full || self.count == Self::MOST {
+                last.corners += part.corners;
+                last.bounds = last.bounds.join(&part.bounds);
+                last.bones |= part.bones;
+                return
+            }
+        }
+        self.all[self.count] = part;
+        self.count += 1;
+    }
+}
+/// Few models are partly outside at a time.
+const SPLITS: usize = 96;
 /// A frame of a large scene has several hundred, each with one of four places.
 const COUNT: usize = 1024;
 const WAYS: usize = 4;
 /// None until there is one to keep, or without the memory.
-pub(crate) struct Models { all: *mut Model,
+pub(crate) struct Models { all: *mut Model, splits: *mut Split,
     /// A part of each one's name, 0 for none.
     short: [u16; COUNT], tick: u32, pub now: u32, pub tally: Tally }
 impl Models {
-    pub const fn new() -> Self { Self { all: core::ptr::null_mut(), short: [0; COUNT], tick: 0, now: 1, tally: Tally::NONE } }
+    pub const fn new() -> Self { Self { all: core::ptr::null_mut(), splits: core::ptr::null_mut(), short: [0; COUNT], tick: 0, now: 1, tally: Tally::NONE } }
     /// Memory may hold something else from here on.
     pub fn changed(&mut self) { self.now = self.now.wrapping_add(1); }
     pub fn clear(&mut self) { self.short = [0; COUNT]; }
@@ -159,6 +198,24 @@ impl Models {
         unsafe { self.all.add(at).write(model); }
         self.short[at] = short;
     }
+    /// The sections of the model with this serial number.
+    pub fn split(&mut self, serial: u32) -> Option<Split> {
+        if self.splits.is_null() { return None }
+        let split = unsafe { core::slice::from_raw_parts_mut(self.splits, SPLITS) }.iter_mut().find(|split| split.serial == serial)?;
+        split.used = self.tick;
+        Some(*split)
+    }
+    /// Keeps one, in place of the one unused for longest.
+    pub fn keep_split(&mut self, split: Split) {
+        if self.splits.is_null() {
+            self.splits = unsafe { malloc(SPLITS*core::mem::size_of::<Split>()) }.cast();
+            if self.splits.is_null() { return }
+            for at in 0..SPLITS { unsafe { self.splits.add(at).write(Split::new(0)); } }
+        }
+        let splits = unsafe { core::slice::from_raw_parts_mut(self.splits, SPLITS) };
+        let tick = self.tick;
+        if let Some(at) = splits.iter_mut().max_by_key(|split| if split.serial == 0 { u32::MAX } else { tick.wrapping_sub(split.used) }) { *at = Split { used: tick, ..split }; }
+    }
     /// Compares a model that was found with what its PRIMs come to now. False
     /// if it was another.
     pub fn check(&mut self, model: &Model, bounds: Bounds, weights: Option<([f32; 8], [f32; 2])>, vertices: &[u8], triangles: &[u16], opaque: bool) -> bool {
@@ -166,4 +223,4 @@ impl Models {
             && model.made.is_none_or(|was| was == made(vertices, triangles)))
     }
 }
-impl Drop for Models { fn drop(&mut self) { unsafe { free(self.all.cast()); } } }
+impl Drop for Models { fn drop(&mut self) { unsafe { free(self.all.cast()); free(self.splits.cast()); } } }

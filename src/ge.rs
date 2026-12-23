@@ -730,17 +730,19 @@ fn put_in_order(order: &mut [u16], owners: &mut [u16], named: &mut usize, at: co
 struct Whole<'a> { vertices: &'a [u8], triangles: &'a [u16], at: [f32; 4],
     /// What the backend is to call them, or has them by already; then there
     /// are none here.
-    model: Option<&'a models::Model> }
+    model: Option<&'a models::Model>,
+    /// Of a model the backend has: the first corner to draw, and how many.
+    run: Option<(u32, u32)> }
 impl Whole<'_> {
     /// Where the corners' names are, and how many.
     fn corners(&self) -> (*const u16, u32) {
-        if self.triangles.is_empty() { (core::ptr::null(), self.model.map_or(0, |model| model.corners)) }
+        if self.triangles.is_empty() { (core::ptr::null(), self.run.map_or(self.model.map_or(0, |model| model.corners), |run| run.1)) }
         else { (self.triangles.as_ptr(), self.triangles.len() as u32) }
     }
     fn name(&self, mesh: &mut mesh::Mesh) {
         let Some(model) = self.model else { return };
         (mesh.serial, mesh.bytes) = (model.serial, model.size);
-        if self.triangles.is_empty() { mesh.vertices = core::ptr::null(); }
+        if self.triangles.is_empty() { (mesh.vertices, mesh.first) = (core::ptr::null(), self.run.map_or(0, |run| run.0)); }
     }
     fn opaque_colors(&self, ge: &GeState) -> bool {
         match self.model { Some(model) => model.opaque, None => mesh::Mesh::opaque_colors(ge.vertex_format(), ge.vertex_layout(), self.vertices) }
@@ -765,6 +767,7 @@ impl Packing {
             || self.indices + part.count*index_size + 4 > Self::INDICES
     }
 }
+fn index_bytes(f: nativeres_core::vertex::VertexFormat) -> u32 { match f.index_format() { IndexFormat::None => 0, IndexFormat::U8 => 1, IndexFormat::U16 => 2, IndexFormat::U32 => 4 } }
 /// The vertex that place `i` of an index list names.
 #[inline(always)]
 fn named(indices: &[u8], size: u32, i: u32) -> u32 {
@@ -2033,7 +2036,6 @@ impl Visitor<'_> {
             [ge.used(0x4c) as f32/16.0, ge.used(0x4d) as f32/16.0], clip,
             mesh::depths(ge.used(0xd6).min(65535), ge.used(0xd7).min(65535), clip),
             [f32::from(left), f32::from(top), f32::from(right) + 1.0, f32::from(bottom) + 1.0], tall);
-        let (stride, index_size) = (ge.vertex_layout().size, match f.index_format() { IndexFormat::None => 0, IndexFormat::U8 => 1, IndexFormat::U16 => 2, IndexFormat::U32 => 4 });
         let mut known = None;
         let (mut key, mut checking) = (None, false);
         if let Some(held) = self.host.buffers.and_then(|b| b.mesh_held).filter(|_| self.names && !f.is_through() && self.scratch.models.tally.trusted()) {
@@ -2048,7 +2050,14 @@ impl Visitor<'_> {
                 let bounds = match &model.weights { Some(weights) => model.bounds.skinned(&ge.matrices.bones, weights), None => Some(model.bounds) };
                 let whole = match bounds.map_or(Unsure, |bounds| view.verdict(&bounds)) {
                     Outside => Some(None),
-                    Inside(at) if held(self.user, model.serial) != 0 => Some(Some(Whole { vertices: &[], triangles: &[], at, model: Some(model) })),
+                    Unsure => match self.scratch.models.split(model.serial) {
+                        Some(split) if held(self.user, model.serial) != 0 => {
+                            self.draw_split(model, &split, count, &view, ge, mem)?;
+                            Some(None)
+                        }
+                        _ => None,
+                    },
+                    Inside(at) if held(self.user, model.serial) != 0 => Some(Some(Whole { vertices: &[], triangles: &[], at, model: Some(model), run: None })),
                     _ => None,
                 };
                 if let Some(whole) = whole {
@@ -2057,12 +2066,21 @@ impl Visitor<'_> {
                 }
             }
         }
+        self.read_pieces((0, 0), (count, 0), &view, key, checking, known, ge, mem)?;
+        self.carry(count, ge, mem)
+    }
+    /// Reads the PRIMs from one triangle up to another and draws them. `known`
+    /// is what they are all together, and `key` its name.
+    fn read_pieces(&mut self, start: (usize, u32), end: (usize, u32), view: &mesh::View, key: Option<[u32; 5]>, checking: bool, mut known: Option<models::Model>,
+        ge: &mut GeState, mem: &mut impl PspMemory) -> Result<(), i32> {
+        let f = ge.vertex_format();
+        let (stride, index_size) = (ge.vertex_layout().size, index_bytes(f));
         // (The piece under way, and the triangle of it to go on from.)
-        let (mut i, mut from) = (0, 0);
-        while i < count {
-            let (mut n, all) = (0, i == 0);
+        let (mut i, mut from) = start;
+        while (i, from) < end {
+            let (mut n, all) = (0, (i, from) == (0, 0));
             let mut packing = Packing { indices: 0, triangles: 0, start: 0, end: 0, at: 0, first: 0, noted: 0, sources: models::Sources::NONE };
-            while i < count && n < self.scratch.parts.len() {
+            while (i, from) < end && n < self.scratch.parts.len() {
                 let piece = self.scratch.pieces[i];
                 let (part, triangles) = piece.part(from, index_size, stride);
                 if n != 0 && packing.full(&part, triangles, index_size, stride) { break }
@@ -2072,9 +2090,9 @@ impl Visitor<'_> {
                 if from >= piece.triangles() { (i, from) = (i + 1, 0); }
             }
             self.close(n, &mut packing, stride)?;
-            let around = if f.is_through() { None } else { self.judge(n, &view, ge, stride as usize) };
+            let around = if f.is_through() { None } else { self.judge(n, view, ge, stride as usize) };
             // Only one that is read in one go.
-            if !(all && i == count) { known = None; }
+            if !(all && (i, from) == end) { known = None; }
             else if let (Some(key), Some((bounds, weights))) = (key.filter(|_| checking || known.is_none()), around) {
                 let triangles = if checking || self.scratch.models.stays(&key) { self.triangles(0..n, 0, index_size, |_| true)? } else { &[] };
                 let vertices = &self.scratch.packed.room(Packing::ROOM).ok_or(-6)?[..(packing.at*stride) as usize];
@@ -2087,9 +2105,68 @@ impl Visitor<'_> {
                     }
                 }
             }
+            if let Some(model) = &known { self.split(n, model, &packing, stride as usize, index_size)?; }
             self.emit(n, ge, mem, index_size, known.as_ref())?;
         }
-        self.carry(count, ge, mem)
+        Ok(())
+    }
+    /// Has the backend keep a model that is partly outside, and notes where its
+    /// sections are for the next time.
+    fn split(&mut self, n: usize, model: &models::Model, packing: &Packing, stride: usize, index_size: u32) -> Result<(), i32> {
+        let Some(keep) = self.host.buffers.and_then(|b| b.mesh_keep) else { return Ok(()) };
+        let parts = &self.scratch.parts[..n];
+        // (Those of a model that was judged as one have no boxes of their own.)
+        if n < 2 || parts.iter().any(|part| part.vertices == 0 || part.local == mesh::Bounds::EMPTY) { return Ok(()) }
+        let vertices = &self.scratch.packed.room(Packing::ROOM).ok_or(-6)?[..packing.at as usize*stride];
+        if self.scratch.models.split(model.serial).is_none() {
+            let mut split = models::Split::new(model.serial);
+            let full = model.corners.div_ceil(models::Split::MOST as u32);
+            let (mut piece, mut triangle, mut first) = (0, 0, 0);
+            for part in parts {
+                let corners = 3*part.triangles;
+                split.add(models::Section { bounds: part.local, bones: part.bones, piece: piece as u16, triangle: triangle as u16, first: first as u16, corners: corners as u16 }, full);
+                (first, triangle) = (first + corners, triangle + part.triangles);
+                if triangle >= self.scratch.pieces[piece].triangles() { (piece, triangle) = (piece + 1, 0); }
+            }
+            self.scratch.models.keep_split(split);
+        }
+        let triangles = self.triangles(0..n, 0, index_size, |_| true)?;
+        keep(self.user, model.serial, vertices.as_ptr(), vertices.len() as u32, triangles.as_ptr(), triangles.len() as u32);
+        Ok(())
+    }
+    /// Draws a model the backend has by its sections, of which only those that
+    /// may be cut are read.
+    fn draw_split(&mut self, model: &models::Model, split: &models::Split, count: usize, view: &mesh::View, ge: &mut GeState, mem: &mut impl PspMemory) -> Result<(), i32> {
+        use mesh::Verdict::{self, Inside, Outside, Unsure};
+        let sections = split.sections();
+        let mut verdicts = [Unsure; models::Split::MOST];
+        for (verdict, section) in verdicts.iter_mut().zip(sections) {
+            let bounds = match model.weights { Some((most, sum)) => section.bounds.skinned(&ge.matrices.bones, &(core::array::from_fn(|i| if section.bones >> i & 1 != 0 { most[i] } else { 0.0 }), sum)), None => Some(section.bounds) };
+            if let Some(bounds) = bounds { *verdict = view.verdict(&bounds); }
+        }
+        let mut from = 0;
+        while from < sections.len() {
+            let alike = |verdict: &Verdict| core::mem::discriminant(verdict) == core::mem::discriminant(&verdicts[from]);
+            let to = from + verdicts[from..sections.len()].iter().take_while(|verdict| alike(verdict)).count();
+            let start = &sections[from];
+            match verdicts[from] {
+                Outside => (),
+                Unsure => {
+                    let end = sections.get(to).map_or((count, 0), |next| (next.piece.into(), next.triangle.into()));
+                    self.read_pieces((start.piece.into(), start.triangle.into()), end, view, None, false, None, ge, mem)?;
+                }
+                Inside(_) => {
+                    let mut at = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                    for verdict in &verdicts[from..to] {
+                        if let Inside(one) = verdict { at = [at[0].min(one[0]), at[1].min(one[1]), at[2].max(one[2]), at[3].max(one[3])]; }
+                    }
+                    let corners = sections[from..to].iter().map(|section| u32::from(section.corners)).sum();
+                    self.draw_whole(&Whole { vertices: &[], triangles: &[], at, model: Some(model), run: Some((start.first.into(), corners)) }, ge, mem)?;
+                }
+            }
+            from = to;
+        }
+        Ok(())
     }
     /// The digest of bytes in plain memory, `None` if some can't be read.
     fn digest_of(sources: &[(u32,u32)], ranges: &mut kept::Ranges, host: &Host) -> Option<kept::Digest> {
@@ -2218,7 +2295,12 @@ impl Visitor<'_> {
             }
         }
         for part in parts.iter_mut().filter(|part| part.vertices != 0) {
-            match moved(around(part.first, part.vertices)) { Some(b) => part.bounds = b, None => part.vertices = 0 }
+            let own = around(part.first, part.vertices);
+            match (own, moved(own)) { (Some((local, weights)), Some(moved)) => {
+                    (part.local, part.bounds) = (local, moved);
+                    part.bones = weights.map_or(0, |(most, _)| most.iter().enumerate().fold(0, |bones, (i, &weight)| bones | u8::from(weight != 0.0) << i));
+                }
+                _ => part.vertices = 0 }
         }
         // Small ones that lie together are asked for at once.
         let mut from = 0;
@@ -2313,7 +2395,7 @@ impl Visitor<'_> {
             let vertices = &self.scratch.packed.room(Packing::ROOM).ok_or(-6)?[first as usize*stride..last as usize*stride];
             // (A part of them, or one with more between them, is another.)
             let model = model.filter(|model| (model.size as usize, model.corners as usize) == (vertices.len(), triangles.len()));
-            self.draw_whole(&Whole { vertices, triangles, at, model }, ge, mem)?;
+            self.draw_whole(&Whole { vertices, triangles, at, model, run: None }, ge, mem)?;
             from += run;
         }
         Ok(())
@@ -5126,8 +5208,8 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
 #[no_mangle]
 pub unsafe extern "C" fn ge_layout(out: *mut [u32; 7]) {
     use core::mem::{offset_of, size_of};
-    *out = [size_of::<Vertex>(), size_of::<Raster>(), offset_of!(Raster, mesh), size_of::<mesh::Mesh>(), offset_of!(mesh::Mesh, serial),
-        size_of::<Buffers>(), offset_of!(Buffers, mesh_held)].map(|n| n as u32);
+    *out = [size_of::<Vertex>(), size_of::<Raster>(), offset_of!(Raster, mesh), size_of::<mesh::Mesh>(), offset_of!(mesh::Mesh, first),
+        size_of::<Buffers>(), offset_of!(Buffers, mesh_keep)].map(|n| n as u32);
 }
 
 #[no_mangle]
@@ -5226,7 +5308,7 @@ mod tests {
         fn run(&mut self, ge: &mut Ge, words: &[u32]) {
             for (i, word) in words.iter().enumerate() { self.ram[4*i..4*i+4].copy_from_slice(&word.to_le_bytes()); }
             let buffers = Buffers { reserve: Self::reserve, store: Self::store, forget: Self::forget, depth: None,
-                texture: if self.held > 0 { Some(Self::held) } else { None }, aside: None, forget_depth: None, recasts: 0, mesh_held: None };
+                texture: if self.held > 0 { Some(Self::held) } else { None }, aside: None, forget_depth: None, recasts: 0, mesh_held: None, mesh_keep: None };
             assert_eq!(unsafe { ge_start(ge, BASE) }, 0);
             assert_eq!(unsafe { ge_run_buffers(ge, 0, 1<<20, Some(Self::read), Some(Self::write), &buffers, Some(Self::draw), (self as *mut Self).cast()) }, 0,
                 "fault {:08x}", ge.fault);
@@ -5465,7 +5547,7 @@ mod tests {
         host.rig.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011c, 0x9c00_0000, 0x9d00_0200, 0xd200_0003,
             0x1600_0000 | region << 10 | 1023, 0xd500_0000 | bottom << 10 | 479, 0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
         let mut ge = Ge::new();
-        let buffers = Buffers { reserve, store, forget, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None };
+        let buffers = Buffers { reserve, store, forget, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None, mesh_keep: None };
         unsafe {
             assert_eq!(ge_start(&mut ge, BASE), 0);
             assert_eq!(ge_run_buffers(&mut ge, 0, 1024, Some(read_h), Some(write_h), &buffers, Some(draw_h), (&mut host as *mut Host).cast()), 0);
@@ -6189,7 +6271,7 @@ mod tests {
             }
             write(unsafe { &raw mut (*p.cast::<Seen>()).0 }.cast(), address, n)
         }
-        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None };
+        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None, mesh_keep: None };
         let mut rig = Rig::new();
         // 64x64 ABGR5551 = 8192 B (fits): draw, draw, TEXFLUSH, draw.
         // Then 128x64 ABGR5551 = 16384 B (exceeds 8 KiB): draw -> 0.
@@ -7156,7 +7238,7 @@ mod tests {
             unsafe { let r = &mut *p.cast::<Replay>(); r.calls[3] += 1; *values = r.blank.as_ptr(); *across = 1024; }
             rows as i32
         }
-        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None };
+        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None, mesh_keep: None };
         let trace = std::env::var("TRACE").ok().and_then(|t| t.split_once('-').map(|(a,b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((1,0));
         let at = std::env::var("AT").ok().and_then(|t| t.split_once(',').map(|(a,b)| (a.parse().unwrap(), b.parse().unwrap())));
         let Ok(path) = std::env::var("DUMPS") else { return };
@@ -7480,7 +7562,7 @@ mod tests {
                 m.ram[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
             let mut ge = Ge::new();
-            let buffers = Buffers { reserve: reserve_m, store: store_m, forget: forget_m, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None };
+            let buffers = Buffers { reserve: reserve_m, store: store_m, forget: forget_m, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None, mesh_keep: None };
             assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
             let user = (&mut m as *mut MirrorRig).cast();
             assert_eq!(unsafe { ge_run_buffers(&mut ge, 0, 100, Some(read_m), Some(write_m), &buffers, Some(draw_m), user) }, 0);
@@ -7549,7 +7631,7 @@ mod tests {
                 c.ram[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
             let mut ge = Ge::new();
-            let buffers = Buffers { reserve: reserve_c, store: store_c, forget: forget_c, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None };
+            let buffers = Buffers { reserve: reserve_c, store: store_c, forget: forget_c, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None, mesh_keep: None };
             assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
             let user = (&mut c as *mut Cap).cast();
             assert_eq!(unsafe { ge_run_buffers(&mut ge, 0, 100, Some(read_c), None, &buffers, Some(draw_c), user) }, 0);
