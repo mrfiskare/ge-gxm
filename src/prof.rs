@@ -7,8 +7,10 @@
 /// The order is that of `GE_PROFILE_*` in ge.h.
 #[derive(Clone, Copy)]
 #[repr(u32)]
-pub(crate) enum Section { Outside, Walk, Join, Gather, Copy, Judge, Triangles, State, Describe, Texture, Memory, Vertices, Backend, Counting }
-pub(crate) const SECTIONS: usize = 14;
+pub(crate) enum Section { Outside, Walk, Join, Gather, Copy, Judge, Triangles, State, Describe, Texture, Memory, Vertices, Backend, Counting,
+    /// Room for a copy of a buffer that is drawn from itself.
+    Aside }
+pub(crate) const SECTIONS: usize = 15;
 #[derive(Clone, Copy)]
 #[repr(u32)]
 pub(crate) enum Count {

@@ -2830,6 +2830,7 @@ impl Visitor<'_> {
                         raster.apart = own as u32;
                         if own && !beside(v.iter(), (tw,th), [column,row,column+w,row+h], &reach) {
                             raster.apart = 0;
+                            let _in = section(Section::Aside);
                             vram.reserve_aside(&host, into)?;
                         }
                         let bpp = if buffer.format == 3 { 4u32 } else { 2 };
