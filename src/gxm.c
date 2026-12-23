@@ -1555,6 +1555,15 @@ static int mesh_program(GeGxm *g, const GeMesh *m, unsigned *at) {
     return 0;
 }
 
+/* memcmp for a few whole words, which every draw asks for: the compiler makes
+ * it a handful of vector instructions. */
+static inline int differ(const void *a, const void *b, size_t bytes) {
+    const uint32_t *x = a, *y = b;
+    uint32_t all = 0;
+    for (size_t i = 0; i < bytes/4; ++i) all |= x[i] ^ y[i];
+    return all != 0;
+}
+
 static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
     Submission *s = p;
     GeGxm *g = s->g;
@@ -1591,7 +1600,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         if (rc) return rc;
     }
     /* The scene follows the buffer the draw draws into. */
-    if (!g->open || memcmp(&g->target, &r->target, sizeof g->target)) {
+    if (!g->open || differ(&g->target, &r->target, sizeof g->target)) {
         int rc = begin(g, &r->target);
         if (rc) return rc;
     }
@@ -1930,7 +1939,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     unsigned held = g->state.held;
     unsigned depth_func = r->depth_test ? depth[r->depth_func] : SCE_GXM_DEPTH_FUNC_ALWAYS;
     unsigned depth_write = r->depth_write ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
-    if (!held || memcmp(g->state.scissor, r->scissor, sizeof g->state.scissor)) {
+    if (!held || differ(g->state.scissor, r->scissor, sizeof g->state.scissor)) {
         /* A console clips whole tiles of 32 pixels and the fragment program
          * cuts the rest, so the end is given as its tile's last pixel. Vita3K
          * 4691 leaves out a tile whose first pixel is the end. */
@@ -2113,7 +2122,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         if (rc) return rc;
     }
     if (quick_fragment) {
-        if (!g->state.pixels || memcmp(g->state.quick, quick.uniforms, sizeof quick.uniforms)) {
+        if (!g->state.pixels || differ(g->state.quick, quick.uniforms, sizeof quick.uniforms)) {
             const int16_t *slots = g->quick_slots[quick.program];
             rc = f ? 0 : uniforms(g, fragment, &f);
             if (rc) return rc;
@@ -2168,7 +2177,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
             if (fragment==ANY+1) pixel[23][1]=quick.uniforms[0][1];
             /* A draw that wants exactly the uniforms the last one wanted keeps
              * them: reserving a buffer means filling all of it again. */
-            if (!g->state.pixels || memcmp(g->state.pixel,pixel,sizeof(pixel))) {
+            if (!g->state.pixels || differ(g->state.pixel,pixel,sizeof(pixel))) {
                 int rc=f?0:uniforms(g,fragment,&f);
                 const int16_t *slots=g->pixel_slots[fragment>=ANY ? fragment-ANY+4 : fragment>=10 ? fragment-8 : fragment==9];
                 for (unsigned i=0;i<PIXEL && !rc;i++)

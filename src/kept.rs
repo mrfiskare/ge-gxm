@@ -6,7 +6,7 @@
 //! part of the palette it can reach and a digest of its bytes. The texels are
 //! with the backend, under the decode's serial number.
 // SPDX-License-Identifier: GPL-3.0-or-later
-use core::simd::{cmp::SimdPartialEq, u32x4};
+use core::simd::{cmp::{SimdPartialEq, SimdPartialOrd}, u32x4, Select};
 use super::{free, malloc};
 
 /// Four sums of every fourth word each. No step loses anything, so bytes that
@@ -14,20 +14,42 @@ use super::{free, malloc};
 pub(crate) type Digest = [u32;4];
 pub(crate) const EMPTY: Digest = [0x9e37_79b1,0x85eb_ca77,0xc2b2_ae3d,0x27d4_eb2f];
 #[inline(always)]
-fn mix(sum: u32, word: u32) -> u32 { (sum ^ word).wrapping_mul(0x9e37_79b1).rotate_left(13) }
-pub(crate) fn digest(mut sums: Digest, bytes: &[u8]) -> Digest {
-    let mut blocks = bytes.chunks_exact(16);
-    for block in &mut blocks {
-        for (i, sum) in sums.iter_mut().enumerate() {
-            *sum = mix(*sum, u32::from_le_bytes([block[4*i],block[4*i+1],block[4*i+2],block[4*i+3]]));
-        }
-    }
-    for (i, &byte) in blocks.remainder().iter().enumerate() { sums[i&3] = mix(sums[i&3], byte as u32); }
-    sums
+fn mix(sums: u32x4, words: u32x4) -> u32x4 {
+    let product = (sums ^ words)*u32x4::splat(0x9e37_79b1);
+    product << 13 | product >> 19
 }
-pub(crate) fn digest_words(mut sums: Digest, words: &[u32]) -> Digest {
-    for (i, &word) in words.iter().enumerate() { sums[i&3] = mix(sums[i&3], word); }
-    sums
+pub(crate) fn digest(sums: Digest, bytes: &[u8]) -> Digest {
+    let (blocks, rest) = bytes.as_chunks::<16>();
+    let mut sums = u32x4::from_array(sums);
+    for block in blocks { sums = mix(sums, words(block)); }
+    // Of the last block, byte by byte into the four sums by turns.
+    let mut left = rest;
+    while !left.is_empty() {
+        let n = left.len().min(4);
+        let mut words = [0; 4];
+        for (word, &byte) in words.iter_mut().zip(&left[..n]) { *word = byte as u32; }
+        sums = some(n, mix(sums, u32x4::from_array(words)), sums);
+        left = &left[n..];
+    }
+    sums.to_array()
+}
+pub(crate) fn digest_words(sums: Digest, words: &[u32]) -> Digest {
+    let (blocks, rest) = words.as_chunks::<4>();
+    let mut sums = u32x4::from_array(sums);
+    for block in blocks { sums = mix(sums, u32x4::from_array(*block)); }
+    if !rest.is_empty() {
+        let mut words = [0; 4];
+        words[..rest.len()].copy_from_slice(rest);
+        sums = some(rest.len(), mix(sums, u32x4::from_array(words)), sums);
+    }
+    sums.to_array()
+}
+#[inline(always)]
+fn words(block: &[u8; 16]) -> u32x4 { u32x4::from_array(unsafe { block.as_ptr().cast::<[u32; 4]>().read_unaligned() }) }
+/// The first `n` of the new sums, and the others as they were.
+#[inline(always)]
+fn some(n: usize, new: u32x4, old: u32x4) -> u32x4 {
+    u32x4::from_array([0, 1, 2, 3]).simd_lt(u32x4::splat(n as u32)).select(new, old)
 }
 
 /// Address and length of what each level was read from, and how many.
@@ -129,3 +151,25 @@ impl Kept {
     }
 }
 impl Drop for Kept { fn drop(&mut self) { unsafe { free(self.entries.cast()); } } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_sums_are_of_every_fourth_word() {
+        let mix = |sum: u32, word: u32| (sum ^ word).wrapping_mul(0x9e37_79b1).rotate_left(13);
+        let words: [u32; 23] = core::array::from_fn(|i| (i as u32 + 1).wrapping_mul(0x1234_5677));
+        let bytes: [u8; 92] = core::array::from_fn(|i| words[i/4].to_le_bytes()[i%4]);
+        for n in 0..=23 {
+            let mut want = EMPTY;
+            for (i, &word) in words[..n].iter().enumerate() { want[i&3] = mix(want[i&3], word); }
+            assert_eq!(digest_words(EMPTY, &words[..n]), want);
+        }
+        for n in 0..=92 {
+            let mut want = EMPTY;
+            for (i, &word) in words[..n/16*4].iter().enumerate() { want[i&3] = mix(want[i&3], word); }
+            for (i, &byte) in bytes[n/16*16..n].iter().enumerate() { want[i&3] = mix(want[i&3], byte as u32); }
+            assert_eq!(digest(EMPTY, &bytes[..n]), want);
+        }
+    }
+}
