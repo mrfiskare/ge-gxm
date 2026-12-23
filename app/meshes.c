@@ -139,9 +139,11 @@ unsigned check_meshes(Ge *ge, uint8_t *vram, void (*record)(const char *, ...)) 
     unsigned failed = 0;
     for (unsigned scale = 1; scale <= 2; ++scale) for (unsigned n = 0; n < MOST; ++n) {
         int rc = 0;
-        unsigned different = 0, most = 0, wide = 0, lit = 0, meshes = 0;
+        unsigned different = 0, most = 0, wide = 0, lit = 0, meshes = 0, held = 0;
         scene(n);
-        for (unsigned whole = 0; !rc && whole < 2; ++whole) {
+        /* With room for meshes once more, for those that stayed. (Only once:
+         * Vita3K 4691 crashes after some 830 scenes, whatever they are.) */
+        for (unsigned whole = 0; !rc && whole < (SUITE_MESHES && scale == 1 ? 3 : 2); ++whole) {
             const uint32_t *pixels;
             uint32_t stride;
             gpu_reset(ge);
@@ -150,6 +152,7 @@ unsigned check_meshes(Ge *ge, uint8_t *vram, void (*record)(const char *, ...)) 
             rc = ge_start(ge, BASE);
             if (!rc) rc = gpu_render(ge, scale, guest, guest_write, vram, NULL, &pixels, &stride);
             if (whole) meshes = gpu_meshes();
+            if (whole == 2) held = gpu_meshes_held();
             for (unsigned y = 0; !rc && y < HEIGHT*scale; ++y) for (unsigned x = 0; x < WIDTH*scale; ++x) {
                 uint32_t p = pixels[y*stride + x], *was = &drawn[y*WIDTH*scale + x];
                 if (!whole) { *was = p; lit += (p & 0xffffff) != 0; continue; }
@@ -168,7 +171,7 @@ unsigned check_meshes(Ge *ge, uint8_t *vram, void (*record)(const char *, ...)) 
          * way. */
         int bad = rc || meshes < 3 || 8*wide > lit || !lit;
         failed += bad;
-        record("MESH %u scale=%u rc=%d meshes=%u drawn=%u different=%u wide=%u most=%u%s\n", n, scale, rc, meshes, lit, different, wide, most, bad ? " BAD" : "");
+        record("MESH %u scale=%u rc=%d meshes=%u held=%u drawn=%u different=%u wide=%u most=%u%s\n", n, scale, rc, meshes, held, lit, different, wide, most, bad ? " BAD" : "");
     }
     record("MESHES cases=%u failed=%u\n", 2*MOST, failed);
     return failed;

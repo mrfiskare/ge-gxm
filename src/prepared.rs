@@ -59,8 +59,8 @@ pub(crate) struct Prepared {
     /// Where that asks, and whether the texture's part of it is opaque, and
     /// nothing else has a say.
     pub mixes: Option<(Mixes, bool, bool)>,
-    /// As it went to the backend, but for the mesh and the primitive's number.
-    /// Its pointers are none: each draw puts its own there.
+    /// As it went to the backend, but for the mesh and the primitive's number,
+    /// and without a pointer to anything.
     pub raster: Raster,
 }
 
@@ -119,7 +119,8 @@ impl Prepared {
     pub fn new(key: Digest, ge: &GeState, want: Surface, deep: bool, fixed: Fixed, texture: Option<usize>, mixes: Option<(Mixes, bool, bool)>, raster: &Raster) -> Self {
         let mut registers = [0; ASKED_WORDS];
         for (to, from) in registers.iter_mut().zip(ASKED.into_iter().flatten()) { *to = ge.registers()[from]; }
-        let raster = Raster { texture: core::ptr::null(), palette: core::ptr::null(), mesh: core::ptr::null(), ..*raster };
+        let mut raster = *raster;
+        raster.lent_no_more();
         Self { key, registers, want, deep, fixed, texture, mixes, raster }
     }
 }

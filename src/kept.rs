@@ -6,24 +6,30 @@
 //! part of the palette it can reach and a digest of its bytes. The texels are
 //! with the backend, under the decode's serial number.
 // SPDX-License-Identifier: GPL-3.0-or-later
-use core::simd::{simd_swizzle, cmp::{SimdPartialEq, SimdPartialOrd}, u32x4, Select};
+use core::simd::{cmp::{SimdPartialEq, SimdPartialOrd}, simd_swizzle, u32x4, Select};
 use super::{free, malloc};
 
-/// Four sums, each of every fourth word and of the sum beside it as it was. A
-/// difference in one word reaches all four within four steps, where no single
-/// other word can take it back: two contents have the same digest only by a
-/// chance of one in 2^96 or less.
+/// Four sums, each of which soon depends on every word before. No step loses
+/// anything, so bytes that differ in one word never have the same digest.
 pub(crate) type Digest = [u32;4];
 pub(crate) const EMPTY: Digest = [0x9e37_79b1,0x85eb_ca77,0xc2b2_ae3d,0x27d4_eb2f];
 #[inline(always)]
 fn mix(sums: u32x4, words: u32x4) -> u32x4 {
     let product = (sums ^ words)*u32x4::splat(0x9e37_79b1);
-    (product << 13 | product >> 19) + simd_swizzle!(sums, [1, 2, 3, 0])
+    product << 13 | product >> 19
+}
+/// Has the sums depend on each other between two blocks. In a list of vertices
+/// that all move up a little, it is always the same word of a block that
+/// changes: by itself, its sum would have only 32 bits to tell them apart.
+#[inline(always)]
+fn spread(sums: u32x4) -> u32x4 {
+    let sums = sums.rotate_elements_left::<1>();
+    sums + simd_swizzle!(sums, u32x4::splat(0), [4, 0, 4, 2])
 }
 pub(crate) fn digest(sums: Digest, bytes: &[u8]) -> Digest {
     let (blocks, rest) = bytes.as_chunks::<16>();
     let mut sums = u32x4::from_array(sums);
-    for block in blocks { sums = mix(sums, words(block)); }
+    for block in blocks { sums = mix(spread(sums), words(block)); }
     // Of the last block, byte by byte into the four sums by turns.
     let mut left = rest;
     while !left.is_empty() {
@@ -38,7 +44,7 @@ pub(crate) fn digest(sums: Digest, bytes: &[u8]) -> Digest {
 pub(crate) fn digest_words(sums: Digest, words: &[u32]) -> Digest {
     let (blocks, rest) = words.as_chunks::<4>();
     let mut sums = u32x4::from_array(sums);
-    for block in blocks { sums = mix(sums, u32x4::from_array(*block)); }
+    for block in blocks { sums = mix(spread(sums), u32x4::from_array(*block)); }
     if !rest.is_empty() {
         let mut words = [0; 4];
         words[..rest.len()].copy_from_slice(rest);
@@ -168,22 +174,43 @@ impl Drop for Kept { fn drop(&mut self) { unsafe { free(self.entries.cast()); } 
 mod tests {
     use super::*;
     #[test]
-    fn the_sums_are_of_every_fourth_word_and_the_one_beside() {
-        // Sum by sum, the one beside each taken before its own step.
-        let step = |sums: Digest, words: [Option<u32>;4]| -> Digest { core::array::from_fn(|i| words[i].map_or(sums[i], |word|
-            (sums[i] ^ word).wrapping_mul(0x9e37_79b1).rotate_left(13).wrapping_add(sums[(i+1)%4]))) };
+    fn the_sums_are_what_they_were() {
+        let mix = |sum: u32, word: u32| (sum ^ word).wrapping_mul(0x9e37_79b1).rotate_left(13);
+        let spread = |s: Digest| [s[1], s[2].wrapping_add(s[1]), s[3], s[0].wrapping_add(s[3])];
         let words: [u32; 23] = core::array::from_fn(|i| (i as u32 + 1).wrapping_mul(0x1234_5677));
         let bytes: [u8; 92] = core::array::from_fn(|i| words[i/4].to_le_bytes()[i%4]);
+        let whole = |n: usize| words[..n].as_chunks::<4>().0.iter().fold(EMPTY, |sums, block| {
+            let sums = spread(sums);
+            core::array::from_fn(|i| mix(sums[i], block[i]))
+        });
         for n in 0..=23 {
-            let mut want = EMPTY;
-            for words in words[..n].chunks(4) { want = step(want, core::array::from_fn(|i| words.get(i).copied())); }
+            let mut want = whole(n);
+            for (i, &word) in words[n/4*4..n].iter().enumerate() { want[i] = mix(want[i], word); }
             assert_eq!(digest_words(EMPTY, &words[..n]), want);
         }
         for n in 0..=92 {
-            let mut want = EMPTY;
-            for words in words[..n/16*4].chunks(4) { want = step(want, core::array::from_fn(|i| words.get(i).copied())); }
-            for bytes in bytes[n/16*16..n].chunks(4) { want = step(want, core::array::from_fn(|i| bytes.get(i).map(|&byte| byte.into()))); }
+            let mut want = whole(n/16*4);
+            for (i, &byte) in bytes[n/16*16..n].iter().enumerate() { want[i&3] = mix(want[i&3], byte as u32); }
             assert_eq!(digest(EMPTY, &bytes[..n]), want);
+        }
+    }
+    /// Meshes of eight vertices that differ only in their heights: among so
+    /// many, no 32 bits of their digests are enough, but 64 are.
+    #[test]
+    fn what_differs_in_one_part_of_its_vertices_has_other_sums() {
+        let mut state = 1u32;
+        let mut next = || { state ^= state << 13; state ^= state >> 17; state ^= state << 5; state };
+        let mut words: [u32; 32] = core::array::from_fn(|_| next());
+        for (of, pair) in [(0, [0, 1]), (1, [2, 3]), (2, [0, 3]), (3, [1, 2])] {
+            let mut all: Vec<Digest> = (0..300_000).map(|_| {
+                for vertex in 0..8 { words[4*vertex + of] = (next() as f32).to_bits(); }
+                digest_words(EMPTY, &words)
+            }).collect();
+            all.sort();
+            assert!(all.windows(2).all(|two| two[0] != two[1]));
+            let mut halves: Vec<[u32; 2]> = all.iter().map(|d| pair.map(|i| d[i])).collect();
+            halves.sort();
+            assert!(halves.windows(2).all(|two| two[0] != two[1]), "word {of}, sums {pair:?}");
         }
     }
 }

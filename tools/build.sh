@@ -19,7 +19,7 @@ fi
 export VITASDK="${VITASDK:-/usr/local/vitasdk}"
 export PATH="$VITASDK/bin:$PATH"
 target=armv7-sony-vita-newlibeabihf
-cargo "$nightly" build --release --locked --target "$target" -Z build-std=core,compiler_builtins
+cargo "$nightly" build --release --locked --target "$target" -Z build-std=core,compiler_builtins ${GE_FEATURES:+--features "$GE_FEATURES"}
 mkdir -p build/vita
 # FOR_VITA3K=1 is a package for the emulator only (tools/shaders.py).
 python3 tools/shaders.py .deps/nativeres/vita/shaders build/vita/shader_bytes.h ${FOR_VITA3K:+--vita3k}

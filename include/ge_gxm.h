@@ -33,11 +33,20 @@ typedef struct {
      * GXM's defaults. One scene cannot use more than they hold, so a frame
      * with very many draws is split into several. */
     uint32_t fragment_ring, vdm_ring;
+    /* Where the vertices and indices of meshes stay that the front end names
+     * (GeMesh.serial), so that a model is copied once and not in every frame:
+     * 64-byte aligned. NULL keeps none. The CPU only writes here. */
+    void *meshes;
+    uint32_t mesh_bytes;
 } GeGxmMemory;
 enum { GE_GXM_READBACK_STRIDE = 1024, GE_GXM_READBACK_ROWS = 544,
     GE_GXM_READBACK = GE_GXM_READBACK_STRIDE*GE_GXM_READBACK_ROWS*4 };
 
-/* Uses the first word of GXM's notification region. */
+/* The sizes of GeGxmMemory and GeGxmWork, for a caller in another language to
+ * compare with its own before it hands over either. */
+void ge_gxm_layout(uint32_t out[2]);
+/* Uses the first word of GXM's notification region. -48 if the front end was
+ * built from another version of ge.h. */
 int ge_gxm_create(GeGxm **out, SceGxmContext *, SceGxmShaderPatcher *, const GeGxmMemory *);
 /* After ge_gxm_end. */
 void ge_gxm_destroy(GeGxm *);
@@ -118,6 +127,9 @@ typedef struct {
      * waited, passes beside the lists' walk. This is what the walk waited for
      * that thread, which is all it still costs it. */
     uint32_t behind_us;
+    /* Those of `meshes` that lay in the GPU's memory already, and the bytes of
+     * vertices and indices put there to stay; vertex_bytes is without them. */
+    uint32_t meshes_held, mesh_bytes;
 } GeGxmWork;
 /* (Complete once the frame has ended.) */
 void ge_gxm_work(const GeGxm *, GeGxmWork *);

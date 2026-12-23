@@ -11,7 +11,7 @@
 //! memory. Both go through the buffer's own pixel format, so a buffer read in
 //! another format, at another stride or through another buffer that overlaps
 //! it sees what a PSP has there.
-use crate::{Raster, Surface, Vertex, Read, Write, Draw, texels::{TextureCache, NO_LINE}};
+use crate::{write_new, Raster, Surface, Vertex, Read, Write, Draw, texels::{TextureCache, NO_LINE}};
 use core::ffi::c_void;
 use core::simd::{num::SimdUint, u8x16};
 use core::slice;
@@ -109,7 +109,7 @@ pub struct Buffers {
     pub(crate) aside: Option<extern "C" fn(*mut c_void, *const Surface) -> i32>,
     pub(crate) forget_depth: Option<extern "C" fn(*mut c_void, *const Surface) -> i32>,
     pub(crate) recasts: u32,
-    pub(crate) mesh: Option<extern "C" fn(*mut c_void, u32) -> i32>,
+    pub(crate) mesh_held: Option<extern "C" fn(*mut c_void, u32) -> i32>,
 }
 
 /// The callbacks one submission came with.
@@ -381,7 +381,16 @@ fn decode(format: u32, v: u32) -> u32 {
 }
 
 impl Vram {
-    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], tall: [Surface::NONE;4], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0, claims: 0, answers: [const { core::cell::Cell::new((([!0;4],0,0),None)) };16], texels: TextureCache::new() } }
+    /// # Safety
+    /// `at` is room for one. (None has anything to drop.)
+    pub(crate) unsafe fn write_new(at: *mut Self) {
+        write_new!(at, Vram { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], tall: [Surface::NONE;4], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0, claims: 0, answers: [const { core::cell::Cell::new((([!0;4],0,0),None)) };16], texels: TextureCache::new() });
+    }
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        let mut vram = core::mem::MaybeUninit::uninit();
+        unsafe { Self::write_new(vram.as_mut_ptr()); vram.assume_init() }
+    }
 
     pub(crate) fn written(&self) -> u32 { self.written }
     pub(crate) fn note_written(&mut self) { self.written = self.written.wrapping_add(1); }
@@ -1416,7 +1425,7 @@ mod tests {
         s.depth.insert(s.deep.remove(i), vec![0; 1024*512]);
         1
     }
-    const CALLS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None, aside: None, forget_depth: Some(forget_depth), recasts: 0, mesh: None };
+    const CALLS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None, aside: None, forget_depth: Some(forget_depth), recasts: 0, mesh_held: None };
 
     struct List { words: Vec<u32>, data: Vec<u32> }
     impl List {
