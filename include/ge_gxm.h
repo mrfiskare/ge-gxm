@@ -21,7 +21,9 @@ typedef struct {
     void *buffers;
     uint32_t buffer_bytes;
     /* Where pixels are read back to: GE_GXM_READBACK bytes, which the CPU
-     * reads. */
+     * reads. NULL has it read them in `buffers`, whose first GE_GXM_READBACK
+     * bytes the GPU puts them in: a console needs no more, but an emulator may
+     * only bring them to memory with the copy. */
     void *readback;
     /* Where decoded textures stay from one frame to the next, which spares
      * decoding them again: 64-byte aligned, and more than GE_KEPT_BYTES. NULL
