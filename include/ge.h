@@ -130,6 +130,8 @@ int ge_start(Ge *, uint32_t pc);
  * but the lists changes it, so textures need no second look in a later run.
  * With 0, as at first, anything may have changed from one run to the next. */
 void ge_memory(Ge *, uint32_t name);
+/* For such a caller whose memory did change, but for the textures in it. */
+void ge_memory_changed(Ge *);
 /* Between lists: puts the registers and matrices aside, and back, as
  * sceGeSaveContext and sceGeRestoreContext or a list with a context of its own
  * do. `slot` is below GE_SAVED_STATES; one never saved holds a reset's state,
@@ -189,6 +191,8 @@ typedef struct {
     int (*aside)(void *, const GeSurface *);
     int (*forget_depth)(void *, const GeSurface *);
     uint32_t recasts;
+    /* May be NULL. Nonzero if the backend holds the mesh with this serial
+     * number, for the draw that comes next at the least. */
     int (*mesh_held)(void *, uint32_t serial);
 } GeBuffers;
 int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
