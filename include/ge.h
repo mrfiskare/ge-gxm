@@ -99,6 +99,9 @@ typedef struct {
      * one's vertices, and those of the draw are two corners of the pixels that
      * it stays within, with a `q` of 0 as nobody knows its coordinates. */
     const GeMesh *mesh;
+    /* Nonzero for a draw that samples another part of the buffer it draws
+     * into than the one it covers. */
+    uint32_t apart;
 } GeRaster;
 /* The most bytes of texels a kept texture has, its palette aside. */
 enum { GE_KEPT_BYTES = 512*1024*4 };

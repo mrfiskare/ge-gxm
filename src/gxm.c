@@ -125,6 +125,10 @@ struct GeGxm {
     int open;
     /* The open scene has no depth buffer. */
     int bare;
+    /* The part of the buffer the open scene has drawn over, for draws that
+     * sample another part of it, the part such draws have sampled, and the one
+     * the draw under way covers. */
+    float over[4], taken[4], covers[4];
     GeSurface target, first;
     /* The last copy of a buffer made for draws that sample the buffer they
      * draw into: of which, and the parts of the buffer drawn over since, by
@@ -901,6 +905,10 @@ static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
 
 /* A render target of this size, between scenes. A console may have no memory
  * for one more: the others make room then, once the GPU is done with them. */
+static const float nowhere[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+static int overlap(const float a[4], const float b[4]) {
+    return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+}
 static SceGxmRenderTarget *render_target(GeGxm *g, uint32_t width, uint32_t height) {
     SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, width, height);
     if (shape || end(g)) return shape;
@@ -928,6 +936,8 @@ static int begin(GeGxm *g, const GeSurface *target) {
     g->ring.uniforms = g->ring.draws = 0;
     ++g->work.scenes;
     g->bare = !depth;
+    memcpy(g->over, g->covers, sizeof g->over);
+    memcpy(g->taken, nowhere, sizeof nowhere);
     g->scene_start = g->used;
     g->target = *target;
     if (depth && depth->rows < color->is.height*g->scale) depth->rows = color->is.height*g->scale;
@@ -1061,7 +1071,6 @@ static void sampled_bands(const GeVertex *v, uint32_t count, const GeRaster *r, 
     if (b1 > 63) b1 = 63;
     *mask = (b1 - b0 >= 63) ? ~0ULL : (((1ULL << (b1 - b0 + 1)) - 1ULL) << b0);
 }
-static const float nowhere[4] = {1e9f, 1e9f, -1e9f, -1e9f};
 static void join(float to[4], const float part[4]) {
     for (unsigned j = 0; j < 2; ++j) {
         if (part[j] < to[j]) to[j] = part[j];
@@ -1622,8 +1631,13 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         int rc = mesh_program(g, mesh, &mesh_vs);
         if (rc) return rc;
     }
+    if (surfaces_deep(&r->target)) {
+        static const float all[4] = {0, 0, 1024, 1024};
+        memcpy(g->covers, all, sizeof all);
+    } else covered(vertices, count, r, g->covers);
     /* The scene follows the buffer the draw draws into. */
-    if (!g->open || differ(&g->target, &r->target, sizeof g->target)) {
+    if (!g->open || !same_buffer(&g->target, &r->target)
+        || overlap(g->covers, g->taken) || g->target.depth != r->target.depth || g->target.depth_stride != r->target.depth_stride) {
         int rc = begin(g, &r->target);
         if (rc) return rc;
     }
@@ -1658,7 +1672,21 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         memcpy(g->aside.now, nowhere, sizeof nowhere);
         g->aside.primitive = r->primitive;
     }
-    if (r->source.address && same_buffer(&r->source, &r->target)) {
+    int own = r->source.address && same_buffer(&r->source, &r->target);
+    if (own && r->apart) {
+        /* What earlier scenes drew lies in memory as it will stay. */
+        float part[4];
+        sampled(vertices, count, r, part);
+        if (overlap(part, g->over)) {
+            int rc = split(g);
+            if (!rc) rc = begin(g, &r->target);
+            if (rc) return rc;
+        }
+        /* Nor does this scene draw over it before all tiles have read it. */
+        join(g->taken, part);
+        g->aside.cached_flush = 0;
+        g->aside.cached_bands = 0;
+    } else if (own) {
         /* Within a primitive the copy stays as it is, as the GE's texture
          * cache does: only what earlier ones have drawn since calls for a new
          * one. A mesh may sample its buffer ten thousand times. A source that
@@ -1726,6 +1754,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         covered(vertices, count, r, part);
         join(g->aside.now, part);
     }
+    join(g->over, g->covers);
     Texture *kept = NULL;
     const void *kept_texels = NULL, *palette = NULL;
     if (textured && !r->source.address && r->texture_kept && g->kept.memory) {

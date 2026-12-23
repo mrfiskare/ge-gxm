@@ -243,6 +243,9 @@ pub(crate) struct Vram {
     owner: [u8;BLOCKS],
     held: [Held;MAX],
     clock: u32,
+    /// The rows of the last buffers that turned out to have windows further
+    /// down: given up for room, they come back as high as they were.
+    tall: [Surface;4],
     /// Counts the times blocks were taken from a buffer.
     epoch: u32,
     /// What sceGeEdramSetAddrTranslation last set.
@@ -345,7 +348,7 @@ fn decode(format: u32, v: u32) -> u32 {
 }
 
 impl Vram {
-    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0, claims: 0, answers: [const { core::cell::Cell::new((([!0;4],0,0),None)) };16], texels: TextureCache::new() } }
+    pub(crate) const fn new() -> Self { Self { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], tall: [Surface::NONE;4], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0, claims: 0, answers: [const { core::cell::Cell::new((([!0;4],0,0),None)) };16], texels: TextureCache::new() } }
 
     pub(crate) fn written(&self) -> u32 { self.written }
     pub(crate) fn note_written(&mut self) { self.written = self.written.wrapping_add(1); }
@@ -400,7 +403,16 @@ impl Vram {
                 i
             }
             found => {
-                if let Some(i) = found { self.evict(host, i)?; }
+                let mut want = *want;
+                if let Some(i) = found {
+                    self.evict(host, i)?;
+                    let place = self.tall.iter().position(|s| s.same(&want)).unwrap_or(3);
+                    self.tall[..=place].rotate_right(1);
+                    self.tall[0] = want;
+                } else if let Some(s) = self.tall.iter().find(|s| s.same(&want)) {
+                    want.height = want.height.max(s.height);
+                }
+                let want = &want;
                 let free = match self.held.iter().position(|h| !h.live) {
                     Some(i) => i,
                     None => self.evict_oldest(host)?,
@@ -413,6 +425,26 @@ impl Vram {
         };
         self.held[index].wanted = self.clock;
         Ok(index)
+    }
+    /// The buffer whose rows this one starts inside of, as high as it has to
+    /// be for the row `bottom` of this one, and the column and row where: games
+    /// draw the steps of a glow into windows of one buffer, each with an
+    /// address of its own. As one buffer they need its room once, and what one
+    /// takes from another is never read back.
+    pub(crate) fn window(&self, want: &Surface, bottom: u32) -> Option<(Surface,u32,u32)> {
+        let mut found: Option<(Surface,u32,u32)> = None;
+        for h in self.held.iter().filter(|h| h.live && h.surface.stride == want.stride && h.surface.format == want.format) {
+            let s = &h.surface;
+            let Some(from) = want.offset().checked_sub(s.offset()) else { continue };
+            // A screen, which has depth of its own, stays by itself.
+            if from == 0 { if s.depth != Surface::NO_DEPTH { return None } continue }
+            let (row, column) = (from/s.pitch(), from%s.pitch()/s.bpp());
+            let height = (row + bottom + 1).min((VRAM - s.offset())/s.pitch());
+            if row >= height || height > s.height + 128 || found.is_some_and(|(other,..)| s.offset() >= other.offset()) { continue }
+            if self.layout(want.address).is_some() || self.layout(s.address).is_some() { continue }
+            found = Some((Surface { height: s.height.max(height), ..*s }, column, row));
+        }
+        found
     }
     /// Has the backend make room for a buffer, giving up others until it can.
     fn reserve(&mut self, host: &Host, want: &Surface, keep: Option<usize>) -> Result<(),i32> {
@@ -447,8 +479,12 @@ impl Vram {
     /// memory, but neither the buffer `keep` nor the depth of `want`.
     fn make_room(&mut self, host: &Host, keep: Option<usize>, want: &Surface) -> Result<(),i32> {
         let age = |wanted: u32| self.clock.wrapping_sub(wanted);
+        // One that memory has all the pixels of goes first: the CPU waits for
+        // the GPU to read the others.
+        let mut newer = [false;MAX];
+        for owner in &self.owner { if owner & NEWER != 0 { newer[(owner & !NEWER) as usize-1] = true; } }
         let color = (0..MAX).filter(|&i| self.held[i].live && Some(i) != keep)
-            .map(|i| (age(self.held[i].wanted), i)).max();
+            .map(|i| (if newer[i] { age(self.held[i].wanted) } else { u32::MAX }, i)).max();
         let forget = host.buffers.and_then(|b| b.forget_depth);
         let depth = (0..DEEP).filter(|&i| {
             let d = &self.deep[i];
@@ -1333,6 +1369,69 @@ mod tests {
         let ge = ge_create();
         list.run(screen, ge);
         unsafe { assert_eq!(ge_sync(ge, 0x0400_0000, VRAM, 0, Some(read), Some(write), &CALLS, screen.user()), 0); ge_destroy(ge); }
+    }
+
+    /// The steps of a glow lie beside and below one another in the same rows,
+    /// each a buffer with an address of its own.
+    #[test]
+    fn windows_of_a_buffer_are_drawn_into_it() {
+        let mut screen = Screen::new();
+        let ge = ge_create();
+        let mut stores = [0; 3];
+        for stores in &mut stores {
+            List::new().buffer(0x161800, 1024, 0).rect([0,0,64,64], !0)
+                .buffer(0x161880, 1024, 0).texture([0,0,64,64], 0x0416_1800, 1024, 0, 0x606)
+                .buffer(0x181800, 1024, 0).texture([0,0,64,64], 0x0416_1880, 1024, 0, 0x606)
+                .buffer(0x161800, 1024, 0).rect([0,0,64,64], 0xff00_00ff).run(&mut screen, ge);
+            *stores = screen.stores;
+        }
+        // Only as it grew.
+        assert_eq!((screen.held.len(), stores), (1, [stores[0]; 3]));
+        unsafe { assert_eq!(ge_sync(ge, 0x0400_0000, VRAM, 0, Some(read), Some(write), &CALLS, screen.user()), 0); ge_destroy(ge); }
+        assert_eq!([0x161800, 0x161880, 0x1618fe, 0x161900, 0x181800, 0x181880].map(|at| screen.half(at)), [0x1f, !0, !0, 0, !0, 0]);
+    }
+
+    /// Whatever is drawn into and out of windows, and past the ends of their
+    /// rows, memory ends up as if there were only memory.
+    #[test]
+    fn windows_leave_memory_as_the_ge_does() {
+        let mut seed = 1u32;
+        let mut below = |n: u32| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; (seed >> 4) % n };
+        for case in 0..300 {
+            let (mut screen, mut list) = (Screen::new(), List::new());
+            if case % 3 == 2 { screen.room = 2; }
+            let mut memory = vec![0u8; VRAM as usize];
+            let ge = ge_create();
+            for _ in 0..1+below(3) {
+                for _ in 0..1+below(12) {
+                    let (stride, format) = [(1024, 0), (512, 3), (512, 0)][below(3) as usize];
+                    let bpp = if format == 3 { 4 } else { 2 };
+                    let mut place = || 0x20000 + below(3)*0x20000 + below(3)*stride*bpp + below(8)*128;
+                    let (to, mut from) = (place(), place());
+                    let (x, y) = (below(3)*32, below(3)*32);
+                    // Not what it draws over itself.
+                    if from + 64*stride*bpp > to + y*stride*bpp && from < to + (y+65)*stride*bpp { from = 0x100000 + from%0x20000; }
+                    let r = [x, y, x+64, y+64];
+                    let at = |start: u32, x: u32, y: u32| (start + (y*stride + x)*bpp) as usize;
+                    let texels: Option<Vec<u32>> = (below(3) != 0).then(|| (0..64*64).map(|i| {
+                        let at = at(from, i%64, i/64);
+                        decode(format, memory[at..at+bpp as usize].iter().rev().fold(0, |all, &b| all<<8 | u32::from(b)))
+                    }).collect());
+                    let color = [0u32, 0xff, 0xff00, 0xff_00ff, 0xff_ffff][below(5) as usize] | 0xff00_0000;
+                    for i in 0..64*64 {
+                        let at = at(to, x+i%64, y+i/64);
+                        let stored = encode(format, texels.as_ref().map_or(color, |t| t[i as usize]));
+                        memory[at..at+bpp as usize].copy_from_slice(&stored.to_le_bytes()[..bpp as usize]);
+                    }
+                    list.buffer(to, stride, format);
+                    if texels.is_some() { list.texture(r, 0x0400_0000 | from, stride, format, 0x606); } else { list.rect(r, color); }
+                }
+                core::mem::replace(&mut list, List::new()).run(&mut screen, ge);
+            }
+            unsafe { assert_eq!(ge_sync(ge, 0x0400_0000, VRAM, 0, Some(read), Some(write), &CALLS, screen.user()), 0); ge_destroy(ge); }
+            let wrong = screen.vram.iter().zip(&memory).position(|(a, b)| a != b);
+            assert_eq!(wrong, None, "case {case}");
+        }
     }
 
     /// God of War draws a blur into a buffer of its own. With depth behind
