@@ -399,11 +399,7 @@ impl Textures {
         if desc.format == 3 && desc.swizzled == 0 && desc.buffer_width == w { return Ok((w,h,1,self.raw)); }
         let count = (w*h) as usize;
         if count > self.capacity {
-            let p = unsafe { malloc(count*4).cast::<u32>() };
-            if p.is_null() { return Err(-6); }
-            unsafe { free(self.pixels.cast()); p.write_bytes(0,count); }
-            self.pixels = p;
-            self.capacity = count;
+            self.grow(count)?;
         }
         // The source is valid until the next guest callback; finish conversion here.
         let data = &raw[..];
@@ -415,6 +411,18 @@ impl Textures {
         let out = unsafe { slice::from_raw_parts_mut(self.pixels,count) };
         texture::decode_texture(data,&desc,&self.palette[palette_offset..],out,w as usize).map_err(|_| -2)?;
         Ok((w,h,1,self.pixels.cast()))
+    }
+
+    /// Makes room for this many decoded texels.
+    fn grow(&mut self, count: usize) -> Result<(),i32> {
+        // The smaller one first: a console may not have room for both.
+        unsafe { free(self.pixels.cast()); }
+        (self.pixels, self.capacity) = (core::ptr::null_mut(), 0);
+        self.pixels = unsafe { malloc(count*4) }.cast();
+        if self.pixels.is_null() { return Err(-6) }
+        unsafe { self.pixels.write_bytes(0, count); }
+        self.capacity = count;
+        Ok(())
     }
 
     /// The guest bytes of one mip level, through the texture cache.
@@ -434,9 +442,12 @@ impl Textures {
     /// the end of it goes on at its start.
     fn guest_bytes(&mut self, address:u32, len:u32, vram:&mut Vram, host:&Host) -> Result<&'static [u8],i32> {
         if len as usize>self.raw_capacity {
-            let p=unsafe{malloc(len as usize).cast::<u8>()};
-            if p.is_null(){return Err(-6)}
-            unsafe{free(self.raw.cast())};self.raw=p;self.raw_capacity=len as usize;
+            // The smaller one first: a console may not have room for both.
+            unsafe { free(self.raw.cast()); }
+            (self.raw, self.raw_capacity) = (core::ptr::null_mut(), 0);
+            self.raw = unsafe { malloc(len as usize) }.cast();
+            if self.raw.is_null() { return Err(-6) }
+            self.raw_capacity = len as usize;
         }
         let raw=unsafe{slice::from_raw_parts_mut(self.raw,len as usize)};
         vram.texels.settle(host);
@@ -477,11 +488,7 @@ impl Textures {
         let rows:u32=if slot!=0 { slot*count } else { used.iter().map(|s| 1u32<<(s>>4)).sum() };
         let total=(w*rows) as usize;
         if total > self.capacity {
-            let p = unsafe { malloc(total*4).cast::<u32>() };
-            if p.is_null() { return Err(-6); }
-            unsafe { free(self.pixels.cast()); p.write_bytes(0,total); }
-            self.pixels = p;
-            self.capacity = total;
+            self.grow(total)?;
         }
         // A level that is nowhere in memory has texels of 0.
         let nowhere=|address:u32| !matches!(address, 0x08000000..=0x0bffffff | 0x04000000..=0x047fffff);
@@ -743,6 +750,12 @@ impl Held {
 }
 impl Drop for Held { fn drop(&mut self) { unsafe { free(self.bytes.cast()); } } }
 impl Scratch {
+    /// Whether there is room to put the parts of PRIMs together. Without it
+    /// each is drawn by itself, as without GE_MESHES.
+    fn packs(&mut self) -> bool {
+        self.packed.room(Packing::ROOM).is_some() && self.packed_indices.room(Packing::INDICES as usize).is_some()
+            && self.triangles.room(6*Packing::TRIANGLES as usize).is_some()
+    }
     const fn new() -> Self {
         Self {
             batch: [ZERO_VERTEX; 192],
@@ -1876,7 +1889,7 @@ impl Visitor<'_> {
             || ge.used(0x1f) != 0 && !(float24(0xcd).is_finite() && float24(0xce).is_finite())
             || self.within.is_some_and(|(_,column,_)| u32::from(right).min(ge.used(0x16) & 1023) + column >= ge.framebuffer_stride())
             || self.derived.unpacked.is_none() || gesimd::Viewport::of(scale, centre).is_none();
-        if alone {
+        if alone || !self.scratch.packs() {
             for i in 0..count { let piece = self.scratch.pieces[i]; self.draw_piece(&piece, ge, mem)?; }
             return Ok(())
         }
@@ -4649,7 +4662,10 @@ pub unsafe extern "C" fn ge_address_translation(ge: *mut Ge, translation: u32) -
 
 #[no_mangle]
 pub unsafe extern "C" fn ge_quick(ge: *mut Ge, quick: i32) {
-    if let Some(ge) = ge.as_mut() { (ge.quick, ge.meshes) = (quick != 0, quick & 2 != 0); }
+    let Some(ge) = ge.as_mut() else { return };
+    (ge.quick, ge.meshes) = (quick != 0, quick & 2 != 0);
+    // Early, as the game takes more and more of the memory.
+    if ge.meshes { ge.scratch.packs(); }
 }
 
 /// Copy a CPU view of synchronized VRAM through one of its mirrors.

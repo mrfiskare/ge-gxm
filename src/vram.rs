@@ -27,6 +27,10 @@ const NEWER: u8 = 0x80;
 /// The most rows asked of the backend at once.
 const STORE_ROWS: u32 = 512;
 
+/// How many rows this wide are brought in from guest memory at once: a console
+/// running a game has little memory left, so they take 128 KiB at most.
+fn strip(stride: u32) -> u32 { (32768/stride.max(1)).max(1) }
+
 /// How video memory looks through its second and fourth mirror, the ones at
 /// 0x04200000 and 0x04600000: each shows depth buffers in order, which the GE
 /// stores shuffled, for a 16-bit and a 32-bit color buffer in turn. A byte at
@@ -792,6 +796,16 @@ impl Vram {
     /// depth surface without modifying colour pixels.
     fn load_depth(&mut self, host: &Host, target: &Surface, layout: Layout,
         missing: &[u32; (VRAM/Layout::RUN/32) as usize], first_row: u32, last_row: u32, cols: u32) -> Result<(),i32> {
+        let mut row = first_row;
+        while row <= last_row {
+            let last = last_row.min(row + strip(cols.div_ceil(8)*8) - 1);
+            self.load_depth_rows(host, target, layout, missing, row, last, cols)?;
+            row = last + 1;
+        }
+        Ok(())
+    }
+    fn load_depth_rows(&mut self, host: &Host, target: &Surface, layout: Layout,
+        missing: &[u32; (VRAM/Layout::RUN/32) as usize], first_row: u32, last_row: u32, cols: u32) -> Result<(),i32> {
         let Some(draw) = host.draw else { return Err(-25) };
         let tex_w = cols.div_ceil(8)*8;
         let rows = last_row - first_row + 1;
@@ -1120,11 +1134,20 @@ impl Vram {
 
     /// Draws guest memory's bytes into these blocks of a buffer.
     fn load(&mut self, host: &Host, s: &Surface, missing: &[u32;BLOCKS/32], first: usize, last: usize) -> Result<(),i32> {
+        let (pitch, base) = (s.pitch(), s.offset());
+        let size = (pitch*s.height).min(VRAM-base);
+        let mut top = ((first as u32*BLOCK).max(base)-base)/pitch;
+        let bottom = (((last as u32+1)*BLOCK).min(base+size)-base).div_ceil(pitch);
+        while top < bottom {
+            let end = bottom.min(top + strip(s.stride));
+            if Self::blocks(base+top*pitch, (end-top)*pitch).any(|b| missing[b/32]>>(b%32)&1 != 0) { self.load_rows(host, s, missing, top, end)?; }
+            top = end;
+        }
+        Ok(())
+    }
+    fn load_rows(&mut self, host: &Host, s: &Surface, missing: &[u32;BLOCKS/32], top: u32, bottom: u32) -> Result<(),i32> {
         let Some(draw) = host.draw else { return Err(-25) };
         let (bpp, pitch, base) = (s.bpp(), s.pitch(), s.offset());
-        let size = (pitch*s.height).min(VRAM-base);
-        let top = ((first as u32*BLOCK).max(base)-base)/pitch;
-        let bottom = (((last as u32+1)*BLOCK).min(base+size)-base).div_ceil(pitch);
         let rows = bottom-top;
         // The rows as a texture of their own.
         let count = (s.stride*rows) as usize;
@@ -1139,7 +1162,7 @@ impl Vram {
             // Only what is drawn below has to be there.
             unsafe { texels.write_bytes(0, count); }
             let texels = unsafe { slice::from_raw_parts_mut(texels, count) };
-            for block in first..=last {
+            for block in Self::blocks(at, bytes) {
                 if missing[block/32]>>(block%32)&1 == 0 { continue }
                 let from = ((block as u32*BLOCK).max(at)-at)/bpp*bpp;
                 let to = ((block as u32+1)*BLOCK).saturating_sub(at).min(bytes);
