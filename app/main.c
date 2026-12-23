@@ -2202,6 +2202,9 @@ int main(void) {
     int probes = external_probes(ge);
     /* gegpu0001.quick: run the external probes only, for a fast loop. */
     SceIoStat quick;
+#ifdef SUITE_PROFILE
+    ge_profile_clock(sceKernelGetProcessTimeLow);
+#endif
     int suite = sceIoGetstat("ux0:data/gegpu0001.quick", &quick) == 0 ?
         (record("SUITE skipped\n"), 0) : run_all(ge, &pixels, &stride);
 #if defined(SUITE_QUICK) && SUITE_QUICK & 2
@@ -2239,6 +2242,13 @@ int main(void) {
     if (!rc) rc = probes ? probes : suite;
 done:
     record("STOP rc=%d\n", rc);
+#ifdef SUITE_PROFILE
+    uint32_t profile[GE_PROFILE];
+    ge_profile_take(profile);
+    record("PROFILE");
+    for (int i = 0; i < GE_PROFILE; i++) record(" %u", (unsigned)profile[i]);
+    record("\n");
+#endif
     ge_destroy(ge);
     int cleanup = gpu_shutdown();
     record("DONE rc=%d cleanup=%d\n", rc, cleanup);
