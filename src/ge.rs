@@ -404,9 +404,9 @@ impl Textures {
         let raw = self.guest_bytes(address,len,vram,host)?;
         if desc.format == 3 && desc.swizzled == 0 && desc.buffer_width == w { return Ok((w,h,1,self.raw)); }
         let count = (w*h) as usize;
-        if count > self.capacity {
-            self.grow(count)?;
-        }
+        // An index takes a byte: a console may have no room for four.
+        let words = if indexed { count.div_ceil(4) } else { count };
+        if words > self.capacity { self.grow(words)?; }
         // The source is valid until the next guest callback; finish conversion here.
         let data = &raw[..];
         if indexed {
@@ -493,15 +493,14 @@ impl Textures {
         let w=used.iter().map(|s| 1u32<<(s&15)).max().unwrap_or(1);
         let rows:u32=if slot!=0 { slot*count } else { used.iter().map(|s| 1u32<<(s>>4)).sum() };
         let total=(w*rows) as usize;
-        if total > self.capacity {
-            self.grow(total)?;
-        }
         // A level that is nowhere in memory has texels of 0.
         let nowhere=|address:u32| !matches!(address, 0x08000000..=0x0bffffff | 0x04000000..=0x047fffff);
         let indexed=self.index(ge,base,total as u32) && {
             self.indexed=!(first.max(1)..first+count).any(|level| nowhere(levels.address[level as usize]));
             self.indexed
         };
+        let words=if indexed { total.div_ceil(4) } else { total };
+        if words > self.capacity { self.grow(words)?; }
         let mut row=0u32;
         for level in first..first+count {
             if slot!=0 { row=slot*(level-first); }
@@ -509,7 +508,7 @@ impl Textures {
             let palette_offset=level_palette(ge,&desc,level as usize);
             let offset=(row*w) as usize;
             let texels=(w*desc.height as u32) as usize;
-            if offset+texels>self.capacity { return Err(-6); }
+            if offset+texels>total { return Err(-6); }
             if indexed {
                 let data=self.level_bytes(&desc,vram,host)?;
                 let out=unsafe{slice::from_raw_parts_mut(self.pixels.cast::<u8>().add(offset),texels)};
