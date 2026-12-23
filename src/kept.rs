@@ -6,7 +6,7 @@
 //! part of the palette it can reach and a digest of its bytes. The texels are
 //! with the backend, under the decode's serial number.
 // SPDX-License-Identifier: GPL-3.0-or-later
-use core::simd::{cmp::{SimdPartialEq, SimdPartialOrd}, simd_swizzle, u32x4, Select};
+use core::simd::{cmp::{SimdPartialEq, SimdPartialOrd}, simd_swizzle, u16x8, u32x4, u64x2, Select};
 use super::{free, malloc};
 
 /// Four sums, each of which soon depends on every word before. No step loses
@@ -16,7 +16,10 @@ pub(crate) const EMPTY: Digest = [0x9e37_79b1,0x85eb_ca77,0xc2b2_ae3d,0x27d4_eb2
 #[inline(always)]
 fn mix(sums: u32x4, words: u32x4) -> u32x4 {
     let product = (sums ^ words)*u32x4::splat(0x9e37_79b1);
-    product << 13 | product >> 19
+    // Half a word around is one instruction, and one that the compiler cannot
+    // turn into a second multiplication, which is the slowest of all here.
+    let halves: u16x8 = unsafe { core::mem::transmute(product) };
+    unsafe { core::mem::transmute::<u16x8, u32x4>(simd_swizzle!(halves, [1, 0, 3, 2, 5, 4, 7, 6])) }
 }
 /// Has the sums depend on each other between two blocks. In a list of vertices
 /// that all move up a little, it is always the same word of a block that
@@ -24,11 +27,39 @@ fn mix(sums: u32x4, words: u32x4) -> u32x4 {
 #[inline(always)]
 fn spread(sums: u32x4) -> u32x4 {
     let sums = sums.rotate_elements_left::<1>();
-    sums + simd_swizzle!(sums, u32x4::splat(0), [4, 0, 4, 2])
+    // Each first one of two is added to the second.
+    let pairs: u64x2 = unsafe { core::mem::transmute(sums) };
+    sums + unsafe { core::mem::transmute::<u64x2, u32x4>(pairs << 32) }
+}
+/// 64 bytes at a time in four digests side by side. The console's cores wait
+/// for each step's result before the next one of the same digest, and four fill
+/// that time. It also reads ahead: most of this is not in the caches.
+#[inline(always)]
+fn side_by_side(sums: u32x4, stripes: &[[u8; 64]]) -> u32x4 {
+    if stripes.is_empty() { return sums }
+    let (mut a, mut b, mut c, mut d) = (sums, sums ^ u32x4::splat(EMPTY[1]), sums ^ u32x4::splat(EMPTY[2]), sums ^ u32x4::splat(EMPTY[3]));
+    for stripe in stripes {
+        ahead(stripe);
+        let at = |k: usize| words(&stripe.as_chunks::<16>().0[k]);
+        (a, b, c, d) = (mix(spread(a), at(0)), mix(spread(b), at(1)), mix(spread(c), at(2)), mix(spread(d), at(3)));
+    }
+    // Each of them can be told from the result, if the other three are known.
+    [b, c, d].into_iter().fold(a, |sums, other| mix(spread(sums), other))
+}
+#[inline(always)]
+fn ahead(stripe: &[u8; 64]) {
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        let at = stripe.as_ptr();
+        core::arch::asm!("pld [{0}, #256]", "pld [{0}, #288]", in(reg) at, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(not(target_arch = "arm"))]
+    let _ = stripe;
 }
 pub(crate) fn digest(sums: Digest, bytes: &[u8]) -> Digest {
-    let (blocks, rest) = bytes.as_chunks::<16>();
-    let mut sums = u32x4::from_array(sums);
+    let (stripes, rest) = bytes.as_chunks::<64>();
+    let (blocks, rest) = rest.as_chunks::<16>();
+    let mut sums = side_by_side(u32x4::from_array(sums), stripes);
     for block in blocks { sums = mix(spread(sums), words(block)); }
     // Of the last block, byte by byte into the four sums by turns.
     let mut left = rest;
@@ -43,8 +74,8 @@ pub(crate) fn digest(sums: Digest, bytes: &[u8]) -> Digest {
 }
 pub(crate) fn digest_words(sums: Digest, words: &[u32]) -> Digest {
     let (blocks, rest) = words.as_chunks::<4>();
-    let mut sums = u32x4::from_array(sums);
-    for block in blocks { sums = mix(spread(sums), u32x4::from_array(*block)); }
+    let bytes = unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), 16*blocks.len()) };
+    let mut sums = u32x4::from_array(digest(sums, bytes));
     if !rest.is_empty() {
         let mut words = [0; 4];
         words[..rest.len()].copy_from_slice(rest);
@@ -175,20 +206,27 @@ mod tests {
     use super::*;
     #[test]
     fn the_sums_are_what_they_were() {
-        let mix = |sum: u32, word: u32| (sum ^ word).wrapping_mul(0x9e37_79b1).rotate_left(13);
+        let mix = |sum: u32, word: u32| (sum ^ word).wrapping_mul(0x9e37_79b1).rotate_left(16);
         let spread = |s: Digest| [s[1], s[2].wrapping_add(s[1]), s[3], s[0].wrapping_add(s[3])];
-        let words: [u32; 23] = core::array::from_fn(|i| (i as u32 + 1).wrapping_mul(0x1234_5677));
-        let bytes: [u8; 92] = core::array::from_fn(|i| words[i/4].to_le_bytes()[i%4]);
-        let whole = |n: usize| words[..n].as_chunks::<4>().0.iter().fold(EMPTY, |sums, block| {
+        let words: [u32; 55] = core::array::from_fn(|i| (i as u32 + 1).wrapping_mul(0x1234_5677));
+        let bytes: [u8; 220] = core::array::from_fn(|i| words[i/4].to_le_bytes()[i%4]);
+        let next = |sums: Digest, block: &Digest| {
             let sums = spread(sums);
             core::array::from_fn(|i| mix(sums[i], block[i]))
-        });
-        for n in 0..=23 {
+        };
+        let whole = |n: usize| {
+            let (stripes, rest) = words[..n].as_chunks::<4>().0.as_chunks::<4>();
+            let mut four: [Digest; 4] = core::array::from_fn(|k| EMPTY.map(|sum| if k == 0 { sum } else { sum ^ EMPTY[k] }));
+            for stripe in stripes { for (sums, block) in four.iter_mut().zip(stripe) { *sums = next(*sums, block); } }
+            let sums = if stripes.is_empty() { EMPTY } else { four[1..].iter().fold(four[0], next) };
+            rest.iter().fold(sums, next)
+        };
+        for n in 0..=55 {
             let mut want = whole(n);
             for (i, &word) in words[n/4*4..n].iter().enumerate() { want[i] = mix(want[i], word); }
             assert_eq!(digest_words(EMPTY, &words[..n]), want);
         }
-        for n in 0..=92 {
+        for n in 0..=220 {
             let mut want = whole(n/16*4);
             for (i, &byte) in bytes[n/16*16..n].iter().enumerate() { want[i&3] = mix(want[i&3], byte as u32); }
             assert_eq!(digest(EMPTY, &bytes[..n]), want);

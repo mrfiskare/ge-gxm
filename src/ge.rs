@@ -363,7 +363,9 @@ impl Textures {
             if !plain(vram) { return None }
         }
         let mut sums = kept::EMPTY;
+        prof::count(Count::Looked, 1);
         for &(address,len) in sources {
+            prof::count(Count::LookedBytes, len);
             let bytes = (host.read)(host.user,TextureCache::place(address),len);
             if bytes.is_null() { return None }
             sums = kept::digest(sums, unsafe { slice::from_raw_parts(bytes,len as usize) });

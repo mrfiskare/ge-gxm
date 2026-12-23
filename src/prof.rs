@@ -22,8 +22,10 @@ pub(crate) enum Count {
     States, StatesFound, StatesNow,
     /// Meshes drawn with a state prepared before.
     Prepared,
+    /// Kept textures looked through for changes, and their bytes.
+    Looked, LookedBytes,
 }
-pub(crate) const COUNTS: usize = 25;
+pub(crate) const COUNTS: usize = 27;
 /// Kinds of draws on the CPU that are told apart; the last takes the rest.
 #[cfg(feature = "profile")]
 pub(crate) const KINDS: usize = 16;

@@ -246,8 +246,9 @@ void ge_layout(uint32_t out[GE_LAYOUTS]);
  * one of the last two or this one had anywhere, those this one had anywhere;
  * the same four of indices and of list words; and states of meshes, those the
  * last two or this one had already, and those this one had; and meshes drawn
- * with a state prepared before. */
-#define GE_PROFILE 39
+ * with a state prepared before; and kept textures looked through for changes,
+ * and their bytes. */
+#define GE_PROFILE 41
 void ge_profile_clock(uint32_t (*clock)(void));
 void ge_profile_frame(void);
 void ge_profile_take(uint32_t out[GE_PROFILE]);
