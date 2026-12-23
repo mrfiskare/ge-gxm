@@ -6,6 +6,7 @@
 mod copy;
 mod geclip;
 mod kept;
+mod prepared;
 mod room;
 mod gelight;
 mod gesimd;
@@ -46,6 +47,7 @@ pub struct Vertex { x: f32, y: f32, z: f32, w: f32, u: f32, v: f32, rgba: u32, f
 pub struct Surface { address: u32, stride: u32, format: u32, width: u32, height: u32, depth: u32, depth_stride: u32 }
 
 #[repr(C)]
+#[derive(Clone,Copy)]
 pub struct Raster {
     clear: u32, depth_test: u32, depth_func: u32, depth_write: u32, color_write: u32, blend: u32,
     texture_width: u32, texture_height: u32, texture_wrap: u32, texture_levels: u32,
@@ -59,6 +61,8 @@ pub struct Raster {
 }
 
 impl Raster {
+    /// Takes back what is only the backend's until its callback returns.
+    fn lent_no_more(&mut self) { (self.mesh, self.texture, self.palette) = (core::ptr::null(), core::ptr::null(), core::ptr::null()); }
     /// Has a textured draw take its coordinates from its vertices alone, for
     /// the quick mode: `whole` is how much of the texture there is. The largest
     /// of several levels stands for all, as a part of the texture they are in,
@@ -133,6 +137,10 @@ struct Textures {
     /// self-sampled texture (<= 8 KiB) must be refreshed.
     flush: u32,
     palette: [u32; 512],
+    /// The last load of it, where memory still holds the same, as the address,
+    /// the blocks and `Kept::now`; and the digest of a part of it.
+    loaded: Option<(u32,u32,u32)>,
+    reached: core::cell::Cell<Option<(usize,usize,kept::Digest)>>,
     pixels: *mut u32,
     capacity: usize,
     raw: *mut u8,
@@ -161,6 +169,8 @@ struct Textures {
     /// the raw indices of a palette, which `colors` then holds.
     keeps: bool,
     indexed: bool,
+    /// Which one of `kept` the last decode's is.
+    at: Option<usize>,
     colors: [u32;256],
 }
 /// The most texels the backend is asked to keep of one texture
@@ -187,9 +197,9 @@ impl Decoded {
     }
 }
 impl Textures {
-    const fn new() -> Self { Self { primitive: 0, flush: 1, palette: [0;512], pixels: core::ptr::null_mut(), capacity: 0,
+    const fn new() -> Self { Self { primitive: 0, flush: 1, palette: [0;512], loaded: None, reached: core::cell::Cell::new(None), pixels: core::ptr::null_mut(), capacity: 0,
         raw:core::ptr::null_mut(),raw_capacity:0,serial:0,opaque:None,declared:(1,1),sizes:[0.0;4],last:None,sources:([(0,0);8],0),
-        bytes:None,kept:kept::Kept::new(),keeps:false,indexed:false,colors:[0;256] } }
+        bytes:None,kept:kept::Kept::new(),keeps:false,indexed:false,at:None,colors:[0;256] } }
 
     fn flush(&mut self) { self.last=None; self.flush=self.flush.wrapping_add(1).max(1); }
     /// Whether every texel of a texture, as decoded last, is opaque, with all
@@ -210,8 +220,15 @@ impl Textures {
     fn load(&mut self, ge: &GeState, d: u32, mem: &mut impl PspMemory) -> i32 {
         let blocks = if d & 127 == 64 { 64 } else { d & 63 };
         if blocks == 0 { return 0; }
+        let address = ge.clut_address();
+        let load = (physical(address) >= 0x0800_0000).then_some((address, blocks, self.kept.now));
+        if load.is_some() && self.loaded == load { return 0 }
         self.last = None;
-        if mem.read_words(ge.clut_address(), &mut self.palette[..blocks as usize * 8]).is_none() { -3 } else { 0 }
+        self.reached.set(None);
+        self.loaded = None;
+        if mem.read_words(address, &mut self.palette[..blocks as usize * 8]).is_none() { return -3 }
+        self.loaded = load;
+        0
     }
 
     /// Reads the guest texture, with every mip level the GE could select, laid
@@ -239,7 +256,7 @@ impl Textures {
         (self.last, self.sources.1) = (None, 0);
         let result = match host.buffers.and_then(|b| b.texture) {
             Some(held) => self.decode_kept(ge, registers, vram, host, held)?,
-            None => { (self.keeps, self.indexed) = (false, false); self.decode_again(ge, vram, host)? }
+            None => { (self.keeps, self.indexed, self.at) = (false, false, None); self.decode_again(ge, vram, host)? }
         };
         self.last = Some(Decoded { primitive: self.primitive, registers, declared: self.declared, sizes: self.sizes, result, sources: self.sources });
         Ok(result)
@@ -247,6 +264,7 @@ impl Textures {
     /// The texture from the backend, or decoded for it to keep.
     fn decode_kept(&mut self, ge: &GeState, registers: [u32;30], vram: &mut Vram, host: &Host,
         held: extern "C" fn(*mut c_void, u32) -> i32) -> Result<(u32,u32,u32,*const u8),i32> {
+        self.at = None;
         let key = kept::Key { registers, palette: self.palette_digest(ge) };
         let now = (self.kept.now, vram.written());
         let mut bytes = None;
@@ -274,9 +292,7 @@ impl Textures {
             let entry = *self.kept.entry(i);
             if held(host.user, entry.serial) == 0 { break }
             vram.texels.touch(&entry.sources.0[..entry.sources.1], host);
-            (self.serial, self.declared, self.sizes, self.sources) = (entry.serial, entry.declared, entry.sizes, entry.sources);
-            (self.keeps, self.indexed) = (true, entry.indexed);
-            self.opaque = Some((entry.serial, entry.opaque));
+            self.take(i, &entry);
             // Nothing reads these texels: the backend has them. Only a null
             // pointer would say that there is no texture.
             return Ok((entry.size.0,entry.size.1,entry.size.2,self.colors.as_ptr().cast()));
@@ -287,13 +303,37 @@ impl Textures {
         let opaque = self.keeps && self.opaque(texels, (w*h) as usize);
         match self.bytes {
             // Reading them may have had the backend write them back first.
-            Some(bytes) if self.keeps && self.sources.1 != 0 => self.kept.insert(kept::Entry { key, bytes, sources: self.sources,
+            Some(bytes) if self.keeps && self.sources.1 != 0 => self.at = self.kept.insert(kept::Entry { key, bytes, sources: self.sources,
                 declared: self.declared, sizes: self.sizes, size: (w,h,levels), indexed: self.indexed, opaque, serial: self.serial,
                 seen: (self.kept.now, vram.written()) }),
             // Indices need the backend's palette, whatever becomes of them.
             _ => self.keeps = self.keeps && self.indexed,
         }
         Ok((w,h,levels,texels))
+    }
+    fn take(&mut self, i: usize, entry: &kept::Entry) {
+        (self.serial, self.declared, self.sizes, self.sources) = (entry.serial, entry.declared, entry.sizes, entry.sources);
+        (self.keeps, self.indexed, self.at) = (true, entry.indexed, Some(i));
+        self.opaque = Some((entry.serial, entry.opaque));
+    }
+    /// The kept texture `i` for a draw that had it before, if it is still this
+    /// one and the backend's.
+    fn again(&mut self, i: usize, serial: u32, vram: &mut Vram, host: &Host) -> bool {
+        let Some(held) = host.buffers.and_then(|b| b.texture) else { return false };
+        if !self.kept.is(i, serial) { return false }
+        let now = (self.kept.now, vram.written());
+        let entry = *self.kept.entry(i);
+        let sources = &entry.sources.0[..entry.sources.1];
+        let in_vram = sources.iter().any(|s| s.0 < 0x0800_0000);
+        if entry.seen.0 != now.0 || in_vram && (entry.seen.1 != now.1 || sources.iter().any(|&(at,len)| vram.newer(at,len))) {
+            if Self::digest_of(sources, vram, host) != Some(entry.bytes) { return false }
+            self.kept.entry(i).seen = now;
+        }
+        if held(host.user, serial) == 0 { return false }
+        vram.texels.touch(sources, host);
+        self.last = None;
+        self.take(i, &entry);
+        true
     }
     /// The part of the palette the texture can reach.
     fn palette_digest(&self, ge: &GeState) -> kept::Digest {
@@ -308,7 +348,10 @@ impl Textures {
             _ => 0..1024,
         };
         let words = (entries.start>>half) as usize..((entries.end>>half) as usize).min(512);
-        kept::digest_words(kept::EMPTY, &self.palette[words])
+        if let Some((from, to, digest)) = self.reached.get() { if (from, to) == (words.start, words.end) { return digest } }
+        let digest = kept::digest_words(kept::EMPTY, &self.palette[words.clone()]);
+        self.reached.set(Some((words.start, words.end, digest)));
+        digest
     }
     fn digest_of(sources: &[(u32,u32)], vram: &mut Vram, host: &Host) -> Option<kept::Digest> {
         // What the cache is behind with is as memory has it. Reading it can
@@ -643,6 +686,10 @@ struct Scratch {
     packed_indices: Held,
     triangles: Held,
     uniforms: mesh::Uniforms,
+    prepared: prepared::Store,
+    /// The state of the mesh being drawn, by which to keep what is prepared
+    /// for it, if anything.
+    state: Option<kept::Digest>,
 }
 /// A mesh's vertices, transformed four at a time before its triangles are put
 /// together (`Mesh::of`). What a corner takes with it is worked out for the
@@ -783,6 +830,8 @@ impl Scratch {
             packed_indices: Held { bytes: core::ptr::null_mut(), room: 0 },
             triangles: Held { bytes: core::ptr::null_mut(), room: 0 },
             uniforms: [[0.0; 4]; mesh::VECTORS],
+            prepared: prepared::Store::new(),
+            state: None,
         }
     }
 }
@@ -823,7 +872,7 @@ pub unsafe extern "C" fn ge_destroy(ge: *mut Ge) {
 pub unsafe extern "C" fn ge_reset(ge: *mut Ge) {
     if let Some(g) = ge.as_mut() {
         g.state = GeState::new(); g.derived = Derived::NONE; g.list = List::EMPTY; g.active = false; g.fault = 0; g.stage = 0;
-        g.textures.palette.fill(0); g.textures.flush(); g.textures.kept.changed(); g.kept = Kept::NONE; g.vram = Vram::new(); g.carried = Carried::NONE;
+        g.textures.palette.fill(0); g.textures.loaded = None; g.textures.reached.set(None); g.scratch.prepared.clear(); g.textures.flush(); g.textures.kept.changed(); g.kept = Kept::NONE; g.vram = Vram::new(); g.carried = Carried::NONE;
     }
 }
 
@@ -1448,7 +1497,10 @@ struct Carried { texcoord: [f32;2], normal: [f32;3],
     /// patch says which way it points (ppsspp-ref
     /// TransformUnit::NoteBezierPatch).
     zero_normal: f32 }
-impl Carried { const NONE: Self = Self { texcoord: [0.0;2], normal: [0.0;3], zero_normal: 1.0 }; }
+impl Carried {
+    const NONE: Self = Self { texcoord: [0.0;2], normal: [0.0;3], zero_normal: 1.0 };
+    fn for_mesh(&self, generated: bool) -> ([f32;2],[f32;3],f32) { (self.texcoord, self.normal, if generated { 0.0 } else { self.zero_normal }) }
+}
 
 /// A vertex or a control point as the rest of a draw takes it: scaled, morphed
 /// and skinned.
@@ -2138,10 +2190,78 @@ impl Visitor<'_> {
             }
             let triangles = self.triangles(from..from + run, first, index_size, |part| matches!(part.verdict, Inside(_)))?;
             let vertices = &self.scratch.packed.room(Packing::ROOM).ok_or(-6)?[first as usize*stride..last as usize*stride];
-            self.draw_rows(triangles.len() as u32, ge, mem, None, 0, Some(&Whole { vertices, triangles, at }))?;
+            let whole = Whole { vertices, triangles, at };
+            if !self.draw_prepared(ge, &whole)? { self.draw_rows(triangles.len() as u32, ge, mem, None, 0, Some(&whole))?; }
             from += run;
         }
         Ok(())
+    }
+
+    /// Draws a mesh whose state is one prepared before (prepared.rs); false if
+    /// it is not, or no longer good.
+    fn draw_prepared(&mut self, ge: &GeState, whole: &Whole) -> Result<bool, i32> {
+        let _in = section(Section::State);
+        self.scratch.state = None;
+        if self.within.is_some() || ge.is_clear_mode() { return Ok(false) }
+        let f = ge.vertex_format();
+        let textured = ge.is_texture_enabled();
+        // One of the list's own buffers is looked at each time.
+        if textured && frame_texture(ge, self.vram).is_some() { return Ok(false) }
+        let texgen = if textured { ge.used(0xc0) & 3 } else { 0 };
+        let lit = ge.used(0x17) != 0 || texgen == 2;
+        if lit { self.derived.light(ge, f.has_color(), texgen == 2); }
+        let derived = &*self.derived;
+        let lights = if lit { derived.lights.as_ref() } else { None };
+        let palette = if textured { self.textures.palette_digest(ge) } else { kept::EMPTY };
+        let others = u32::from(texgen == 1 && projective_texgen(ge)) | u32::from(lights.is_some_and(|l| l.separate_specular)) << 1;
+        let key = prepared::Store::key(ge, palette, others);
+        self.scratch.state = Some(key);
+        let Some(one) = self.scratch.prepared.find(&key) else { return Ok(false) };
+        let into = self.vram.target(&self.host, &one.want, one.deep)?;
+        let behind = self.vram.surface(into);
+        if (one.raster.target.depth, one.raster.target.depth_stride) != (behind.depth, behind.depth_stride) { return Ok(false) }
+        let [left, top, right, bottom] = one.raster.scissor;
+        let [x0, y0, x1, y1] = whole.at;
+        let past = |v: f32| (ge_math::floor(v) as i32).saturating_add(1);
+        let reach = [(x0 as i32).max(left as i32), (y0 as i32).max(top as i32), past(x1).min(right as i32 + 1), past(y1).min(bottom as i32 + 1)];
+        let seen = reach[0] < reach[2] && reach[1] < reach[3];
+        if seen {
+            self.stage.set(4);
+            let _in = section(Section::Texture);
+            if let Some(i) = one.texture { if !self.textures.again(i, one.raster.texture_serial, self.vram, &self.host) { return Ok(false) } }
+        }
+        self.scratch.state = None;
+        self.textures.primitive = self.textures.primitive.wrapping_add(1).max(1);
+        prof::count(Count::Meshes, 1);
+        prof::count(Count::MeshTriangles, whole.triangles.len() as u32/3);
+        prof::count(Count::Prepared, 1);
+        prof::registers(ge);
+        if !seen { return Ok(true) }
+        let describing = section(Section::Describe);
+        let place = gesimd::Place::of(&derived.combined, one.fixed.scale, one.fixed.centre, one.fixed.off);
+        let mesh = one.fixed.describe(ge, f, &place, &derived.view_world, lights, self.carried.for_mesh(self.generated_normals),
+            whole.vertices, &mut self.scratch.uniforms);
+        drop(describing);
+        let raster = &mut one.raster;
+        (raster.mesh, raster.primitive) = (&mesh, self.textures.primitive);
+        if one.texture.is_some() {
+            raster.texture = self.textures.colors.as_ptr().cast();
+            raster.palette = if self.textures.indexed { self.textures.colors.as_ptr() } else { core::ptr::null() };
+        }
+        if let Some((mixes, texels, own)) = &one.mixes { mixes.settle(raster, *texels && (*own || mesh.opaque())); }
+        let reach = reach.map(|v| v as u32);
+        let claiming = section(Section::Memory);
+        self.vram.claim(&self.host, into, reach, true)?;
+        let tests = raster.depth_test != 0 && raster.depth_func != 0;
+        let writes = raster.depth_write != 0 && tests;
+        if tests && raster.depth_func != 1 || writes { self.vram.claim_depth(&self.host, &raster.target, reach, writes, false)?; }
+        drop(claiming);
+        self.stage.set(5);
+        let corners = mesh::corners(whole.at);
+        let code = { let _in = section(Section::Backend); prof::count(Count::Backend, 1); (self.draw)(self.user, corners.as_ptr(), corners.len() as u32, whole.triangles.as_ptr(), whole.triangles.len() as u32, raster) };
+        raster.lent_no_more();
+        if code != 0 { return Err(if code < 0 { code } else { -5 }) }
+        Ok(true)
     }
 
     /// The buffer a draw without depth goes into, if it starts inside another
@@ -2407,6 +2527,7 @@ impl Visitor<'_> {
         // texture declares, so the coordinates below are normalized by it.
         // Many draws, those of a blur or an overlay, use no depth: a buffer
         // that has only such draws needs no depth buffer behind it.
+        let want = target;
         let into = self.vram.target(&self.host, &target, uses_depth)?;
         let behind = self.vram.surface(into);
         (target.depth, target.depth_stride) = (behind.depth, behind.depth_stride);
@@ -2541,21 +2662,20 @@ impl Visitor<'_> {
         // The source's alpha, and what it leaves, of what is there.
         let normal_blend = blend && blend_mode == 0x32;
         let mesh;
+        let fixed = prepared::Fixed { scale: vp_scale, centre: vp_center, off: vp_off, uv_scale, uv_off, material: mat_color,
+            fog: fog.then_some((fog_end, fog_slope)), lit: lit_enabled, texgen, source: texgen_src, projective,
+            which: [texgen_which & 3, texgen_which >> 8 & 3], cull: if cull_enabled { 1 + cull_ccw as u32 } else { 0 } };
         if let Some(whole) = whole {
             let _in = section(Section::Describe);
-            let [first, second] = [texgen_which & 3, texgen_which >> 8 & 3];
-            mesh = mesh::Mesh { vertices: whole.vertices.as_ptr(), bytes: whole.vertices.len() as u32,
-                ..mesh::describe(ge, f, ge.vertex_layout(), &mesh::Setup {
-                    place: &place,
-                    uv_scale, uv_off, material: mat_color, fog: fog.then_some((&derived.view_world, fog_end, fog_slope)),
-                    lights: lighting, lit: lit_enabled, texgen, source: texgen_src, projective, which: [first, second],
-                    texcoord: self.carried.texcoord, normal: self.carried.normal, zero_normal: if self.generated_normals { 0.0 } else { self.carried.zero_normal },
-                    cull: if cull_enabled { 1 + cull_ccw as u32 } else { 0 } }, &mut self.scratch.uniforms) };
+            mesh = fixed.describe(ge, f, &place, &derived.view_world, lighting, self.carried.for_mesh(self.generated_normals),
+                whole.vertices, &mut self.scratch.uniforms);
             raster.mesh = &mesh;
         }
         let texture_dirty = core::cell::Cell::new(self.texture_dirty);
         let invalidate_next = core::cell::Cell::new(None::<(u32, u32)>);
         let (vram, host, textures) = (&mut *self.vram, self.host, &mut *self.textures);
+        let state = whole.and_then(|_| self.scratch.state.take());
+        let store = &mut self.scratch.prepared;
         // In the quick mode a depth range matters only where it cuts.
         let inside = |v: &Vertex| v.z*DEPTHS >= minz as f32 && v.z*DEPTHS < maxz as f32 + 1.0;
         let in_range = |v: &[Vertex]| !depth_range || v.iter().all(inside);
@@ -2619,18 +2739,22 @@ impl Visitor<'_> {
                     }
                 }
             }
-            // Many games leave the alpha test and the blending on for what is
-            // opaque. Without them the GPU shades only what stays in sight.
+            // Where all is opaque, neither the alpha test nor the blending may
+            // have anything to do.
+            let mut mixed = None;
             if quick && !clear && (alpha_test || normal_blend) {
+                let mixes = prepared::Mixes { test: alpha, blend, normal: normal_blend };
                 let own = raster.pixel[1][0] == 3.0 && raster.pixel[1][1] > 0.0;
-                let opaque = (!textured || raster.pixel[1][1] <= 0.0 || frame_source.is_none()
-                        && textures.opaque(raster.texture, (raster.texture_width*raster.texture_height) as usize))
-                    && (own || if raster.mesh.is_null() { v.iter().all(|v| v.rgba >> 24 == 255) } else { unsafe { (*raster.mesh).opaque() } });
-                let kept = alpha[3];
-                let passes = (kept - alpha[0])*(alpha[1] - kept)*alpha[2] >= 0.0;
-                raster.pixel[13] = if opaque && passes { [-0.5,255.5,1.0,255.0] } else { alpha };
-                raster.pixel[4][3] = (blend && !(opaque && normal_blend)) as u32 as f32;
+                let texels = !textured || raster.pixel[1][1] <= 0.0 || frame_source.is_none()
+                    && textures.opaque(raster.texture, (raster.texture_width*raster.texture_height) as usize);
+                let opaque = texels && (own || if raster.mesh.is_null() { v.iter().all(|v| v.rgba >> 24 == 255) } else { unsafe { (*raster.mesh).opaque() } });
+                mixes.settle(&mut raster, opaque);
+                mixed = Some((mixes, texels, own));
             }
+            // What the state alone decided is kept as it goes to the backend.
+            let mut keep = |raster: &Raster, textures: &Textures| if let Some(key) = state.filter(|_| frame_source.is_none() && (!textured || textures.at.is_some())) {
+                store.keep(prepared::Prepared::new(key, want, uses_depth, fixed, if textured { textures.at } else { None }, mixed, *raster));
+            };
             // The part of the buffer these can reach takes memory's newest
             // bytes first and is the buffer's own from then on. Only once the
             // texture has been read: one that overlaps the buffer writes it
@@ -2730,6 +2854,7 @@ impl Visitor<'_> {
                 if !order.is_empty() {
                     let kept = (raster.texture_levels,raster.pixel[0],raster.pixel[2][3],raster.pixel[5][3],raster.pixel[6][3]);
                     raster.whole(whole,levels,quick_level,tw,th,projective);
+                    keep(&raster,textures);
                     let code={ let _in = section(Section::Backend); prof::count(Count::Backend, 1); (self.draw)(self.user,v.as_ptr(),v.len() as u32,order.as_ptr(),order.len() as u32,&raster) };
                     (raster.texture_levels,raster.pixel[0],raster.pixel[2][3],raster.pixel[5][3],raster.pixel[6][3]) = kept;
                     return if code==0 { Ok(()) } else { Err(if code<0 {code} else {-5}) };
@@ -2821,6 +2946,7 @@ impl Visitor<'_> {
                 let range = (raster.pixel[5][3],raster.pixel[6][3]);
                 (raster.pixel[5][3],raster.pixel[6][3]) = (0.0,0.0);
                 [raster.pixel[25],raster.pixel[26]] = [[0.0;4];2];
+                keep(&raster, textures);
                 let code = { let _in = section(Section::Backend); prof::count(Count::Backend, 1); (self.draw)(self.user, v.as_ptr(), v.len() as u32, order.as_ptr(), order.len() as u32, &raster) };
                 (raster.pixel[5][3],raster.pixel[6][3]) = range;
                 return if code == 0 { Ok(()) } else { Err(if code < 0 { code } else { -5 }) };

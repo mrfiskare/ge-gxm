@@ -140,10 +140,10 @@ impl Kept {
     /// In place of the one for the same bytes, or the one unused for longest.
     /// Where that one was used only a frame ago, there are more than can be
     /// kept, and all taking turns would keep none: then only a quarter do.
-    pub(crate) fn insert(&mut self, entry: Entry) {
+    pub(crate) fn insert(&mut self, entry: Entry) -> Option<usize> {
         if self.entries.is_null() {
             self.entries = unsafe { malloc(COUNT*core::mem::size_of::<Entry>()) }.cast();
-            if self.entries.is_null() { return }
+            if self.entries.is_null() { return None }
         }
         let mut same = self.next(&entry.key, 0);
         while let Some(i) = same {
@@ -161,6 +161,11 @@ impl Kept {
         self.tick = self.tick.wrapping_add(1);
         self.used[at] = self.tick;
         unsafe { self.entries.add(at).write(entry); }
+        Some(at)
+    }
+    /// Whether entry `at` is still the one with this serial number.
+    pub(crate) fn is(&self, at: usize, serial: u32) -> bool {
+        self.short[at] != 0 && unsafe { (*self.entries.add(at)).serial == serial }
     }
 }
 impl Drop for Kept { fn drop(&mut self) { unsafe { free(self.entries.cast()); } } }

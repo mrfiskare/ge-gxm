@@ -20,8 +20,10 @@ pub(crate) enum Count {
     List, ListSame, ListFound, ListNow,
     /// Meshes whose registers are those of an earlier one.
     States, StatesFound, StatesNow,
+    /// Meshes drawn with a state prepared before.
+    Prepared,
 }
-pub(crate) const COUNTS: usize = 24;
+pub(crate) const COUNTS: usize = 25;
 
 #[cfg(not(feature = "profile"))]
 mod with {
