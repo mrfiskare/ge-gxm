@@ -25,15 +25,15 @@ float4 main(float2 at : TEXCOORD0, uniform sampler2D from : TEXUNIT0,
     float2 pixel = floor((drawn + 0.5) / uTarget.w);
     float2 part = drawn - pixel * uTarget.w + 0.5;
     float place = pixel.y * uTarget.x + pixel.x * uTarget.y + uTarget.z;
-    float row = floor((place + 0.5) / uSource.x);
-    float byte = place - row * uSource.x;
-    float column = floor((byte + 0.5) / uSource.y);
-    float4 first = floor(tex2D(from, (float2(column, row) * uTarget.w + part) * uSource.zw) * 255.0 + 0.5);
+    float rowAt = floor((place + 0.5) / uSource.x);
+    float byte = place - rowAt * uSource.x;
+    float columnAt = floor((byte + 0.5) / uSource.y);
+    float4 first = floor(tex2D(from, (float2(columnAt, rowAt) * uTarget.w + part) * uSource.zw) * 255.0 + 0.5);
     float value;
     if (uSource.y < 3.0) {
         value = dot(floor(first * uCut), uPlace);
         if (uTarget.y > 3.0) {
-            float4 second = floor(tex2D(from, (float2(column + 1.0, row) * uTarget.w + part) * uSource.zw) * 255.0 + 0.5);
+            float4 second = floor(tex2D(from, (float2(columnAt + 1.0, rowAt) * uTarget.w + part) * uSource.zw) * 255.0 + 0.5);
             float2 both = float2(value, dot(floor(second * uCut), uPlace));
             float2 high = floor(both * (1.0 / 256.0));
             float2 low = both - high * 256.0;
@@ -41,7 +41,7 @@ float4 main(float2 at : TEXCOORD0, uniform sampler2D from : TEXUNIT0,
         }
     } else {
         if (uTarget.y > 3.0) return first * (1.0 / 255.0);
-        float2 half_ = byte - column * 4.0 > 1.0 ? first.zw : first.xy;
+        float2 half_ = byte - columnAt * 4.0 > 1.0 ? first.zw : first.xy;
         value = half_.x + half_.y * 256.0;
     }
     float4 bits = floor(value * uShift);
