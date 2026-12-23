@@ -844,6 +844,10 @@ pub struct Ge { state: GeState, list: List, active: bool, fault: u32, stage: u32
     /// whether the backend moves a mesh's vertices itself.
     quick: bool,
     meshes: bool,
+    /// Whether the states of draws are stored, and meshes named for the
+    /// backend to keep (GE_STORE_STATES and GE_NAME_MESHES).
+    stores: bool,
+    names: bool,
     /// States put aside (`ge_save_state`).
     saved: [GeState;SAVED] }
 
@@ -860,7 +864,7 @@ pub extern "C" fn ge_create() -> *mut Ge {
 }
 impl Ge {
     const fn new() -> Self {
-        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, scratch: Scratch::new(), derived: Derived::NONE, on_screen: false, quick: false, meshes: false, saved: [const { GeState::new() };SAVED] }
+        Self { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, vram: Vram::new(), carried: Carried::NONE, scratch: Scratch::new(), derived: Derived::NONE, on_screen: false, quick: false, meshes: false, stores: false, names: false, saved: [const { GeState::new() };SAVED] }
     }
 }
 #[no_mangle]
@@ -1147,6 +1151,10 @@ struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_
     within: Option<(Surface,u32,u32)>,
     quick: bool,
     meshes: bool,
+    stores: bool,
+    /// (For the lookup of meshes, which is still to come.)
+    #[allow(dead_code)]
+    names: bool,
     /// Cached `view * projection` (invalidated on opcodes 0x3c..=0x3f).
     /// Whether any texture/CLUT/transfer register changed since last decode.
     texture_dirty: bool }
@@ -2202,7 +2210,7 @@ impl Visitor<'_> {
     fn draw_prepared(&mut self, ge: &GeState, whole: &Whole) -> Result<bool, i32> {
         let _in = section(Section::State);
         self.scratch.state = None;
-        if self.within.is_some() || ge.is_clear_mode() { return Ok(false) }
+        if !self.stores || self.within.is_some() || ge.is_clear_mode() { return Ok(false) }
         let f = ge.vertex_format();
         let textured = ge.is_texture_enabled();
         // One of the list's own buffers is looked at each time.
@@ -4894,6 +4902,7 @@ pub unsafe extern "C" fn ge_address_translation(ge: *mut Ge, translation: u32) -
 pub unsafe extern "C" fn ge_quick(ge: *mut Ge, quick: i32) {
     let Some(ge) = ge.as_mut() else { return };
     (ge.quick, ge.meshes) = (quick != 0, quick & 2 != 0);
+    (ge.stores, ge.names) = (quick & 4 != 0, quick & 8 != 0);
     // Early, as the game takes more and more of the memory.
     if ge.meshes { ge.scratch.packs(); }
 }
@@ -4955,7 +4964,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     if ge.textures.kept.memory == 0 { ge.textures.kept.changed(); }
     let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
-    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, tile: NO_TILE, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, reach: f32::MAX, within: None, texture_dirty: true };
+    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, tile: NO_TILE, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, stores: ge.stores, names: ge.names, reach: f32::MAX, within: None, texture_dirty: true };
     let walking = section(Section::Walk);
     let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
     drop(walking);

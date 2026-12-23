@@ -215,6 +215,11 @@ int ge_address_translation(Ge *, uint32_t translation);
  * the game left it (`GeRaster.mesh`), many of the list's draws in one. */
 #define GE_QUICK 1
 #define GE_MESHES 2
+/* With GE_MESHES: keep what the registers decide of a mesh's draw for the next
+ * with the same, and name meshes seen before (GeMesh.serial). Neither changes a
+ * picture. */
+#define GE_STORE_STATES 4
+#define GE_NAME_MESHES 8
 void ge_quick(Ge *, int quick);
 /* Copy synchronized guest bytes through any VRAM mirror, wrapping within the
  * mirror. The output must not overlap memory returned by read. Call ge_sync

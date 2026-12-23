@@ -171,6 +171,10 @@ int gpu_init(void) {
 #ifndef SUITE_CORES
 #define SUITE_CORES 0
 #endif
+/* GE_STORE_STATES and GE_NAME_MESHES. */
+#ifndef SUITE_CACHES
+#define SUITE_CACHES 0
+#endif
 static int quick = SUITE_QUICK, threaded;
 void gpu_quick(int how) { quick = how < 0 ? SUITE_QUICK : how; }
 unsigned gpu_meshes(void) {
@@ -186,7 +190,7 @@ unsigned gpu_meshes_held(void) {
 int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, GpuJob *job, const uint32_t **pixels, uint32_t *stride) {
     void (*progress)(const char *, uint32_t, int) = job ? job->progress : NULL;
     if (progress) progress("begin", 0, 0);
-    ge_quick(ge, quick);
+    ge_quick(ge, quick & 2 ? quick | SUITE_CACHES : quick);
     ge_gxm_set_quick(backend, quick != 0);
     ge_gxm_set_ahead(backend, SUITE_AHEAD);
     if (SUITE_THREAD && quick && !threaded) {
