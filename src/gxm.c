@@ -75,6 +75,9 @@ struct GeGxm {
      * stride of its own, made when first asked for. */
     struct { SceGxmShaderPatcherId id; SceGxmFragmentProgram *fs; uint32_t uniforms; int16_t slots[RECAST]; } recast;
     int quick;
+    /* ge_gxm_set_scenes. */
+    void (*scenes)(const GeGxmScene *);
+    GeGxmWork scene_from;
     /* The GPU did not finish a scene in 20 seconds: nothing more is drawn. */
     int stopped;
     /* The buffer the open scene draws into. */
@@ -771,6 +774,36 @@ static int flush_batch(GeGxm *g) {
     return rc;
 }
 
+/* Ends the scene for one who wants to know what the GPU does in it: waits for
+ * the scenes before it, then for both of its halves. */
+static int end_timed(GeGxm *g, const SceGxmNotification *notify) {
+    /* GXM has 512 places for these; no one else here uses the last. */
+    enum { LONGEST_US = 20000000, SCENES_SLOT = 511 };
+    volatile uint32_t *moved = sceGxmGetNotificationRegion() + SCENES_SLOT;
+    int rc = wait_done(g, g->sequence - 1);
+    if (rc) return rc;
+    SceGxmNotification vertices = {.address = moved, .value = *moved + 1};
+    uint32_t from = g->clock(), now;
+    rc = sceGxmEndScene(g->ctx, &vertices, notify);
+    if (rc) return rc;
+    uint32_t returned = g->clock() - from;
+    /* What stops here is found by the caller's own wait. */
+    while ((now = g->clock() - from) < LONGEST_US && *moved != vertices.value) sceKernelDelayThread(20);
+    uint32_t done = now;
+    while ((now = g->clock() - from) < LONGEST_US && !fence_done(*g->completion, notify->value)) sceKernelDelayThread(20);
+    const GeGxmWork *w = &g->work, *f = &g->scene_from;
+    GeGxmScene scene = {.width = g->target.width, .height = g->target.height, .address = g->target.address,
+        .format = g->target.format, .draws = w->draws - f->draws, .submits = w->submits - f->submits,
+        .meshes = w->meshes - f->meshes, .vertex_bytes = w->vertex_bytes - f->vertex_bytes,
+        .end_us = returned, .vertex_us = done, .pixel_us = now};
+    g->scene_from = *w;
+    g->scenes(&scene);
+    return 0;
+}
+static int end_scene(GeGxm *g, const SceGxmNotification *notify) {
+    return g->scenes && g->clock ? end_timed(g, notify) : sceGxmEndScene(g->ctx, NULL, notify);
+}
+
 static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     if (!g->open) {
         if (fence_out) *fence_out = g->sequence;
@@ -785,7 +818,7 @@ static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     g->open = 0;
     uint32_t seq = ++g->sequence;
     SceGxmNotification notify = {.address = g->completion, .value = seq};
-    int rc = sceGxmEndScene(g->ctx, NULL, &notify);
+    int rc = end_scene(g, &notify);
     if (rc) {
         sceGxmFinish(g->ctx);
         *g->completion = seq;
@@ -823,7 +856,7 @@ static int end(GeGxm *g) {
         rc = flush_batch(g);
         g->open = 0;
         SceGxmNotification notify = {.address = g->completion, .value = ++g->sequence};
-        int erc = sceGxmEndScene(g->ctx, NULL, &notify);
+        int erc = end_scene(g, &notify);
         if (!rc) rc = erc;
         if (!erc) {
             int wrc = wait_done(g, notify.value);
@@ -847,6 +880,11 @@ static int end(GeGxm *g) {
 }
 
 void ge_gxm_set_clock(GeGxm *g, uint32_t (*now)(void)) { if (g) g->clock = now; }
+void ge_gxm_set_scenes(GeGxm *g, void (*ended)(const GeGxmScene *)) {
+    if (!g) return;
+    g->scenes = ended;
+    g->scene_from = g->work;
+}
 void ge_gxm_work(const GeGxm *g, GeGxmWork *out) { if (g && out) *out = g->work; }
 
 void ge_gxm_set_quick(GeGxm *g, int quick) { if (g && !g->open) g->quick = quick != 0; }
@@ -1229,6 +1267,7 @@ int ge_gxm_begin(GeGxm *g, unsigned s) {
     g->scale = g->surfaces.scale = s;
     if (g->kept.room) ge_room_frame(g->kept.room);
     memset(&g->work, 0, sizeof g->work);
+    g->scene_from = g->work;
     memset(&g->first, 0, sizeof g->first);
     return rc;
 }
@@ -1484,8 +1523,20 @@ static int read_state(const GeRaster *r, Quick *q) {
     else if (p[15][0] != 1) return 0;
     return 1;
 }
+/* The alpha a buffer has once this is in it (pixel_f.cg heldAlpha): 565 reads
+ * as opaque, 5551 has one bit and 4444 four. */
+static float held_alpha(const GeRaster *r, float alpha) {
+    const float *frame = r->pixel[24];
+    if (!(frame[1] > 0)) return alpha;
+    return frame[0] == 0 ? 255 : frame[0] == 1 ? (alpha >= 128 ? 255 : 0) : frame[0] == 2 ? floorf(alpha/16)*17 : alpha;
+}
+/* The alpha that all of a clear's vertices have, or -1. */
+static float clear_alpha(const GeVertex *v, uint32_t count) {
+    for (uint32_t i = 1; i < count; ++i) if ((v[i].rgba ^ v[0].rgba) >> 24) return -1;
+    return count ? (float)(v[0].rgba >> 24) : -1;
+}
 /* Whether a quick program can do the rest with the state GXM has. */
-static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
+static int quick_state(const GeGxm *g, const GeVertex *v, uint32_t count, const GeRaster *r, Quick *q) {
     const float (*p)[4] = r->pixel;
     /* Dither only hides the steps of a 16-bit buffer, which this has not. */
     if (p[16][3] != 0 || p[12][2] >= 0 || (p[7][3] != 255 && p[7][3] != 0)
@@ -1566,11 +1617,18 @@ static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
         float op = p[15][0];
         unsigned opaque = p[24][1] > 0 && p[24][0] == 0;
         if (op > 2 || op == 0) return 0;
-        unsigned zero = !opaque && (op == 1 || (op == 2 && p[15][1] == 0));
+        float left = op == 2 ? held_alpha(r, p[15][1]) : 0;
+        if (op < 0 && !opaque && p[24][1] > 0) {
+            /* A buffer of 16 bits holds less than the clear's own. */
+            if (!r->clear || (left = clear_alpha(v, count)) < 0) return 0;
+            left = held_alpha(r, left);
+            op = 2;
+        }
+        unsigned zero = !opaque && op > 0 && left == 0;
         if (alpha_used && zero) { /* GXM makes the 0 itself. */
         } else if (op > 0 || opaque) {
             if (alpha_used) return 0;
-            u[2][1] = 0; u[2][2] = opaque ? 1 : op == 2 ? p[15][1]/255 : 0;
+            u[2][1] = 0; u[2][2] = opaque ? 1 : left/255;
         }
         if (q->blend.colorFunc != SCE_GXM_BLEND_FUNC_NONE) {
             q->blend.alphaFunc = SCE_GXM_BLEND_FUNC_ADD;
@@ -1597,9 +1655,10 @@ static float alpha_left(const GeVertex *v, uint32_t count, const GeRaster *r) {
     }
     if (r->clear) {
         if (!count) return -2;
-        for (uint32_t i = 1; i < count; ++i) if ((v[i].rgba ^ v[0].rgba) >> 24) return -1;
-        alpha = v[0].rgba >> 24;
+        alpha = clear_alpha(v, count);
     }
+    if (alpha < 0) return -1;
+    if (r->shader == 3) return held_alpha(r, alpha);
     /* A buffer of 16 bits keeps fewer steps, but these two. */
     return alpha == 0 || alpha == 255 || r->target.format == 3 ? alpha : -1;
 }
@@ -2233,7 +2292,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
             quick.sampling = quick.linear;
             if (sampled && kept && kept->size > kept_size(r) && r->pixel[23][2] < -1)
                 kept_texels = g->kept.memory + kept->at + kept_size(r) + quick_levels(r, &quick)*(palette ? 1 : 4);
-            if (quick_state(g, r, &quick)) {
+            if (quick_state(g, vertices, count, r, &quick)) {
                 if (g->drawn) whole_colour(g->drawn, r, &quick);
                 quick_fragment = quick_program(g, &quick);
             } else if (read_state(r, &quick)) quick_fragment = quick_program(g, &quick);
