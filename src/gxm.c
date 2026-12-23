@@ -2762,7 +2762,7 @@ static GeHeld *keep_mesh(GeGxm *g, const GeMesh *m, const uint16_t *indices, uin
     if (held) { ++g->meshes.again; return held; }
     uint32_t vertices = (m->bytes + 15u) & ~15u, size = vertices + index_count*2u;
     if (!m->vertices || !indices || size > g->meshes.bytes/8
-        || ge_room_take(g->meshes.room, m->serial, size, *g->completion, &held)) return NULL;
+        || ge_room_take(g->meshes.room, m->serial, size, __atomic_load_n(g->completion, __ATOMIC_ACQUIRE), &held)) return NULL;
     uint8_t *to = g->meshes.memory + held->at;
     memcpy(to, m->vertices, m->bytes);
     memcpy(to + vertices, indices, index_count*2u);
