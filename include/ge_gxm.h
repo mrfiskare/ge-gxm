@@ -109,6 +109,16 @@ typedef struct {
 void ge_gxm_work(const GeGxm *, GeGxmWork *);
 /* A clock in microseconds for wait_us and draw_us, which stay 0 without one. */
 void ge_gxm_set_clock(GeGxm *, uint32_t (*now)(void));
+/* One scene as the GPU drew it: what is in it, and when, after it was handed
+ * over, the call came back, its vertices were done and its pixels were. */
+typedef struct {
+    uint32_t width, height, address, format, draws, submits, meshes, vertex_bytes;
+    uint32_t end_us, vertex_us, pixel_us;
+} GeGxmScene;
+/* Calls this for every scene, NULL for none. For looking into a frame only: it
+ * needs the clock, and the processor waits for each scene by itself, which
+ * makes the frame slower. */
+void ge_gxm_set_scenes(GeGxm *, void (*ended)(const GeGxmScene *));
 /* Ends the open scene with a fragment notification without waiting on the CPU.
  * Sets *fence_out to the submitted fence sequence when non-NULL. */
 int ge_gxm_end_async(GeGxm *, uint32_t *fence_out);
