@@ -990,9 +990,8 @@ impl PspMemory for Memory {
     }
     fn read_words(&mut self, address: u32, out: &mut [u32]) -> Option<()> {
         let bytes = self.bytes(address, out.len().checked_mul(4)?)?;
-        for (v, src) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-            *v = u32::from_le_bytes(src.try_into().ok()?);
-        }
+        // (Both sides are little endian.)
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len()); }
         Some(())
     }
 }

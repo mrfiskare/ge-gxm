@@ -26,32 +26,52 @@ pub(crate) struct List {
 pub(crate) enum Walked { Stalled, Finished, Paused, Budget, BadAddress(u32), Failed }
 
 /// Commands are read a block at a time.
-struct Window { words: [u32;64], start: u32, count: u32 }
+struct Window { words: [u32;PAGE as usize], start: u32, count: u32 }
+/// Two blocks: a list that calls another is still there when that returns.
+struct Windows { two: [Window;2], now: usize }
+/// The words of a kilobyte, which is what a host that keeps memory in pieces
+/// has of it at least.
+const PAGE: u32 = 256;
 impl Window {
+    #[inline(always)]
+    fn has(&self, pc: u32) -> bool { pc.wrapping_sub(self.start) < self.count*4 }
+}
+impl Windows {
+    const fn new() -> Self { Self { two: [const { Window { words: [0;PAGE as usize], start: 0, count: 0 } };2], now: 0 } }
+    fn forget(&mut self) { for window in &mut self.two { window.count = 0; } }
     /// The words read already from this one on, at most `most`.
     fn rest(&self, pc: u32, most: u32) -> &[u32] {
-        let from = pc.wrapping_sub(self.start)/4;
-        &self.words[from as usize..(from + most.min(self.count - from)) as usize]
+        let window = &self.two[self.now];
+        let from = pc.wrapping_sub(window.start)/4;
+        &window.words[from as usize..(from + most.min(window.count - from)) as usize]
     }
+    #[inline(always)]
     fn word(&mut self, mem: &mut impl PspMemory, pc: u32) -> Option<u32> {
-        if pc.wrapping_sub(self.start) >= self.count*4 {
-            // More of them at a time where the list just goes on.
-            let on = self.count != 0 && pc == self.start.wrapping_add(self.count*4);
-            let short = 16 - (pc/4)%16;
-            let long = if on { 64 - (pc/4)%64 } else { short };
-            self.start = pc;
-            self.count = long;
-            if long > short && mem.read_words(pc, &mut self.words[..long as usize]).is_none() { self.count = short; }
-            else if long > short { return Some(self.words[0]) }
-            if mem.read_words(pc, &mut self.words[..short as usize]).is_none() {
-                // The end of memory may come sooner than the block's.
-                self.count = 1;
-                if mem.read_words(pc, &mut self.words[..1]).is_none() { self.count = 0; return None }
-            }
-            crate::prof::count(crate::prof::Count::Words, self.count);
-            crate::prof::read(crate::prof::Count::List, pc, unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast(), 4*self.count as usize) });
+        if !self.two[self.now].has(pc) { self.read(mem, pc)? }
+        let window = &self.two[self.now];
+        Some(window.words[(pc.wrapping_sub(window.start)/4) as usize])
+    }
+    /// Four times as many words where the list just goes on: a list that is
+    /// called has a few, one that calls no others has thousands.
+    #[inline(never)]
+    fn read(&mut self, mem: &mut impl PspMemory, pc: u32) -> Option<()> {
+        let window = &self.two[self.now];
+        let on = window.count != 0 && pc == window.start.wrapping_add(window.count*4);
+        let block = if !on { 16 } else if window.count <= 16 { 64 } else { PAGE };
+        if !on {
+            self.now ^= 1;
+            if self.two[self.now].has(pc) { return Some(()) }
         }
-        Some(self.words[(pc.wrapping_sub(self.start)/4) as usize])
+        let window = &mut self.two[self.now];
+        let short = 16 - (pc/4)%16;
+        let long = block - (pc/4)%block;
+        window.start = pc;
+        // The end of memory may come sooner than the block's.
+        window.count = [long, short, 1].into_iter().find(|&n| mem.read_words(pc, &mut window.words[..n as usize]).is_some()).unwrap_or(0);
+        if window.count == 0 { return None }
+        crate::prof::count(crate::prof::Count::Words, window.count);
+        crate::prof::read(crate::prof::Count::List, pc, unsafe { core::slice::from_raw_parts(window.words.as_ptr().cast(), 4*window.count as usize) });
+        Some(())
     }
 }
 
@@ -65,40 +85,49 @@ static ONLY_A_REGISTER: [bool;256] = {
     only
 };
 
+/// The BASE command that is in force.
+fn base(ge: &GeState) -> Command { Command(u32::from(op::BASE) << 24 | ge.register(op::BASE)) }
+
 /// Whether a list may go on there.
 fn valid(address: u32) -> bool {
     matches!(address, 0x0400_0000..=0x047f_ffff | 0x0800_0000..=0x0bff_ffff | 0x0001_0000..=0x0001_3fff)
 }
 
 /// The commands that do nothing at all when their register has the value
-/// already: 1, or 3 for a texture's, which is looked at again all the same. A
-/// matrix's number says where its next one goes each time, and one that is not
-/// supported is refused.
-static NOTHING_NEW: [u8;256] = {
-    let mut nothing = [0;256];
+/// already. A matrix's number says where its next one goes each time, and one
+/// that is not supported is refused.
+static NOTHING_NEW: [bool;256] = {
+    let mut nothing = [false;256];
     let mut i = 0;
     while i < 256 {
-        let new = !ONLY_A_REGISTER[i] || matches!(i, 0x2a..=0x2b | 0x3a..=0x41 | 0xf0..=0xf9) || !crate::supported(i as u8, 0);
-        nothing[i] = if new { 0 } else if matches!(i, 0xa0..=0xc9) { 3 } else { 1 };
+        nothing[i] = ONLY_A_REGISTER[i] && !matches!(i, 0x2a..=0x2b | 0x3a..=0x41 | 0xf0..=0xf9) && crate::supported(i as u8, 0);
         i += 1;
     }
     nothing
 };
-/// How many of these words do nothing, and whether one of them was a
-/// texture's. Games set the same state again before every draw.
-#[inline(always)]
-fn nothing(words: &[u32], registers: &[u32;256]) -> (usize, bool) {
-    let mut seen = 0;
-    let mut n = 0;
-    for &word in words {
-        if word != 0 {
-            let opcode = (word >> 24) as usize;
-            if registers[opcode] != word & 0xff_ffff || NOTHING_NEW[opcode] == 0 { break }
-            seen |= NOTHING_NEW[opcode];
-        }
-        n += 1;
+/// For each opcode the word that would do nothing now, or one of another
+/// opcode if there is none. Games set the same state again before every draw,
+/// and leave room in their lists that is zero.
+struct Same([u32;256]);
+impl Same {
+    fn of(registers: &[u32;256]) -> Self {
+        let mut same = Self(core::array::from_fn(|i| if NOTHING_NEW[i] { (i as u32) << 24 | registers[i] } else { !((i as u32) << 24) }));
+        same.0[op::NOP as usize] = 0;
+        same
     }
-    (n, seen & 2 != 0)
+    #[inline(always)]
+    fn set(&mut self, command: Command) {
+        let opcode = command.opcode() as usize;
+        if opcode != op::NOP as usize && NOTHING_NEW[opcode] { self.0[opcode] = command.0; }
+    }
+    /// How many of these words, from the first on, do nothing.
+    #[inline(always)]
+    fn nothing(&self, words: &[u32]) -> usize {
+        let new = |word: u32| word ^ self.0[(word >> 24) as usize];
+        let (fours, _) = words.as_chunks::<4>();
+        let n = 4*fours.iter().take_while(|w| new(w[0]) | new(w[1]) | new(w[2]) | new(w[3]) == 0).count();
+        n + words[n..].iter().take(4).take_while(|&&word| new(word) == 0).count()
+    }
 }
 
 impl List {
@@ -137,7 +166,8 @@ impl List {
     }
 
     fn run(&mut self, ge: &mut GeState, mem: &mut impl PspMemory, visitor: &mut Visitor, stall: u32, budget: u32) -> Walked {
-        let mut window = Window { words: [0;64], start: 0, count: 0 };
+        let mut window = Windows::new();
+        let mut same = Same::of(ge.registers());
         let mut left = budget;
         while left != 0 {
             let mut pc = self.pc;
@@ -151,9 +181,7 @@ impl List {
             let mut other = None;
             let mut i = 0;
             loop {
-                let (skipped, texture) = nothing(&words[i..], ge.registers());
-                visitor.texture_dirty |= texture;
-                i += skipped;
+                i += same.nothing(&words[i..]);
                 let Some(&word) = words.get(i) else { break };
                 i += 1;
                 command = Command(word);
@@ -178,6 +206,7 @@ impl List {
                         self.pc = pc.wrapping_add(4*(i as u32 - 1));
                         if visitor.holds_up(command, ge) && visitor.draw_waiting(ge, mem) != 0 { return Walked::Failed }
                         ge.set_plain_register(command);
+                        same.set(command);
                         if !visitor.register(command) { return Walked::Failed }
                         continue
                     }
@@ -221,7 +250,7 @@ impl List {
                     if valid(target) && self.calls() < 2
                         && self.push(Return { address: next, offset: ge.offset, base: None }) { next = target; }
                 }
-                op::RET => if let Some(back) = self.pop(ge) { next = back; },
+                op::RET => if let Some(back) = self.pop(ge) { next = back; same.set(base(ge)); },
                 op::END => {
                     let before = window.word(mem, pc.wrapping_sub(4)).map_or(Command(0), Command);
                     match before.opcode() {
@@ -246,7 +275,7 @@ impl List {
                                     let base = Some(ge.register(op::BASE));
                                     if self.push(Return { address: next, offset: ge.offset, base }) { next = target; }
                                 }
-                                0x12 => if let Some(back) = self.pop(ge) { next = back; },
+                                0x12 => if let Some(back) = self.pop(ge) { next = back; same.set(base(ge)); },
                                 // Handlers and barriers are for whoever runs the lists.
                                 _ => (),
                             }
@@ -265,7 +294,7 @@ impl List {
                 op::PRIM | BOUNDING_BOX => ge.advance_after_draw(data & 0xffff),
                 op::BEZIER | op::SPLINE => ge.advance_after_draw(nativeres_core::patch::Surface::point_count(data)),
                 // The list itself may have been written.
-                op::TRANSFER_START => window.count = 0,
+                op::TRANSFER_START => window.forget(),
                 _ => (),
             }
             self.pc = next;
