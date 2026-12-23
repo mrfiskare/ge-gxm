@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef GE_H
 #define GE_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +41,11 @@ typedef struct {
     uint32_t lights, bones, texgen, cull;
     const float (*uniforms)[4];
     uint32_t vectors;
+    /* Names these bytes together with the indices the draw comes with, for the
+     * backend to keep them; 0 for neither. Those of a mesh it still holds
+     * (GeBuffers.mesh_held) need not be there: `vertices` and the indices may
+     * be NULL then, but `bytes` and the number of indices are the same. */
+    uint32_t serial;
 } GeMesh;
 typedef struct {
     uint32_t clear, depth_test, depth_func, depth_write, color_write, blend;
@@ -167,6 +173,8 @@ int ge_run_memory(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, GeDraw
  * guest memory has its values, or with NULL the one used longest ago: 1, 0 if
  * there was none, or an error. With it, neither `reserve` nor `aside` may give
  * up depth on its own: a later frame may still test against it.
+ * `mesh_held`, which may be NULL, says the same of the mesh with this serial number;
+ * it holds that one until the list's end.
  * With `recasts`, a buffer takes over what another one has of the same bytes of
  * video memory by a draw with `shader` 5: `source` is that buffer, and texture
  * coordinates are the target's own pixels. Each becomes what it is once the
@@ -181,6 +189,7 @@ typedef struct {
     int (*aside)(void *, const GeSurface *);
     int (*forget_depth)(void *, const GeSurface *);
     uint32_t recasts;
+    int (*mesh_held)(void *, uint32_t serial);
 } GeBuffers;
 int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
 /* Call before anything but the list touches video memory: the CPU, or a
@@ -211,6 +220,13 @@ void ge_quick(Ge *, int quick);
  * mirror. The output must not overlap memory returned by read. Call ge_sync
  * first so rendered pixels are visible; this function does not submit draws. */
 int ge_vram_read(const Ge *, uint32_t address, uint8_t *dest, uint32_t bytes, GeRead read, void *user);
+/* The sizes and last fields of what the two halves of the renderer hand each
+ * other, as the front end was built with them. A backend compares them with its
+ * own, GE_LAYOUT, and refuses to start if one differs. */
+#define GE_LAYOUTS 7
+void ge_layout(uint32_t out[GE_LAYOUTS]);
+#define GE_LAYOUT {sizeof(GeVertex), sizeof(GeRaster), offsetof(GeRaster, mesh), sizeof(GeMesh), offsetof(GeMesh, serial), \
+    sizeof(GeBuffers), offsetof(GeBuffers, mesh_held)}
 /* Only in a build with the Cargo feature "profile": where ge_run_buffers spends
  * its time. With a clock, in any unit, each part's own time is added up,
  * without that of the parts it calls. Call `frame` after each frame that is

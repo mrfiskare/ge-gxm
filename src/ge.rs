@@ -4847,6 +4847,14 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     }
 }
 
+/// `GE_LAYOUT` of ge.h, for the backend to compare.
+#[no_mangle]
+pub unsafe extern "C" fn ge_layout(out: *mut [u32; 7]) {
+    use core::mem::{offset_of, size_of};
+    *out = [size_of::<Vertex>(), size_of::<Raster>(), offset_of!(Raster, mesh), size_of::<mesh::Mesh>(), offset_of!(mesh::Mesh, serial),
+        size_of::<Buffers>(), offset_of!(Buffers, mesh_held)].map(|n| n as u32);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ge_fault(ge: *const Ge) -> u32 { ge.as_ref().map_or(0, |ge| ge.fault) }
 
@@ -4943,7 +4951,7 @@ mod tests {
         fn run(&mut self, ge: &mut Ge, words: &[u32]) {
             for (i, word) in words.iter().enumerate() { self.ram[4*i..4*i+4].copy_from_slice(&word.to_le_bytes()); }
             let buffers = Buffers { reserve: Self::reserve, store: Self::store, forget: Self::forget, depth: None,
-                texture: if self.held > 0 { Some(Self::held) } else { None }, aside: None, forget_depth: None, recasts: 0 };
+                texture: if self.held > 0 { Some(Self::held) } else { None }, aside: None, forget_depth: None, recasts: 0, mesh_held: None };
             assert_eq!(unsafe { ge_start(ge, BASE) }, 0);
             assert_eq!(unsafe { ge_run_buffers(ge, 0, 1<<20, Some(Self::read), Some(Self::write), &buffers, Some(Self::draw), (self as *mut Self).cast()) }, 0,
                 "fault {:08x}", ge.fault);
@@ -5182,7 +5190,7 @@ mod tests {
         host.rig.words(0, &[0x1008_0000, 0x0100_1000, 0x1280_011c, 0x9c00_0000, 0x9d00_0200, 0xd200_0003,
             0x1600_0000 | region << 10 | 1023, 0xd500_0000 | bottom << 10 | 479, 0x0403_0003, 0x0f00_0000, 0x0c00_0000]);
         let mut ge = Ge::new();
-        let buffers = Buffers { reserve, store, forget, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0 };
+        let buffers = Buffers { reserve, store, forget, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None };
         unsafe {
             assert_eq!(ge_start(&mut ge, BASE), 0);
             assert_eq!(ge_run_buffers(&mut ge, 0, 1024, Some(read_h), Some(write_h), &buffers, Some(draw_h), (&mut host as *mut Host).cast()), 0);
@@ -5906,7 +5914,7 @@ mod tests {
             }
             write(unsafe { &raw mut (*p.cast::<Seen>()).0 }.cast(), address, n)
         }
-        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0 };
+        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None };
         let mut rig = Rig::new();
         // 64x64 ABGR5551 = 8192 B (fits): draw, draw, TEXFLUSH, draw.
         // Then 128x64 ABGR5551 = 16384 B (exceeds 8 KiB): draw -> 0.
@@ -6873,7 +6881,7 @@ mod tests {
             unsafe { let r = &mut *p.cast::<Replay>(); r.calls[3] += 1; *values = r.blank.as_ptr(); *across = 1024; }
             rows as i32
         }
-        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None, aside: None, forget_depth: None, recasts: 0 };
+        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None };
         let trace = std::env::var("TRACE").ok().and_then(|t| t.split_once('-').map(|(a,b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((1,0));
         let at = std::env::var("AT").ok().and_then(|t| t.split_once(',').map(|(a,b)| (a.parse().unwrap(), b.parse().unwrap())));
         let Ok(path) = std::env::var("DUMPS") else { return };
@@ -7197,7 +7205,7 @@ mod tests {
                 m.ram[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
             let mut ge = Ge::new();
-            let buffers = Buffers { reserve: reserve_m, store: store_m, forget: forget_m, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0 };
+            let buffers = Buffers { reserve: reserve_m, store: store_m, forget: forget_m, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None };
             assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
             let user = (&mut m as *mut MirrorRig).cast();
             assert_eq!(unsafe { ge_run_buffers(&mut ge, 0, 100, Some(read_m), Some(write_m), &buffers, Some(draw_m), user) }, 0);
@@ -7266,7 +7274,7 @@ mod tests {
                 c.ram[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
             let mut ge = Ge::new();
-            let buffers = Buffers { reserve: reserve_c, store: store_c, forget: forget_c, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0 };
+            let buffers = Buffers { reserve: reserve_c, store: store_c, forget: forget_c, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None };
             assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
             let user = (&mut c as *mut Cap).cast();
             assert_eq!(unsafe { ge_run_buffers(&mut ge, 0, 100, Some(read_c), None, &buffers, Some(draw_c), user) }, 0);

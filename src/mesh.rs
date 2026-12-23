@@ -19,6 +19,7 @@ pub struct Mesh {
     pub position: u32, pub texcoord: u32, pub color: u32, pub normal: u32, pub weights: u32,
     pub lights: u32, pub bones: u32, pub texgen: u32, pub cull: u32,
     pub uniforms: *const [f32; 4], pub vectors: u32,
+    pub serial: u32,
 }
 impl Mesh {
     /// Whether all of its vertices leave the vertex program opaque.
@@ -367,7 +368,7 @@ pub fn describe(ge: &GeState, f: VertexFormat, layout: &VertexLayout, s: &Setup,
         position: layout.position_offset, texcoord: layout.texcoord_offset.unwrap_or(NOWHERE), color: layout.color_offset.unwrap_or(NOWHERE),
         normal: layout.normal_offset.unwrap_or(NOWHERE), weights: if weights != 0 { 0 } else { NOWHERE },
         lights, bones: match weights { 0 => 0, 1..=4 => 4, _ => 8 }, texgen: s.texgen, cull: s.cull,
-        uniforms: out.as_ptr(), vectors: vectors as u32 }
+        uniforms: out.as_ptr(), vectors: vectors as u32, serial: 0 }
 }
 
 /// The corners of the pixels a mesh covers, for all that asks where a draw is.

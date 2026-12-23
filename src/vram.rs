@@ -109,6 +109,7 @@ pub struct Buffers {
     pub(crate) aside: Option<extern "C" fn(*mut c_void, *const Surface) -> i32>,
     pub(crate) forget_depth: Option<extern "C" fn(*mut c_void, *const Surface) -> i32>,
     pub(crate) recasts: u32,
+    pub(crate) mesh_held: Option<extern "C" fn(*mut c_void, u32) -> i32>,
 }
 
 /// The callbacks one submission came with.
@@ -1415,7 +1416,7 @@ mod tests {
         s.depth.insert(s.deep.remove(i), vec![0; 1024*512]);
         1
     }
-    const CALLS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None, aside: None, forget_depth: Some(forget_depth), recasts: 0 };
+    const CALLS: Buffers = Buffers { reserve, store, forget, depth: Some(depth), texture: None, aside: None, forget_depth: Some(forget_depth), recasts: 0, mesh_held: None };
 
     struct List { words: Vec<u32>, data: Vec<u32> }
     impl List {

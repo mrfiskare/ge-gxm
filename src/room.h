@@ -2,13 +2,14 @@
 #ifndef GE_ROOM_H
 #define GE_ROOM_H
 #include <stdint.h>
-/* The front end's side of keeping textures in the backend's memory (room.rs):
+/* The front end's side of keeping textures or meshes in the backend's memory (room.rs):
  * which place each gets, and which make room. */
 typedef struct GeRoom GeRoom;
 /* A kept texture: where it lies, how much room it takes, the last scene that
  * samples it, which the backend sets, and the last frame that asked for it. */
 typedef struct { uint32_t serial, at, size, used, frame; } GeHeld;
-/* No texture takes more than `largest` bytes. NULL without memory. */
+/* No texture takes more than `largest` bytes. With 0, for meshes, there is
+ * never one to wait for: what finds no place gets -6. NULL without memory. */
 GeRoom *ge_room_create(uint32_t bytes, uint32_t largest);
 void ge_room_destroy(GeRoom *);
 void ge_room_frame(GeRoom *);
