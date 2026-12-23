@@ -73,6 +73,15 @@ void ge_gxm_set_quick(GeGxm *, int quick);
  * 1, unless told otherwise, up to 15. A Vita can take more; Vita3K 4691 draws
  * some recorded frames wrong with more than one. */
 void ge_gxm_set_ahead(GeGxm *, unsigned scenes);
+/* In the quick mode, has a thread of its own make the draws, beside the lists'
+ * walk: on these cores (0 for any) and with this priority, 0 for no thread, as
+ * at first. `queue_bytes`, a power of two, is the room for draws that wait: at
+ * least 128 KiB, which quick mode takes anyway. The context is that thread's
+ * until ge_gxm_end or ge_gxm_end_async returns. Not while a scene is open. */
+int ge_gxm_set_thread(GeGxm *, int cores, int priority, uint32_t queue_bytes);
+/* In the quick mode draws may be made later than the run that has them, so
+ * what goes wrong with one may only be told by a later call, at the latest by
+ * the one that ends the frame. */
 /* What GXM last said to a quick program it could not make, or 0. Its draws take
  * the longer program instead, which costs several times the GPU's time. All of
  * the renderer's programs need more than 64 KiB of the shader patcher's
@@ -105,7 +114,12 @@ typedef struct {
     uint32_t draw_us;
     /* Those of `draws` whose vertices the GPU moves (GeRaster.mesh). */
     uint32_t meshes;
+    /* With ge_gxm_set_thread the time in draw_us, and of wait_us what draws
+     * waited, passes beside the lists' walk. This is what the walk waited for
+     * that thread, which is all it still costs it. */
+    uint32_t behind_us;
 } GeGxmWork;
+/* (Complete once the frame has ended.) */
 void ge_gxm_work(const GeGxm *, GeGxmWork *);
 /* A clock in microseconds for wait_us and draw_us, which stay 0 without one. */
 void ge_gxm_set_clock(GeGxm *, uint32_t (*now)(void));

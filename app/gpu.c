@@ -163,7 +163,14 @@ int gpu_init(void) {
 #ifndef SUITE_AHEAD
 #define SUITE_AHEAD 1
 #endif
-static int quick = SUITE_QUICK;
+/* The priority of the thread that makes quick mode's draws, 0 for none. */
+#ifndef SUITE_THREAD
+#define SUITE_THREAD 0
+#endif
+#ifndef SUITE_CORES
+#define SUITE_CORES 0
+#endif
+static int quick = SUITE_QUICK, threaded;
 void gpu_quick(int how) { quick = how < 0 ? SUITE_QUICK : how; }
 unsigned gpu_meshes(void) {
     GeGxmWork work = {0};
@@ -176,6 +183,10 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, G
     ge_quick(ge, quick);
     ge_gxm_set_quick(backend, quick != 0);
     ge_gxm_set_ahead(backend, SUITE_AHEAD);
+    if (SUITE_THREAD && quick && !threaded) {
+        CALL(ge_gxm_set_thread(backend, SUITE_CORES, SUITE_THREAD, 256*1024));
+        threaded = 1;
+    }
     CALL(ge_gxm_begin(backend, scale));
     /* A job's list stops wherever the CPU wrote to memory between draws. */
     uint32_t stall = job ? job->next(job->user) : 0;

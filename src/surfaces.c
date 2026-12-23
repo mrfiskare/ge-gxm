@@ -84,15 +84,18 @@ Color *surfaces_color_by_address(Surfaces *s, uint32_t address) {
 static int fits(const Depth *d, const Surfaces *s, const GeSurface *want) {
     return d->width >= want->stride*s->scale && d->height >= want->height*s->scale;
 }
+static unsigned depth_index(const Surfaces *s, const GeSurface *want) {
+    unsigned i = 0;
+    while (i < DEPTHS && !(s->depths[i].bytes && s->depths[i].address == want->depth
+                           && s->depths[i].stride == want->depth_stride && fits(&s->depths[i], s, want))) ++i;
+    return i;
+}
+int surfaces_depth_fits(const Surfaces *s, const GeSurface *want) { return depth_index(s, want) < DEPTHS; }
 Depth *surfaces_depth(Surfaces *s, const GeSurface *want) {
-    for (unsigned i = 0; i < DEPTHS; ++i) {
-        Depth *d = &s->depths[i];
-        if (d->bytes && d->address == want->depth && d->stride == want->depth_stride && fits(d, s, want)) {
-            d->wanted = ++s->clock;
-            return d;
-        }
-    }
-    return NULL;
+    unsigned i = depth_index(s, want);
+    if (i == DEPTHS) return NULL;
+    s->depths[i].wanted = ++s->clock;
+    return &s->depths[i];
 }
 
 const Depth *surfaces_depth_at(const Surfaces *s, uint32_t address, uint32_t stride) {

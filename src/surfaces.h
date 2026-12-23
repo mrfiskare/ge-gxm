@@ -55,6 +55,8 @@ void surfaces_destroy(Surfaces *);
 Color *surfaces_color(Surfaces *, const GeSurface *);
 Color *surfaces_color_by_address(Surfaces *, uint32_t address);
 Depth *surfaces_depth(Surfaces *, const GeSurface *);
+/* Whether there is one, without counting as a use of it. */
+int surfaces_depth_fits(const Surfaces *, const GeSurface *want);
 /* The depth buffer at this place in video memory, whichever of its mirrors
  * names it and however large it is. */
 const Depth *surfaces_depth_at(const Surfaces *, uint32_t address, uint32_t stride);

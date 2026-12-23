@@ -27,8 +27,8 @@ enum { BATCH_MAX_TRIS = 256, INDEX_COUNT = BATCH_MAX_TRIS * 3, INDEX_BYTES = IND
      * bones and texture coordinates, and a vertex program for each of the
      * GE's formats they are used with. `vs` in the state is this and more. */
     MESH_PROGRAMS = 27, MESH_FORMATS = 128, MESH = 4,
-    /* The draws that wait (Queued). */
-    QUEUE_BYTES = 128*1024,
+    /* The draws that wait (Queued), and how many the thread is told of at once. */
+    QUEUE_BYTES = 128*1024, TELL_BYTES = 8*1024,
     MAX_ARENA_SEGMENTS = 16 };
 #ifndef ENABLE_LIN_BATCH
 #define ENABLE_LIN_BATCH 0
@@ -62,10 +62,31 @@ static int float4_slot(const SceGxmProgram *program, const char *name, unsigned 
 }
 /* A digest of a texture's texels, if anyone asked for it. */
 typedef struct { uint32_t sum[4], known; } Sum;
+/* Draws that wait to be made: `bytes` each, with what the front end only lends
+ * them behind. A console's processor has room for the way of a draw through
+ * either half of the renderer, but not through both: one after the other,
+ * every draw would bring all of it in again. */
+typedef struct { uint32_t bytes, count, index_count; Texture *held; GeRaster raster; GeMesh mesh; } Queued;
+#define NO_DRAW 0xffffffffu
+static int drain(GeGxm *g);
+static void draw_thread_ends(GeGxm *g);
 struct GeGxm {
     SceGxmContext *ctx;
-    /* Draws not made yet (Queued), and what went wrong with the last. */
-    struct { uint8_t *memory; uint32_t used; int error; } queue;
+    /* Draws not made yet (Queued): how many bytes have been put there, how many
+     * of them the thread that makes them knows of, and how many it is done
+     * with, all counted on past the end. */
+    struct {
+        uint8_t *memory;
+        uint32_t size, put, told, made;
+        /* What went wrong with the first draw that failed. */
+        int error;
+        /* The texture of the draw being made, which had its place before. */
+        Texture *held;
+        /* The thread, 0 without; what each side sleeps on, and whether it does;
+         * and what the front end waits for. */
+        int thread, more, done;
+        uint32_t asleep, waiting, wanted, quit;
+    } queue;
     SceGxmShaderPatcher *patch;
     SceGxmShaderPatcherId ids[QUICK_IDS+QUICK_PROGRAMS];
     SceGxmVertexProgram *vs[4];
@@ -375,7 +396,7 @@ static int split(GeGxm *g);
 /* The texture of this draw, put with the others if it is new. May end the
  * open scene, where it samples the one that makes room. */
 static int keep(GeGxm *g, const GeRaster *r, Texture **out) {
-    Texture *t = ge_room_find(g->kept.room, r->texture_serial);
+    Texture *t = g->queue.held ? g->queue.held : ge_room_find(g->kept.room, r->texture_serial);
     if (!t) {
         uint32_t texel = r->palette ? 1 : 4, width = r->texture_width, pitch = width < 8 ? 8 : width;
         uint32_t before = r->palette ? PALETTE_BYTES : 0;
@@ -414,6 +435,7 @@ static int keep(GeGxm *g, const GeRaster *r, Texture **out) {
 
 void ge_gxm_destroy(GeGxm *g) {
     if (!g) return;
+    draw_thread_ends(g);
     for (unsigned i = 0; i < sizeof(g->fs)/sizeof(g->fs[0]); ++i)
         if (g->fs[i]) sceGxmShaderPatcherReleaseFragmentProgram(g->patch, g->fs[i]);
     for (unsigned i = 0; i < sizeof(g->vs)/sizeof(g->vs[0]); ++i)
@@ -897,10 +919,12 @@ void ge_gxm_set_scenes(GeGxm *g, void (*ended)(const GeGxmScene *)) {
 void ge_gxm_work(const GeGxm *g, GeGxmWork *out) { if (g && out) *out = g->work; }
 
 void ge_gxm_set_quick(GeGxm *g, int quick) {
-    if (!g || g->open) return;
+    if (!g) return;
+    drain(g);
+    if (g->open) return;
     g->quick = quick != 0;
     /* Without it every draw is made at once. */
-    if (quick && !g->queue.memory) g->queue.memory = malloc(QUEUE_BYTES);
+    if (quick && !g->queue.memory && (g->queue.memory = malloc(QUEUE_BYTES))) g->queue.size = QUEUE_BYTES;
 }
 void ge_gxm_set_ahead(GeGxm *g, unsigned scenes) {
     if (g) g->ahead = scenes < 1 ? 1 : scenes < MAX_ARENA_SEGMENTS ? scenes : MAX_ARENA_SEGMENTS - 1;
@@ -908,6 +932,7 @@ void ge_gxm_set_ahead(GeGxm *g, unsigned scenes) {
 int ge_gxm_quick_error(const GeGxm *g) { return g ? g->quick_error : -1; }
 void ge_gxm_set_notification(GeGxm *g, volatile uint32_t *slot) {
     if (!g || !slot) return;
+    drain(g);
     end(g);
     g->completion = slot;
     g->sequence = 0;
@@ -918,7 +943,10 @@ void ge_gxm_set_notification(GeGxm *g, volatile uint32_t *slot) {
 
 int ge_gxm_end_async(GeGxm *g, uint32_t *fence_out) {
     if (!g) return -1;
-    return end_async_internal(g, fence_out);
+    int late = drain(g);
+    g->queue.error = 0;
+    int rc = end_async_internal(g, fence_out);
+    return rc ? rc : late;
 }
 
 uint32_t ge_gxm_fence_done(const GeGxm *g) {
@@ -927,12 +955,14 @@ uint32_t ge_gxm_fence_done(const GeGxm *g) {
 
 int ge_gxm_wait_fence(GeGxm *g, uint32_t fence) {
     if (!g) return -1;
+    drain(g);
     return arena_wait_fence(g, fence);
 }
 
 int ge_gxm_present_surface(GeGxm *g, uint32_t display_address,
     const void **data, uint32_t *width, uint32_t *height, uint32_t *stride) {
     if (!g || !data || !width || !height || !stride) return -1;
+    drain(g);
     *data = NULL; *width = 0; *height = 0; *stride = 0;
     Color *color = display_address ? surfaces_color_by_address(&g->surfaces, display_address) : NULL;
     if (!color && g->first.stride) color = surfaces_color(&g->surfaces, &g->first);
@@ -1239,7 +1269,8 @@ static int copy_out(GeGxm *g, const GeSurface *from, unsigned row, unsigned widt
 int ge_gxm_depth(GeGxm *g, uint32_t address, uint32_t stride, const uint32_t **values, uint32_t *pitch,
         unsigned *width, unsigned *height) {
     if (!g || !values || !pitch || !width || !height) return -1;
-    int rc = split(g);
+    int rc = drain(g);
+    if (!rc) rc = split(g);
     if (rc) return rc;
     const Depth *depth = surfaces_depth_at(&g->surfaces, address, stride);
     if (!depth) return 1;
@@ -1266,6 +1297,8 @@ int ge_gxm_depth(GeGxm *g, uint32_t address, uint32_t stride, const uint32_t **v
 int ge_gxm_begin(GeGxm *g, unsigned s) {
     if (!g || (s != 1 && s != 2)) return -1;
     int rc = 0;
+    drain(g);
+    g->queue.error = 0;
     if (g->stopped) {
         if (!fence_done(*g->completion, g->sequence)) return -60;
         g->stopped = 0;
@@ -1285,15 +1318,25 @@ int ge_gxm_begin(GeGxm *g, unsigned s) {
     memset(&g->first, 0, sizeof g->first);
     return rc;
 }
-int ge_gxm_end(GeGxm *g) { return g ? end(g) : -1; }
+int ge_gxm_end(GeGxm *g) {
+    if (!g) return -1;
+    int late = drain(g);
+    g->queue.error = 0;
+    int rc = end(g);
+    return rc ? rc : late;
+}
 int ge_gxm_pixels(GeGxm *g, unsigned width, unsigned height, const uint32_t **pixels, uint32_t *pitch) {
-    if (!g || !pixels || !pitch || !g->first.stride) return -1;
+    if (!g || !pixels || !pitch) return -1;
+    drain(g);
+    if (!g->first.stride) return -1;
     *pixels = g->readback;
     *pitch = GE_GXM_READBACK_STRIDE;
     return copy_out(g, &g->first, 0, width, height, 1);
 }
 void ge_gxm_forget(GeGxm *g) {
     if (!g) return;
+    drain(g);
+    g->queue.error = 0;
     end(g);
     g->aside.valid = 0;
     g->aside.full = 0;
@@ -1303,12 +1346,6 @@ void ge_gxm_forget(GeGxm *g) {
 }
 
 typedef struct { GeGxm *g; GeRead read; GeWrite write; void *user; } Submission;
-/* Draws that wait to be made: `bytes` each, with what the front end only lends
- * them behind. A console's processor has room for the way of a draw through
- * either half of the renderer, but not through both: one after the other,
- * every draw would bring all of it in again. */
-typedef struct { uint32_t bytes, count, index_count; GeRaster raster; GeMesh mesh; } Queued;
-static int drain(void *p);
 static const uint8_t *read_guest(void *p, uint32_t addr, uint32_t bytes) {
     Submission *s = p;
     return s->read(s->user, addr, bytes);
@@ -1320,8 +1357,9 @@ static uint8_t *write_guest(void *p, uint32_t addr, uint32_t bytes) {
 static int reserve(void *p, const GeSurface *want) {
     GeGxm *g = ((Submission *)p)->g;
     Color *c = surfaces_color(&g->surfaces, want);
-    if (c && c->is.height >= want->height && (!surfaces_deep(want) || surfaces_depth(&g->surfaces, want))) return 0;
-    int rc = drain(p);
+    /* (Only looked at: the draws that wait use it meanwhile.) */
+    if (c && c->is.height >= want->height && (!surfaces_deep(want) || surfaces_depth_fits(&g->surfaces, want))) return 0;
+    int rc = drain(g);
     if (!rc) rc = split(g);
     if (!rc) rc = surfaces_reserve(&g->surfaces, want);
     g->work.evictions += rc == 1;
@@ -1331,13 +1369,13 @@ static int store(void *p, const GeSurface *from, uint32_t row, uint32_t rows, co
     GeGxm *g = ((Submission *)p)->g;
     *pixels = g->readback;
     *pitch = GE_GXM_READBACK_STRIDE;
-    int rc = drain(p);
+    int rc = drain(g);
     return rc ? rc : copy_out(g, from, row, from->stride, rows, g->scale);
 }
 static void forget(void *p, const GeSurface *what) {
     GeGxm *g = ((Submission *)p)->g;
     /* (What went wrong is told at the end.) */
-    if (drain(p)) return;
+    if (drain(g)) return;
     /* A scene still drawing into it would be drawing into another's pixels. */
     if (g->open && g->target.address == what->address && g->target.stride == what->stride
         && g->target.format == what->format) split(g);
@@ -1347,8 +1385,7 @@ static void forget(void *p, const GeSurface *what) {
 }
 static int depth_rows(void *p, const GeSurface *of, uint32_t rows, const uint32_t **values, uint32_t *pitch) {
     unsigned width, height;
-    int rc = drain(p);
-    if (!rc) rc = ge_gxm_depth(((Submission *)p)->g, of->depth, of->depth_stride, values, pitch, &width, &height);
+    int rc = ge_gxm_depth(((Submission *)p)->g, of->depth, of->depth_stride, values, pitch, &width, &height);
     return rc < 0 ? rc : rc ? 0 : (int)(height < rows ? height : rows);
 }
 static int texture_held(void *p, uint32_t serial) {
@@ -1358,7 +1395,7 @@ static int room_aside(void *p, const GeSurface *of) {
     GeGxm *g = ((Submission *)p)->g;
     const Color *c = &g->surfaces.shade;
     if (c->bytes && c->is.stride == of->stride && c->is.height >= of->height) return 0;
-    int rc = drain(p);
+    int rc = drain(g);
     if (!rc) rc = split(g);
     if (rc) return rc;
     /* What the old copy held is gone with it. */
@@ -1369,7 +1406,7 @@ static int room_aside(void *p, const GeSurface *of) {
 }
 static int forget_depth(void *p, const GeSurface *of) {
     GeGxm *g = ((Submission *)p)->g;
-    int rc = drain(p);
+    int rc = drain(g);
     if (!rc) rc = split(g);
     return rc ? rc : surfaces_forget_depth(&g->surfaces, of);
 }
@@ -2621,52 +2658,104 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     return sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, order, indices ? index_count : count);
 }
 
-/* Makes the draws that wait. Whatever looks at what has been drawn, or makes
- * room among it, comes after them. */
-static int drain(void *p) {
-    GeGxm *g = ((Submission *)p)->g;
-    uint32_t end = g->queue.used;
-    if (!end) return g->queue.error;
-    g->queue.used = 0;
-    uint32_t from = g->clock ? g->clock() : 0;
-    for (uint32_t at = 0; at < end && !g->queue.error;) {
-        Queued *q = (Queued *)(g->queue.memory + at);
+/* Makes the draws that wait up to `until`, on whichever thread that is. */
+static void make_draws(GeGxm *g, uint32_t until) {
+    uint32_t at = g->queue.made, from = g->clock ? g->clock() : 0;
+    Submission s = {.g = g};
+    while (at != until) {
+        Queued *q = (Queued *)(g->queue.memory + at % g->queue.size);
+        if (q->count != NO_DRAW && !g->queue.error) {
+            const GeVertex *vertices = (const GeVertex *)(q + 1);
+            const uint16_t *indices = (const uint16_t *)(vertices + q->count);
+            g->queue.held = q->held;
+            int rc = draw(&s, vertices, q->count, q->index_count ? indices : NULL, q->index_count, &q->raster);
+            g->queue.held = NULL;
+            if (rc) __atomic_store_n(&g->queue.error, rc, __ATOMIC_RELEASE);
+        }
         at += q->bytes;
-        const GeVertex *vertices = (const GeVertex *)(q + 1);
-        const uint16_t *indices = (const uint16_t *)(vertices + q->count);
-        g->queue.error = draw(p, vertices, q->count, q->index_count ? indices : NULL, q->index_count, &q->raster);
+        __atomic_store_n(&g->queue.made, at, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&g->queue.waiting, __ATOMIC_SEQ_CST) && (int32_t)(at - g->queue.wanted) >= 0
+            && __atomic_exchange_n(&g->queue.waiting, 0, __ATOMIC_SEQ_CST)) sceKernelSignalSema(g->queue.done, 1);
     }
     if (g->clock) g->work.draw_us += g->clock() - from;
-    return g->queue.error;
 }
-static int draw_now(void *p, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
-    GeGxm *g = ((Submission *)p)->g;
-    int rc = drain(p);
-    if (rc) return rc;
+/* The thread that makes them on a core of its own. Going to sleep and waking
+ * up cost more than a small draw, so it is told of several at a time. */
+static int draw_thread(unsigned bytes, void *argument) {
+    GeGxm *g = *(GeGxm **)argument;
+    (void)bytes;
+    for (;;) {
+        uint32_t told = __atomic_load_n(&g->queue.told, __ATOMIC_SEQ_CST);
+        if (told != g->queue.made) { make_draws(g, told); continue; }
+        if (__atomic_load_n(&g->queue.quit, __ATOMIC_SEQ_CST)) return 0;
+        __atomic_store_n(&g->queue.asleep, 1, __ATOMIC_SEQ_CST);
+        if ((__atomic_load_n(&g->queue.told, __ATOMIC_SEQ_CST) != g->queue.made || __atomic_load_n(&g->queue.quit, __ATOMIC_SEQ_CST))
+            && __atomic_exchange_n(&g->queue.asleep, 0, __ATOMIC_SEQ_CST)) continue;
+        sceKernelWaitSema(g->queue.more, 1, NULL);
+    }
+}
+static void tell(GeGxm *g) {
+    __atomic_store_n(&g->queue.told, g->queue.put, __ATOMIC_SEQ_CST);
+    if (__atomic_exchange_n(&g->queue.asleep, 0, __ATOMIC_SEQ_CST)) sceKernelSignalSema(g->queue.more, 1);
+}
+/* Has every draw put before `until` made. */
+static void draws_made(GeGxm *g, uint32_t until) {
+    if (!g->queue.thread) { make_draws(g, g->queue.put); return; }
+    if (g->queue.told != g->queue.put) tell(g);
     uint32_t from = g->clock ? g->clock() : 0;
-    rc = draw(p, vertices, count, indices, index_count, r);
-    if (g->clock) g->work.draw_us += g->clock() - from;
-    return rc;
+    while ((int32_t)(__atomic_load_n(&g->queue.made, __ATOMIC_SEQ_CST) - until) < 0) {
+        g->queue.wanted = until;
+        __atomic_store_n(&g->queue.waiting, 1, __ATOMIC_SEQ_CST);
+        if ((int32_t)(__atomic_load_n(&g->queue.made, __ATOMIC_SEQ_CST) - until) >= 0
+            && __atomic_exchange_n(&g->queue.waiting, 0, __ATOMIC_SEQ_CST)) break;
+        sceKernelWaitSema(g->queue.done, 1, NULL);
+    }
+    if (g->clock) g->work.behind_us += g->clock() - from;
+}
+/* Whatever looks at what has been drawn, or makes room among it, comes after
+ * the draws that wait. The first of them that failed says so from here on,
+ * until the frame ends. */
+static int drain(GeGxm *g) {
+    if (__atomic_load_n(&g->queue.made, __ATOMIC_ACQUIRE) != g->queue.put) draws_made(g, g->queue.put);
+    return __atomic_load_n(&g->queue.error, __ATOMIC_ACQUIRE);
 }
 static int queued_draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
     GeGxm *g = ((Submission *)p)->g;
     const GeMesh *m = r->mesh;
+    int error = __atomic_load_n(&g->queue.error, __ATOMIC_ACQUIRE);
+    if (error) return error;
     uint32_t vertex_bytes = count*sizeof *vertices, index_bytes = indices ? (index_count*2u + 15u) & ~15u : 0;
     uint32_t uniform_bytes = m ? m->vectors*16u : 0, mesh_bytes = m ? (m->bytes + 15u) & ~15u : 0;
     uint32_t bytes = (sizeof(Queued) + vertex_bytes + index_bytes + uniform_bytes + mesh_bytes + 15u) & ~15u;
+    Texture *held = r->texture && r->texture_kept && g->kept.memory ? ge_room_find(g->kept.room, r->texture_serial) : NULL;
     /* Texels are the front end's, and only for now. */
-    if (!g->queue.memory || !g->quick || bytes > QUEUE_BYTES
-        || (r->texture && !(r->texture_kept && g->kept.memory && ge_room_find(g->kept.room, r->texture_serial))))
-        return draw_now(p, vertices, count, indices, index_count, r);
-    if (g->queue.used + bytes > QUEUE_BYTES) {
-        int rc = drain(p);
+    if (!g->queue.memory || !g->quick || bytes > g->queue.size/2 || (r->texture && !held)) {
+        int rc = drain(g);
         if (rc) return rc;
+        uint32_t from = g->clock ? g->clock() : 0;
+        rc = draw(p, vertices, count, indices, index_count, r);
+        if (g->clock) g->work.draw_us += g->clock() - from;
+        return rc;
     }
-    Queued *q = (Queued *)(g->queue.memory + g->queue.used);
-    g->queue.used += bytes;
+    /* In one piece: what is left of the end stays empty if it is too short. */
+    uint32_t at = g->queue.put % g->queue.size, left = g->queue.size - at, skip = left < bytes ? left : 0;
+    if (g->queue.put + skip + bytes - __atomic_load_n(&g->queue.made, __ATOMIC_ACQUIRE) > g->queue.size) {
+        /* Not only just enough, or the next draw waits again. */
+        uint32_t room = g->queue.put + skip + bytes - g->queue.size, spare = g->queue.size/4;
+        draws_made(g, (int32_t)(g->queue.put - room) < (int32_t)spare ? g->queue.put : room + spare);
+    }
+    if (skip) {
+        Queued *none = (Queued *)(g->queue.memory + at);
+        none->bytes = skip;
+        none->count = NO_DRAW;
+        g->queue.put += skip;
+        at = 0;
+    }
+    Queued *q = (Queued *)(g->queue.memory + at);
     q->bytes = bytes;
     q->count = count;
     q->index_count = indices ? index_count : 0;
+    q->held = held;
     q->raster = *r;
     uint8_t *to = (uint8_t *)(q + 1);
     memcpy(to, vertices, vertex_bytes);
@@ -2682,13 +2771,50 @@ static int queued_draw(void *p, const GeVertex *vertices, uint32_t count, const 
         q->mesh.vertices = to;
         memcpy(to, m->vertices, m->bytes);
     }
+    g->queue.put += bytes;
+    if (g->queue.thread && g->queue.put - g->queue.told >= TELL_BYTES) tell(g);
     return 0;
 }
-/* What a run comes to once all it asked for is drawn. */
-static int drained(Submission *s, int rc) {
-    int late = drain(s);
-    s->g->queue.error = 0;
-    return rc < 0 || !late ? rc : late;
+/* Without a thread, or before it is given up. */
+static void draw_thread_ends(GeGxm *g) {
+    if (!g->queue.thread) return;
+    drain(g);
+    __atomic_store_n(&g->queue.quit, 1, __ATOMIC_SEQ_CST);
+    tell(g);
+    sceKernelWaitThreadEnd(g->queue.thread, NULL, NULL);
+    sceKernelDeleteThread(g->queue.thread);
+    sceKernelDeleteSema(g->queue.more);
+    sceKernelDeleteSema(g->queue.done);
+    g->queue.thread = 0;
+    g->queue.quit = 0;
+    g->queue.asleep = 0;
+}
+int ge_gxm_set_thread(GeGxm *g, int cores, int priority, uint32_t queue_bytes) {
+    if (!g || g->open) return -1;
+    draw_thread_ends(g);
+    if (!priority) return 0;
+    if (!g->queue.memory) return -1;
+    drain(g);
+    if (queue_bytes > g->queue.size && !(queue_bytes & (queue_bytes - 1))) {
+        /* A shorter one will do if there is no room. */
+        uint8_t *memory = malloc(queue_bytes);
+        if (memory) {
+            free(g->queue.memory);
+            g->queue.memory = memory;
+            g->queue.size = queue_bytes;
+            g->queue.put = g->queue.told = g->queue.made = 0;
+        }
+    }
+    g->queue.told = g->queue.put;
+    g->queue.more = sceKernelCreateSema("GeGxmMore", 0, 0, 1, NULL);
+    g->queue.done = sceKernelCreateSema("GeGxmDone", 0, 0, 1, NULL);
+    int thread = sceKernelCreateThread("GeGxmDraw", draw_thread, priority, 64*1024, 0, cores, NULL);
+    int rc = g->queue.more < 0 ? g->queue.more : g->queue.done < 0 ? g->queue.done : thread < 0 ? thread : sceKernelStartThread(thread, sizeof g, &g);
+    if (rc >= 0) { g->queue.thread = thread; return 0; }
+    if (thread >= 0) sceKernelDeleteThread(thread);
+    if (g->queue.more >= 0) sceKernelDeleteSema(g->queue.more);
+    if (g->queue.done >= 0) sceKernelDeleteSema(g->queue.done);
+    return rc;
 }
 
 int ge_gxm_run(GeGxm *g, Ge *ge, uint32_t stall, uint32_t budget, GeRead read, void *user) {
@@ -2697,15 +2823,15 @@ int ge_gxm_run(GeGxm *g, Ge *ge, uint32_t stall, uint32_t budget, GeRead read, v
 int ge_gxm_run_memory(GeGxm *g, Ge *ge, uint32_t stall, uint32_t budget, GeRead read, GeWrite write, void *user) {
     if (!g || !read) return -1;
     Submission s = {g, read, write, user};
-    return drained(&s, ge_run_buffers(ge, stall, budget, read_guest, write ? write_guest : NULL, write ? calls(g) : NULL, queued_draw, &s));
+    return ge_run_buffers(ge, stall, budget, read_guest, write ? write_guest : NULL, write ? calls(g) : NULL, queued_draw, &s);
 }
 int ge_gxm_show(GeGxm *g, Ge *ge, uint32_t address, uint32_t stride, uint32_t format, GeRead read, GeWrite write, void *user) {
     if (!g || !read || !write) return -1;
     Submission s = {g, read, write, user};
-    return drained(&s, ge_show(ge, address, stride, format, read_guest, write_guest, calls(g), queued_draw, &s));
+    return ge_show(ge, address, stride, format, read_guest, write_guest, calls(g), queued_draw, &s);
 }
 int ge_gxm_sync(GeGxm *g, Ge *ge, uint32_t address, uint32_t bytes, int writing, GeRead read, GeWrite write, void *user) {
     if (!g || !read || !write) return -1;
     Submission s = {g, read, write, user};
-    return drained(&s, ge_sync(ge, address, bytes, writing, read_guest, write_guest, calls(g), &s));
+    return ge_sync(ge, address, bytes, writing, read_guest, write_guest, calls(g), &s);
 }
