@@ -461,7 +461,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     if (!out || !context || !patch || !memory || !memory->arena || (uintptr_t)memory->arena % 16 || memory->arena_bytes < TABLE + TABLE_BYTES + 3*4096
         || (memory->textures && ((uintptr_t)memory->textures % 64 || memory->texture_bytes < GE_KEPT_BYTES + PALETTE_BYTES))
         || (memory->meshes && ((uintptr_t)memory->meshes % 64 || !memory->mesh_bytes))
-        || !memory->buffers || (uintptr_t)memory->buffers % 4096 || memory->buffer_bytes <= GE_GXM_READBACK || !memory->readback) return -1;
+        || !memory->buffers || (uintptr_t)memory->buffers % 4096 || memory->buffer_bytes <= GE_GXM_READBACK) return -1;
     *out = NULL;
     /* The front end may have been built from another version of ge.h. */
     static const uint32_t own[GE_LAYOUTS] = GE_LAYOUT;
@@ -471,7 +471,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     GeGxm *g = calloc(1, sizeof(*g));
     if (!g) return -1;
     g->ctx = context; g->patch = patch; g->arena = memory->arena; g->bytes = memory->arena_bytes;
-    g->readback = memory->readback;
+    g->readback = memory->readback ? memory->readback : memory->buffers;
     g->ahead = 1;
     if (memory->textures) { g->kept.memory = memory->textures; g->kept.bytes = memory->texture_bytes; }
     g->meshes.memory = memory->meshes; g->meshes.bytes = memory->mesh_bytes;
@@ -1102,6 +1102,8 @@ static int end_copy(GeGxm *g, unsigned width, unsigned height, int rc) {
     int ended = end(g);
     if (!rc) rc = ended;
     g->work.readback_pixels += width*height;
+    /* The scene is over: they are where the GPU has put them. */
+    if (g->readback == sceGxmColorSurfaceGetData(&g->copy)) return rc;
     /* A copy from render to linear memory is also what makes the pixels
      * visible to the CPU in an emulator that keeps them to itself. */
     if (!rc) rc = sceGxmTransferCopy(width, height, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,

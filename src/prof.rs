@@ -24,6 +24,9 @@ pub(crate) enum Count {
     Prepared,
 }
 pub(crate) const COUNTS: usize = 25;
+/// Kinds of draws on the CPU that are told apart; the last takes the rest.
+#[cfg(feature = "profile")]
+pub(crate) const KINDS: usize = 16;
 
 #[cfg(not(feature = "profile"))]
 mod with {
@@ -31,6 +34,8 @@ mod with {
     pub(crate) struct Within;
     #[inline(always)] pub(crate) fn section(_: Section) -> Within { Within }
     #[inline(always)] pub(crate) fn count(_: Count, _: u32) {}
+    pub(crate) struct Kind;
+    #[inline(always)] pub(crate) fn kind(_: impl FnOnce() -> u32, _: u32) -> Kind { Kind }
 }
 
 #[cfg(feature = "profile")]
@@ -55,9 +60,12 @@ mod with {
     struct State {
         clock: Option<extern "C" fn() -> u32>, now: Section, since: u32, frame: u32,
         times: [u32; SECTIONS], counts: [u32; COUNTS],
+        /// What tells a kind apart, plus one, its draws, vertices, calls of the backend and time.
+        kinds: [[u32; 5]; KINDS],
         places: Seen<2048>, contents: Seen<2048>, lists: Seen<4096>, words: Seen<4096>, states: Seen<512>,
     }
     static mut STATE: State = State { clock: None, now: Section::Outside, since: 0, frame: 2, times: [0; SECTIONS], counts: [0; COUNTS],
+        kinds: [[0; 5]; KINDS],
         places: Seen([[0; 2]; 2048]), contents: Seen([[0; 2]; 2048]), lists: Seen([[0; 2]; 4096]), words: Seen([[0; 2]; 4096]), states: Seen([[0; 2]; 512]) };
     /// One thread runs the front end at a time.
     #[inline(always)] fn state() -> &'static mut State { unsafe { &mut *addr_of_mut!(STATE) } }
@@ -74,6 +82,28 @@ mod with {
     impl Drop for Within { fn drop(&mut self) { change(state(), self.0); } }
     pub(crate) fn section(to: Section) -> Within { Within(change(state(), to)) }
     #[inline(always)] pub(crate) fn count(what: Count, n: u32) { let c = &mut state().counts[what as usize]; *c = c.wrapping_add(n); }
+
+    /// While it lives, what `Section::Vertices` takes is a draw of this kind's.
+    pub(crate) struct Kind { slot: usize, time: u32, calls: u32 }
+    pub(crate) fn kind(key: impl FnOnce() -> u32, vertices: u32) -> Kind {
+        let (s, key) = (state(), key().wrapping_add(1));
+        let slot = s.kinds.iter().position(|k| k[0] == key || k[0] == 0).unwrap_or(KINDS - 1);
+        let k = &mut s.kinds[slot];
+        if k[0] == 0 { k[0] = key; }
+        k[1] += 1;
+        k[2] += vertices;
+        change(s, s.now);
+        Kind { slot, time: s.times[Section::Vertices as usize], calls: s.counts[Count::Backend as usize] }
+    }
+    impl Drop for Kind {
+        fn drop(&mut self) {
+            let s = state();
+            change(s, s.now);
+            let k = &mut s.kinds[self.slot];
+            k[3] = k[3].wrapping_add(s.counts[Count::Backend as usize].wrapping_sub(self.calls));
+            k[4] = k[4].wrapping_add(s.times[Section::Vertices as usize].wrapping_sub(self.time));
+        }
+    }
 
     fn short(d: [u32; 4]) -> [u32; 2] { [d[0] ^ d[1].rotate_left(11), d[2] ^ d[3].rotate_left(17)] }
     /// Notes bytes read at this address; `first` is the first of their counts.
@@ -120,6 +150,12 @@ mod with {
         change(s, Section::Outside);
         for (i, n) in s.times.iter().chain(&s.counts).enumerate() { *out.add(i) = *n; }
         s.times = [0; SECTIONS]; s.counts = [0; COUNTS];
+    }
+    #[no_mangle]
+    pub unsafe extern "C" fn ge_profile_kinds(out: *mut u32) {
+        let s = state();
+        for (i, n) in s.kinds.iter().flatten().enumerate() { *out.add(i) = *n; }
+        s.kinds = [[0; 5]; KINDS];
     }
 }
 pub(crate) use with::*;

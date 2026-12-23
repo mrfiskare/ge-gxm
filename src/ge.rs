@@ -3137,6 +3137,12 @@ impl Visitor<'_> {
                 },
             _ => None,
         };
+        // Bits 0 to 11 are the vertex format's low ones, 12 to 14 the primitive.
+        let _kind = prof::kind(|| f.0 & 0xfff | prim << 12 | u32::from(through) << 15 | u32::from(clear) << 16
+            | u32::from(textured) << 17 | u32::from(frame_source.is_some()) << 18 | u32::from(bulk_vbuf.is_some()) << 19
+            | u32::from(given.is_some()) << 20 | u32::from(lit_enabled) << 21 | u32::from(shade_smooth) << 22
+            | u32::from(hidden) << 23 | u32::from(ge.used(0xc6) & 0x101 != 0) << 24 | u32::from(vram_overlap.is_some()) << 25
+            | u32::from(f.morph_count() != 1) << 26 | u32::from(ge.vertex_address & 3 != 0) << 27, count);
         let fast_vtype = if given.is_none() && f.morph_count() == 1 && !f.has_weights() { f.0 & 0x00ff_e7ff } else { u32::MAX };
         let v_pos_scale = f.position_scale();
         let v_uv_scale = f.texcoord_scale();

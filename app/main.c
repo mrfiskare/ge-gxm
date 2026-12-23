@@ -2248,6 +2248,10 @@ done:
     record("PROFILE");
     for (int i = 0; i < GE_PROFILE; i++) record(" %u", (unsigned)profile[i]);
     record("\n");
+    uint32_t kinds[GE_PROFILE_KINDS][5];
+    ge_profile_kinds(kinds[0]);
+    for (int i = 0; i < GE_PROFILE_KINDS && kinds[i][0]; i++) record("KIND %#x %u %u %u %u\n", (unsigned)(kinds[i][0] - 1),
+        (unsigned)kinds[i][1], (unsigned)kinds[i][2], (unsigned)kinds[i][3], (unsigned)kinds[i][4]);
 #endif
     ge_destroy(ge);
     int cleanup = gpu_shutdown();

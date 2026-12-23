@@ -151,7 +151,9 @@ int gpu_init(void) {
     memory.buffers = alloc("ge-buffers", memory.buffer_bytes, 4, NULL);
     memory.textures = alloc("ge-textures", memory.texture_bytes, 0, NULL);
     if (SUITE_MESHES) memory.meshes = alloc("ge-meshes", memory.mesh_bytes, 0, NULL);
+#ifndef SUITE_READS_BUFFERS
     memory.readback = alloc("ge-readback", GE_GXM_READBACK, 0, NULL);
+#endif
     if (memory_error) return memory_error;
     log_memory("after allocation");
     CALL(sceGxmShaderPatcherCreate(&pp, &patch));

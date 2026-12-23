@@ -255,6 +255,16 @@ void ge_layout(uint32_t out[GE_LAYOUTS]);
 void ge_profile_clock(uint32_t (*clock)(void));
 void ge_profile_frame(void);
 void ge_profile_take(uint32_t out[GE_PROFILE]);
+/* The kinds of draws whose vertices the CPU worked out, and none for an entry
+ * whose first number is 0. Of each: what tells it apart, plus 1; its draws;
+ * their vertices; calls of draw; the clock's sum of "vertices on the CPU". The
+ * first number has the vertex format in bits 0 to 11 and the primitive in 12
+ * to 14; then, a bit each: through mode, clear mode, a texture, a texture that
+ * was drawn, vertices read at once, given as registers, lit, smooth, outside
+ * the scissor, a linear filter, a texture over what it draws into, morphed, an
+ * address that is no multiple of 4. The last entry takes all that find none. */
+#define GE_PROFILE_KINDS 16
+void ge_profile_kinds(uint32_t out[5 * GE_PROFILE_KINDS]);
 /* Fills 32768 words with the GE's reciprocals, for a backend that divides
  * texture coordinates the way it does (ge.rs). */
 void ge_reciprocals(uint32_t *table);
