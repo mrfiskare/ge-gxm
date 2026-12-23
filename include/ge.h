@@ -40,6 +40,11 @@ typedef struct {
     uint32_t lights, bones, texgen, cull;
     const float (*uniforms)[4];
     uint32_t vectors;
+    /* Names the vertices and the draw's indices together, 0 for neither: the
+     * same bytes in the same order have it again, others never do. With one
+     * that GeBuffers.mesh_held has just said yes to, `vertices` and the draw's
+     * indices are NULL, and `bytes` and the number of indices as before. */
+    uint32_t serial;
 } GeMesh;
 typedef struct {
     uint32_t clear, depth_test, depth_func, depth_write, color_write, blend;
@@ -124,6 +129,8 @@ int ge_start(Ge *, uint32_t pc);
  * but the lists changes it, so textures need no second look in a later run.
  * With 0, as at first, anything may have changed from one run to the next. */
 void ge_memory(Ge *, uint32_t name);
+/* For such a caller whose memory did change, but for the textures in it. */
+void ge_memory_changed(Ge *);
 /* Between lists: puts the registers and matrices aside, and back, as
  * sceGeSaveContext and sceGeRestoreContext or a list with a context of its own
  * do. `slot` is below GE_SAVED_STATES; one never saved holds a reset's state,
@@ -181,6 +188,9 @@ typedef struct {
     int (*aside)(void *, const GeSurface *);
     int (*forget_depth)(void *, const GeSurface *);
     uint32_t recasts;
+    /* May be NULL. Nonzero if the backend holds the mesh with this serial
+     * number, for the draw that comes next at the least. */
+    int (*mesh_held)(void *, uint32_t serial);
 } GeBuffers;
 int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
 /* Call before anything but the list touches video memory: the CPU, or a

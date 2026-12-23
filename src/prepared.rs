@@ -49,6 +49,8 @@ impl Mixes {
 
 pub(crate) struct Prepared {
     key: Digest,
+    /// The registers it was made from, all that `ASKED` names.
+    registers: [u32; ASKED_WORDS],
     /// The buffer to ask for, and whether with its depth.
     pub want: Surface, pub deep: bool,
     pub fixed: Fixed,
@@ -58,16 +60,21 @@ pub(crate) struct Prepared {
     /// nothing else has a say.
     pub mixes: Option<(Mixes, bool, bool)>,
     /// As it went to the backend, but for the mesh and the primitive's number.
+    /// Its pointers are none: each draw puts its own there.
     pub raster: Raster,
 }
 
-const COUNT: usize = 128;
+const COUNT: usize = 96;
 /// None until there is one to keep, or without the memory.
 pub(crate) struct Store { all: *mut Prepared, keys: [Digest; COUNT] }
 /// The registers a draw may ask for: not where its vertices are, nor what a
 /// matrix's or a palette's loading leaves behind.
-const ASKED: [core::ops::Range<usize>; 6] = [0x12..0x13, 0x15..0x2a, 0x2c..0x3a, 0x42..0xb0, 0xb8..0xc4, 0xc5..0xcb];
-const ASKED_LAST: core::ops::Range<usize> = 0xcd..0xea;
+const ASKED: [core::ops::Range<usize>; 7] = [0x12..0x13, 0x15..0x2a, 0x2c..0x3a, 0x42..0xb0, 0xb8..0xc4, 0xc5..0xcb, 0xcd..0xea];
+const ASKED_WORDS: usize = {
+    let (mut i, mut n) = (0, 0);
+    while i < ASKED.len() { n += ASKED[i].end - ASKED[i].start; i += 1; }
+    n
+};
 impl Store {
     pub const fn new() -> Self { Self { all: core::ptr::null_mut(), keys: [[0; 4]; COUNT] } }
     /// Names a state: `others` is what else decides, beside the registers and
@@ -75,7 +82,7 @@ impl Store {
     pub fn key(ge: &GeState, palette: Digest, others: u32) -> Digest {
         let registers = ge.registers();
         let sums = ASKED.into_iter().fold(palette, |sums, range| kept::digest_words(sums, &registers[range]));
-        let mut sums = kept::digest_words(kept::digest_words(sums, &registers[ASKED_LAST]), &[others; 4]);
+        let mut sums = kept::digest_words(sums, &[others; 4]);
         // (No draw is named by the zeros of an empty place.)
         sums[0] |= 1;
         sums
@@ -84,9 +91,18 @@ impl Store {
         let all = key[0].rotate_left(5) ^ key[1].rotate_left(11) ^ key[2].rotate_left(17) ^ key[3];
         (all ^ all >> 16) as usize % COUNT
     }
-    pub fn find(&mut self, key: &Digest) -> Option<&mut Prepared> {
+    /// One of the same name and of the very same registers.
+    pub fn find(&mut self, key: &Digest, ge: &GeState) -> Option<&mut Prepared> {
         let at = Self::at(key);
-        (self.keys[at] == *key).then(|| unsafe { &mut *self.all.add(at) })
+        if self.keys[at] != *key { return None }
+        let one = unsafe { &mut *self.all.add(at) };
+        let (mut from, registers) = (0, ge.registers());
+        for range in ASKED {
+            let n = range.len();
+            if one.registers[from..from + n] != registers[range] { return None }
+            from += n;
+        }
+        Some(one)
     }
     pub fn keep(&mut self, one: Prepared) {
         if self.all.is_null() {
@@ -100,8 +116,11 @@ impl Store {
     pub fn clear(&mut self) { self.keys = [[0; 4]; COUNT]; }
 }
 impl Prepared {
-    pub fn new(key: Digest, want: Surface, deep: bool, fixed: Fixed, texture: Option<usize>, mixes: Option<(Mixes, bool, bool)>, raster: Raster) -> Self {
-        Self { key, want, deep, fixed, texture, mixes, raster }
+    pub fn new(key: Digest, ge: &GeState, want: Surface, deep: bool, fixed: Fixed, texture: Option<usize>, mixes: Option<(Mixes, bool, bool)>, raster: &Raster) -> Self {
+        let mut registers = [0; ASKED_WORDS];
+        for (to, from) in registers.iter_mut().zip(ASKED.into_iter().flatten()) { *to = ge.registers()[from]; }
+        let raster = Raster { texture: core::ptr::null(), palette: core::ptr::null(), mesh: core::ptr::null(), ..*raster };
+        Self { key, registers, want, deep, fixed, texture, mixes, raster }
     }
 }
 impl Drop for Store { fn drop(&mut self) { unsafe { free(self.all.cast()); } } }

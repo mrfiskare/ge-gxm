@@ -19,21 +19,26 @@ pub struct Mesh {
     pub position: u32, pub texcoord: u32, pub color: u32, pub normal: u32, pub weights: u32,
     pub lights: u32, pub bones: u32, pub texgen: u32, pub cull: u32,
     pub uniforms: *const [f32; 4], pub vectors: u32,
+    /// Names the vertices and the triangles, 0 for nothing.
+    pub serial: u32,
 }
 impl Mesh {
-    /// Whether all of its vertices leave the vertex program opaque.
-    pub fn opaque(&self) -> bool {
-        // (`describe` has filled in what the lights' part of them needs.)
-        let u = |i: usize| unsafe { *self.uniforms.add(i) };
-        let colors = || self.color != NOWHERE && match self.format >> 2 & 7 {
+    /// Whether each of these vertices has an opaque colour of its own.
+    pub fn opaque_colors(f: VertexFormat, layout: &VertexLayout, vertices: &[u8]) -> bool {
+        layout.color_offset.is_some_and(|at| match f.0 >> 2 & 7 {
             4 => true,
             kind => {
-                let (mask, stride) = (match kind { 5 => 0x80, 6 => 0xf0, _ => 0xff }, self.stride as usize);
-                let last = self.color as usize + if kind == 7 { 3 } else { 1 };
-                let bytes = unsafe { core::slice::from_raw_parts(self.vertices, self.bytes as usize) };
-                bytes.get(last..).is_some_and(|bytes| bytes.iter().step_by(stride).all(|alpha| alpha & mask == mask))
+                let mask = match kind { 5 => 0x80, 6 => 0xf0, _ => 0xff };
+                let last = at as usize + if kind == 7 { 3 } else { 1 };
+                vertices.get(last..).is_some_and(|bytes| bytes.iter().step_by(layout.size as usize).all(|alpha| alpha & mask == mask))
             }
-        };
+        })
+    }
+    /// Whether all of its vertices leave the vertex program opaque; `colors`
+    /// says it of their own.
+    pub fn opaque(&self, colors: impl Fn() -> bool) -> bool {
+        // (`describe` has filled in what the lights' part of them needs.)
+        let u = |i: usize| unsafe { *self.uniforms.add(i) };
         let material = || self.color == NOWHERE && u(9)[3] == 255.0;
         if self.lights == 0 { return colors() || material() }
         u(23)[3] == 511.0 && if u(27)[0] > 0.5 { colors() || material() } else { u(24)[3] == 511.0 }
@@ -156,8 +161,14 @@ impl Bounds {
         }
         Some(out)
     }
-    /// `moved`, by the weights of `n` vertices.
-    pub fn skinned(&self, f: VertexFormat, bones: &[f32; 96], at: *const u8, stride: usize, n: usize) -> Option<Bounds> {
+    /// What bones make of it, `weights` being those of its vertices.
+    pub fn skinned(&self, bones: &[f32; 96], &(most, sum): &([f32; 8], [f32; 2])) -> Option<Bounds> {
+        let out = self.moved(bones, &most, sum)?;
+        (0..3).all(|k| out.low[k].is_finite() && out.high[k].is_finite()).then_some(out)
+    }
+    /// The largest weight of each bone among `n` vertices, and the least and
+    /// the most that a vertex's add up to.
+    pub fn weights(f: VertexFormat, at: *const u8, stride: usize, n: usize) -> Option<([f32; 8], [f32; 2])> {
         let (count, scale) = (f.weight_count() as usize, f.weight_scale());
         let (mut most, mut sum) = ([0.0f32; 8], [f32::MAX, 0.0f32]);
         if f.0 >> 9 & 3 != 3 {
@@ -191,8 +202,7 @@ impl Bounds {
                 sum = [sum[0].min(total), sum[1].max(total)];
             }
         }
-        let out = self.moved(bones, &most[..count], sum)?;
-        (0..3).all(|k| out.low[k].is_finite() && out.high[k].is_finite()).then_some(out)
+        Some((most, sum))
     }
 }
 
@@ -367,7 +377,7 @@ pub fn describe(ge: &GeState, f: VertexFormat, layout: &VertexLayout, s: &Setup,
         position: layout.position_offset, texcoord: layout.texcoord_offset.unwrap_or(NOWHERE), color: layout.color_offset.unwrap_or(NOWHERE),
         normal: layout.normal_offset.unwrap_or(NOWHERE), weights: if weights != 0 { 0 } else { NOWHERE },
         lights, bones: match weights { 0 => 0, 1..=4 => 4, _ => 8 }, texgen: s.texgen, cull: s.cull,
-        uniforms: out.as_ptr(), vectors: vectors as u32 }
+        uniforms: out.as_ptr(), vectors: vectors as u32, serial: 0 }
 }
 
 /// The corners of the pixels a mesh covers, for all that asks where a draw is.

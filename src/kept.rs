@@ -6,17 +6,19 @@
 //! part of the palette it can reach and a digest of its bytes. The texels are
 //! with the backend, under the decode's serial number.
 // SPDX-License-Identifier: GPL-3.0-or-later
-use core::simd::{cmp::{SimdPartialEq, SimdPartialOrd}, u32x4, Select};
+use core::simd::{simd_swizzle, cmp::{SimdPartialEq, SimdPartialOrd}, u32x4, Select};
 use super::{free, malloc};
 
-/// Four sums of every fourth word each. No step loses anything, so bytes that
-/// differ in one word never have the same digest.
+/// Four sums, each of every fourth word and of the sum beside it as it was. A
+/// difference in one word reaches all four within four steps, where no single
+/// other word can take it back: two contents have the same digest only by a
+/// chance of one in 2^96 or less.
 pub(crate) type Digest = [u32;4];
 pub(crate) const EMPTY: Digest = [0x9e37_79b1,0x85eb_ca77,0xc2b2_ae3d,0x27d4_eb2f];
 #[inline(always)]
 fn mix(sums: u32x4, words: u32x4) -> u32x4 {
     let product = (sums ^ words)*u32x4::splat(0x9e37_79b1);
-    product << 13 | product >> 19
+    (product << 13 | product >> 19) + simd_swizzle!(sums, [1, 2, 3, 0])
 }
 pub(crate) fn digest(sums: Digest, bytes: &[u8]) -> Digest {
     let (blocks, rest) = bytes.as_chunks::<16>();
@@ -166,19 +168,21 @@ impl Drop for Kept { fn drop(&mut self) { unsafe { free(self.entries.cast()); } 
 mod tests {
     use super::*;
     #[test]
-    fn the_sums_are_of_every_fourth_word() {
-        let mix = |sum: u32, word: u32| (sum ^ word).wrapping_mul(0x9e37_79b1).rotate_left(13);
+    fn the_sums_are_of_every_fourth_word_and_the_one_beside() {
+        // Sum by sum, the one beside each taken before its own step.
+        let step = |sums: Digest, words: [Option<u32>;4]| -> Digest { core::array::from_fn(|i| words[i].map_or(sums[i], |word|
+            (sums[i] ^ word).wrapping_mul(0x9e37_79b1).rotate_left(13).wrapping_add(sums[(i+1)%4]))) };
         let words: [u32; 23] = core::array::from_fn(|i| (i as u32 + 1).wrapping_mul(0x1234_5677));
         let bytes: [u8; 92] = core::array::from_fn(|i| words[i/4].to_le_bytes()[i%4]);
         for n in 0..=23 {
             let mut want = EMPTY;
-            for (i, &word) in words[..n].iter().enumerate() { want[i&3] = mix(want[i&3], word); }
+            for words in words[..n].chunks(4) { want = step(want, core::array::from_fn(|i| words.get(i).copied())); }
             assert_eq!(digest_words(EMPTY, &words[..n]), want);
         }
         for n in 0..=92 {
             let mut want = EMPTY;
-            for (i, &word) in words[..n/16*4].iter().enumerate() { want[i&3] = mix(want[i&3], word); }
-            for (i, &byte) in bytes[n/16*16..n].iter().enumerate() { want[i&3] = mix(want[i&3], byte as u32); }
+            for words in words[..n/16*4].chunks(4) { want = step(want, core::array::from_fn(|i| words.get(i).copied())); }
+            for bytes in bytes[n/16*16..n].chunks(4) { want = step(want, core::array::from_fn(|i| bytes.get(i).map(|&byte| byte.into()))); }
             assert_eq!(digest(EMPTY, &bytes[..n]), want);
         }
     }
