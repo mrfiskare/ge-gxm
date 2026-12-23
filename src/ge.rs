@@ -21,7 +21,7 @@ mod tally;
 use core::{ffi::c_void, slice};
 use vram::{Host, Vram, Buffers};
 use texels::TextureCache;
-use list::{List, Walked};
+use list::{List, Walk, Walked};
 use prof::{section, Section, Count};
 use nativeres_core::{texture,patch,line,near_cut,ge_math,frame,transform::ClipVertex,vertex::VertexBytes};
 use nativeres_core::{command::{op, Command},
@@ -863,7 +863,7 @@ impl Scratch {
     }
 }
 
-pub struct Ge { state: GeState, list: List, active: bool, fault: u32, stage: u32, textures: Textures, kept: Kept, vram: Vram, carried: Carried,
+pub struct Ge { state: GeState, list: List, walk: Walk, active: bool, fault: u32, stage: u32, textures: Textures, kept: Kept, vram: Vram, carried: Carried,
     scratch: Scratch, derived: Derived,
     /// Whether the last bounding box was on the screen, which a jump asks.
     on_screen: bool,
@@ -907,7 +907,7 @@ impl Ge {
     /// # Safety
     /// `at` is room for one, and what is there is not dropped.
     unsafe fn write_new(at: *mut Self) {
-        write_new!(at, Ge { state: GeState::new(), list: List::EMPTY, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, carried: Carried::NONE, scratch: Scratch::new(), derived: Derived::NONE, on_screen: false, quick: false, meshes: false, stores: false, names: false, saved: [const { GeState::new() };SAVED]; vram });
+        write_new!(at, Ge { state: GeState::new(), list: List::EMPTY, walk: Walk::NEW, active: false, fault: 0, stage: 0, textures: Textures::new(), kept: Kept::NONE, carried: Carried::NONE, scratch: Scratch::new(), derived: Derived::NONE, on_screen: false, quick: false, meshes: false, stores: false, names: false, saved: [const { GeState::new() };SAVED]; vram });
         Vram::write_new(&raw mut (*at).vram);
     }
     #[cfg(test)]
@@ -1749,7 +1749,6 @@ impl Visitor<'_> {
         Ok(())
     }
     fn transfer(&mut self, mode: u32, ge: &GeState) -> Result<(), i32> {
-        self.vram.texels.settle(&self.host);
         self.textures.last = None;
         // Only what it writes changes: video memory, or else anything.
         if physical((ge.used(0xb4) & !15) | (ge.used(0xb5) & 0xff0000) << 8) < 0x0800_0000 { self.vram.note_written(); }
@@ -1791,17 +1790,28 @@ impl Visitor<'_> {
             let last = first + (rows-1)*s.pitch + width-1;
             first & 0x20_0000 != 0 || first>>21 != last>>21
         };
-        if shuffled(&src) || shuffled(&dst) { return self.shuffled_transfer(&src,&dst,width,rows); }
+        if shuffled(&src) || shuffled(&dst) {
+            self.vram.texels.settle(&self.host);
+            return self.shuffled_transfer(&src,&dst,width,rows);
+        }
+        // The texture cache reads what it is behind with before that changes.
+        let (reach, room) = ((rows-1)*dst.pitch + width, dst.room(0));
+        if room < reach || self.vram.texels.owes(dst.at(0), reach) { self.vram.texels.settle(&self.host); }
+        // Rows that follow each other at both ends are one, moved in larger
+        // pieces, but never in smaller ones than a row.
+        let single = width;
+        let (mut width, mut rows) = (width, rows);
+        if rows > 1 && width == src.pitch && width == dst.pitch && src.room(0) >= reach && room >= reach {
+            let (from, to) = (src.at(0), dst.at(0));
+            if from >= to+reach || to >= from+reach { (width, rows) = (reach, 1); }
+        }
         // What a drawn buffer holds of the source goes back to memory first,
         // and what the transfer writes is memory's from then on.
         self.vram.clean(&self.host, src.at(0), (rows-1)*src.pitch + width)?;
         if width != dst.pitch { self.vram.clean(&self.host, dst.at(0), (rows-1)*dst.pitch + width)?; }
-        for row in 0..rows {
-            let at = dst.at(row*dst.pitch);
-            self.vram.release(&self.host, at, width)?;
-        }
-        let mut scratch = [0u8; 4096];
-        let scratch = &mut scratch[..width as usize];
+        if width == dst.pitch && room >= reach { self.vram.release(&self.host, dst.at(0), reach)?; }
+        else { for row in 0..rows { self.vram.release(&self.host, dst.at(row*dst.pitch), width)?; } }
+        let mut scratch = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
         for row in 0..rows {
             let (srow, drow) = (row*src.pitch, row*dst.pitch);
             if src.room(srow) >= width && dst.room(drow) >= width {
@@ -1821,15 +1831,18 @@ impl Visitor<'_> {
                 }
             }
             // Otherwise whatever is contiguous at both ends, up to the wrap.
-            let mut done = 0;
+            let (mut done, mut most) = (0, scratch.len() as u32/single*single);
             while done < width {
-                let n = (width - done).min(src.room(srow + done)).min(dst.room(drow + done));
+                let n = (width - done).min(src.room(srow + done)).min(dst.room(drow + done)).min(most);
                 let s = (self.read)(self.user, src.at(srow + done), n);
+                // The host may still have each row for itself.
+                if s.is_null() && n > single { most = single; continue }
                 if s.is_null() { return Err(-3); }
-                unsafe { core::ptr::copy_nonoverlapping(s, scratch.as_mut_ptr(), n as usize); }
+                unsafe { core::ptr::copy_nonoverlapping(s, scratch.as_mut_ptr().cast(), n as usize); }
                 let d = write(self.user, dst.at(drow + done), n);
+                if d.is_null() && n > single { most = single; continue }
                 if d.is_null() { return Err(-3); }
-                unsafe { core::ptr::copy_nonoverlapping(scratch.as_ptr(), d, n as usize); }
+                unsafe { core::ptr::copy_nonoverlapping(scratch.as_ptr().cast(), d, n as usize); }
                 done += n;
             }
         }
@@ -5105,7 +5118,7 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
     let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, tile: NO_TILE, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, stores: ge.stores, names: ge.names, reach: f32::MAX, within: None, texture_dirty: true };
     let walking = section(Section::Walk);
-    let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
+    let result = ge.list.walk(&mut ge.walk, &mut ge.state, &mut memory, &mut visitor, stall, budget);
     drop(walking);
     // Once this returns, the game may change its memory.
     visitor.vram.texels.settle(&visitor.host);

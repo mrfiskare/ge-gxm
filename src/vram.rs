@@ -1009,6 +1009,10 @@ impl Vram {
         if last != first && (address+bytes)%BLOCK != 0 { self.clean(host, last, BLOCK)?; }
         self.each_part(address, bytes, |vram, range| {
             let (mut colours, mut depths) = (0u32, 0u8);
+            // Most often there is nothing: a game moves a texture there in
+            // hundreds of pieces.
+            let any = |held: &[u8]| held.iter().fold(0, |all, held| all | held) != 0;
+            if !any(&vram.owner[range.clone()]) && !any(&vram.sunk[range.start*4..range.end*4]) { return Ok(()) }
             for sunk in &mut vram.sunk[range.start*4..range.end*4] {
                 if *sunk != 0 { depths |= 1 << ((*sunk & !NEWER) - 1); *sunk = 0; }
             }
