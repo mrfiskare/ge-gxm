@@ -43,6 +43,8 @@ impl Window {
                 self.count = 1;
                 if mem.read_words(pc, &mut self.words[..1]).is_none() { self.count = 0; return None }
             }
+            crate::prof::count(crate::prof::Count::Words, self.count);
+            crate::prof::read(crate::prof::Count::List, pc, unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast(), 4*self.count as usize) });
         }
         Some(self.words[(pc.wrapping_sub(self.start)/4) as usize])
     }

@@ -211,6 +211,24 @@ void ge_quick(Ge *, int quick);
  * mirror. The output must not overlap memory returned by read. Call ge_sync
  * first so rendered pixels are visible; this function does not submit draws. */
 int ge_vram_read(const Ge *, uint32_t address, uint8_t *dest, uint32_t bytes, GeRead read, void *user);
+/* Only in a build with the Cargo feature "profile": where ge_run_buffers spends
+ * its time. With a clock, in any unit, each part's own time is added up,
+ * without that of the parts it calls. Call `frame` after each frame that is
+ * drawn; `take` gives the sums since the last one and begins anew. For one
+ * thread at a time. The words are, times first: outside of ge_run_buffers,
+ * walking the list, joining draws, reading indices, reading vertices, judging
+ * meshes, their triangles, state, describing meshes, textures, video memory,
+ * vertices on the CPU, the draw callback, and this counting itself. Then:
+ * changes of part, list words, PRIMs, meshes, their triangles, PRIMs in them,
+ * other draws, their vertices, calls of the draw callback; bytes of vertices,
+ * those that the last frame or this one had at the same address already, those
+ * one of the last two or this one had anywhere, those this one had anywhere;
+ * the same four of indices and of list words; and states of meshes, those the
+ * last two or this one had already, and those this one had. */
+#define GE_PROFILE 38
+void ge_profile_clock(uint32_t (*clock)(void));
+void ge_profile_frame(void);
+void ge_profile_take(uint32_t out[GE_PROFILE]);
 /* Fills 32768 words with the GE's reciprocals, for a backend that divides
  * texture coordinates the way it does (ge.rs). */
 void ge_reciprocals(uint32_t *table);

@@ -13,11 +13,13 @@ mod mesh;
 mod vram;
 mod texels;
 mod list;
+mod prof;
 
 use core::{ffi::c_void, slice};
 use vram::{Host, Vram, Buffers};
 use texels::TextureCache;
 use list::{List, Walked};
+use prof::{section, Section, Count};
 use nativeres_core::{texture,patch,line,near_cut,ge_math,frame,transform::ClipVertex,vertex::VertexBytes};
 use nativeres_core::{command::{op, Command},
                     ge_state::GeState, memory::{physical, PspMemory}, vertex::IndexFormat};
@@ -1820,6 +1822,7 @@ impl Visitor<'_> {
     }
 
     fn primitive(&mut self, data: u32, ge: &GeState, mem: &mut impl PspMemory) -> Result<i32, i32> {
+        prof::count(Count::Prims, 1);
         self.flush_immediate(ge, mem)?;
         if self.waits(data, ge) { return Ok(0) }
         self.draw(data, ge, mem, None)
@@ -1852,6 +1855,7 @@ impl Visitor<'_> {
     pub(crate) fn joins(&mut self, c: Command, ge: &GeState) -> bool {
         let (prim, count, at) = (c.data() >> 16 & 7, c.data() & 65535, self.scratch.waiting);
         if at == 0 || at == mesh::Piece::MOST || !matches!(prim, 3..=5) || count < 3 { return false }
+        prof::count(Count::Prims, 1);
         self.scratch.pieces[at] = mesh::Piece { prim, count, vertices: ge.vertex_address, indices: ge.index_address };
         self.scratch.waiting += 1;
         self.scratch.word = c.0;
@@ -1889,6 +1893,8 @@ impl Visitor<'_> {
     }
 
     fn draw_pieces(&mut self, count: usize, ge: &mut GeState, mem: &mut impl PspMemory) -> Result<(), i32> {
+        let _in = section(Section::Join);
+        prof::count(Count::Pieces, count as u32);
         let f = ge.vertex_format();
         let float24 = |r: u8| nativeres_core::ge_state::float24(ge.used(r));
         let (scale, centre) = ([0x42, 0x43, 0x44].map(float24), [0x45, 0x46, 0x47].map(float24));
@@ -1954,6 +1960,7 @@ impl Visitor<'_> {
     /// Reads a part's indices and notes its vertices, which `close` reads with
     /// those of the parts that lie next to them.
     fn gather(&mut self, n: usize, piece: &mesh::Piece, triangles: u32, index_size: u32, stride: u32, packing: &mut Packing) -> Result<mesh::Part, i32> {
+        let _in = section(Section::Gather);
         let mut part = mesh::Part { piece: *piece, triangles, ..mesh::Part::NONE };
         let (mut low, mut vertices) = (0, piece.count);
         if packing.full(piece, triangles, index_size, stride) { return Ok(part) }
@@ -1966,6 +1973,7 @@ impl Visitor<'_> {
             part.indices = packing.indices;
             let own = &mut room[packing.indices as usize..][..bytes as usize];
             unsafe { own.as_mut_ptr().copy_from_nonoverlapping(p, bytes as usize); }
+            prof::read(Count::Indices, piece.indices, own);
             packing.indices += bytes.next_multiple_of(4);
             let (mut least, mut most) = (u32::MAX, 0);
             for i in 0..piece.count { let at = named(own, index_size, i); (least, most) = (least.min(at), most.max(at)); }
@@ -1997,6 +2005,7 @@ impl Visitor<'_> {
     fn close(&mut self, n: usize, packing: &mut Packing, stride: u32) -> Result<(), i32> {
         let size = packing.end - packing.start;
         if size == 0 { return Ok(()) }
+        let _in = section(Section::Copy);
         self.vram.clean(&self.host, packing.start, size)?;
         let p = self.look(packing.start, size);
         if p.is_null() {
@@ -2008,6 +2017,7 @@ impl Visitor<'_> {
         let Some(room) = self.scratch.packed.room(Packing::ROOM) else { return Err(-6) };
         let at = (packing.at*stride) as usize;
         unsafe { room[at..][..size as usize].as_mut_ptr().copy_from_nonoverlapping(p, size as usize); }
+        prof::read(Count::Vertices, packing.start, &room[at..][..size as usize]);
         packing.at += packing.noted;
         (packing.start, packing.end, packing.noted) = (0, 0, 0);
         Ok(())
@@ -2015,6 +2025,7 @@ impl Visitor<'_> {
 
     /// Says of each part whether the backend may draw it.
     fn judge(&mut self, n: usize, view: &mesh::View, ge: &GeState, stride: usize) {
+        let _in = section(Section::Judge);
         let (f, layout) = (ge.vertex_format(), ge.vertex_layout());
         let Some(packed) = self.scratch.packed.room(Packing::ROOM) else { return };
         let parts = &mut self.scratch.parts[..n];
@@ -2059,6 +2070,7 @@ impl Visitor<'_> {
     /// Names the corners of these parts' triangles, among the vertices packed
     /// from `first` on. They stay until the next ones.
     fn triangles<'a>(&mut self, parts: core::ops::Range<usize>, first: u32, index_size: u32, wanted: impl Fn(&mesh::Part) -> bool) -> Result<&'a [u16], i32> {
+        let _in = section(Section::Triangles);
         let Some(room) = self.scratch.triangles.room(6*Packing::TRIANGLES as usize) else { return Err(-6) };
         let triangles = unsafe { slice::from_raw_parts_mut(room.as_mut_ptr().cast::<u16>(), 3*Packing::TRIANGLES as usize) };
         let indices: &[u8] = if index_size == 0 { &[] } else { self.scratch.packed_indices.room(Packing::INDICES as usize).ok_or(-6)? };
@@ -2168,6 +2180,9 @@ impl Visitor<'_> {
     /// and as many pixels down. `whole` is a mesh for the backend's GPU, of
     /// which `data` then only says that it is one of triangles.
     fn draw_rows(&mut self, data: u32, ge: &GeState, mem: &mut impl PspMemory, given: Option<&[Vertex]>, over: u32, whole: Option<&Whole>) -> Result<i32, i32> {
+        let _in = section(Section::State);
+        if let Some(whole) = whole { prof::count(Count::Meshes, 1); prof::count(Count::MeshTriangles, whole.triangles.len() as u32/3); prof::registers(ge); }
+            else { prof::count(Count::CpuDraws, 1); prof::count(Count::CpuVertices, data & 65535); }
         let stage=&self.stage;
         stage.set(1);
         let count = data & 65535;
@@ -2419,7 +2434,7 @@ impl Visitor<'_> {
         }
         let frame_source = if textured { frame_texture(ge, self.vram) } else { None };
         if let Some((source,_,row,column,w,h)) = frame_source {
-            self.vram.claim(&self.host, source, [column,row,column+w,row+h], false)?;
+            { let _in = section(Section::Memory); self.vram.claim(&self.host, source, [column,row,column+w,row+h], false)?; }
             self.vram.touch(source);
         }
         let own = frame_source.is_some_and(|(source,..)| source == into);
@@ -2527,6 +2542,7 @@ impl Visitor<'_> {
         let normal_blend = blend && blend_mode == 0x32;
         let mesh;
         if let Some(whole) = whole {
+            let _in = section(Section::Describe);
             let [first, second] = [texgen_which & 3, texgen_which >> 8 & 3];
             mesh = mesh::Mesh { vertices: whole.vertices.as_ptr(), bytes: whole.vertices.len() as u32,
                 ..mesh::describe(ge, f, ge.vertex_layout(), &mesh::Setup {
@@ -2589,7 +2605,7 @@ impl Visitor<'_> {
                         raster.apart=0;
                         raster.texture_flush=0;
                         (raster.texture_width,raster.texture_height,levels,raster.texture) =
-                            textures.decode(ge,vram,&host,texture_dirty.get())?;
+                            { let _in = section(Section::Texture); textures.decode(ge,vram,&host,texture_dirty.get())? };
                         texture_dirty.set(false);
                         raster.texture_levels=levels;
                         raster.texture_serial=textures.serial;
@@ -2619,7 +2635,7 @@ impl Visitor<'_> {
             // bytes first and is the buffer's own from then on. Only once the
             // texture has been read: one that overlaps the buffer writes it
             // back, and memory would pass for newer than what is drawn next.
-            vram.claim(&host,into,reach.map(|v| v as u32),true)?;
+            { let _in = section(Section::Memory); vram.claim(&host,into,reach.map(|v| v as u32),true)?; }
             let reads_depth = raster.depth_test != 0 && raster.depth_func != 0 && raster.depth_func != 1;
             let writes_depth = raster.depth_write != 0
                 && (raster.clear != 0 || (raster.depth_test != 0 && raster.depth_func != 0));
@@ -2634,6 +2650,7 @@ impl Visitor<'_> {
                         ok
                     }) && cursor == reach[2] as f32
                 };
+                let _in = section(Section::Memory);
                 vram.claim_depth(&host, &raster.target, reach.map(|v| v as u32), writes_depth, overwrite)?;
             }
             if textured {
@@ -2694,7 +2711,7 @@ impl Visitor<'_> {
                     for v in v.chunks(6) {
                         let mut corners=[ZERO_VERTEX;6];
                         for (to,from) in corners.iter_mut().zip(v) { *to=on_planes(from,&parts,through,shift); }
-                        let code=(self.draw)(self.user, corners.as_ptr(), v.len() as u32, core::ptr::null(), 0, &raster);
+                        let code={ let _in = section(Section::Backend); prof::count(Count::Backend, 1); (self.draw)(self.user, corners.as_ptr(), v.len() as u32, core::ptr::null(), 0, &raster) };
                         if code!=0 { return Err(if code<0 {code} else {-5}); }
                     }
                     return Ok(());
@@ -2706,14 +2723,14 @@ impl Visitor<'_> {
                     raster.pixel[27..29].copy_from_slice(&parts[4..]);
                     (raster.pixel[23],raster.pixel[2][3])=lod(&parts,gradient,scale);
                     [raster.pixel[25],raster.pixel[26]]=depth_plane(&v[..3]);
-                    let code=(self.draw)(self.user, v.as_ptr(), v.len() as u32, core::ptr::null(), 0, &raster);
+                    let code={ let _in = section(Section::Backend); prof::count(Count::Backend, 1); (self.draw)(self.user, v.as_ptr(), v.len() as u32, core::ptr::null(), 0, &raster) };
                     return if code==0 { Ok(()) } else { Err(if code<0 {code} else {-5}) };
                 }
                 stage.set(5);
                 if !order.is_empty() {
                     let kept = (raster.texture_levels,raster.pixel[0],raster.pixel[2][3],raster.pixel[5][3],raster.pixel[6][3]);
                     raster.whole(whole,levels,quick_level,tw,th,projective);
-                    let code=(self.draw)(self.user,v.as_ptr(),v.len() as u32,order.as_ptr(),order.len() as u32,&raster);
+                    let code={ let _in = section(Section::Backend); prof::count(Count::Backend, 1); (self.draw)(self.user,v.as_ptr(),v.len() as u32,order.as_ptr(),order.len() as u32,&raster) };
                     (raster.texture_levels,raster.pixel[0],raster.pixel[2][3],raster.pixel[5][3],raster.pixel[6][3]) = kept;
                     return if code==0 { Ok(()) } else { Err(if code<0 {code} else {-5}) };
                 }
@@ -2740,7 +2757,7 @@ impl Visitor<'_> {
                     if n > 0 {
                         let kept = (raster.texture_levels,raster.pixel[0],raster.pixel[2][3],raster.pixel[5][3],raster.pixel[6][3]);
                         raster.whole(whole,levels,quick_level,tw,th,projective);
-                        let code=(self.draw)(self.user, tri.as_ptr(), n as u32*3, core::ptr::null(), 0, &raster);
+                        let code={ let _in = section(Section::Backend); prof::count(Count::Backend, 1); (self.draw)(self.user, tri.as_ptr(), n as u32*3, core::ptr::null(), 0, &raster) };
                         if code!=0 { return Err(if code<0 {code} else {-5}); }
                         (raster.texture_levels,raster.pixel[0],raster.pixel[2][3],raster.pixel[5][3],raster.pixel[6][3]) = kept;
                         next += n;
@@ -2774,7 +2791,7 @@ impl Visitor<'_> {
                     if write_edges {
                         raster.pixel[30..33].copy_from_slice(&edge_functions(tri));
                     }
-                    let code=(self.draw)(self.user, tri.as_ptr(), 3, core::ptr::null(), 0, &raster);
+                    let code={ let _in = section(Section::Backend); prof::count(Count::Backend, 1); (self.draw)(self.user, tri.as_ptr(), 3, core::ptr::null(), 0, &raster) };
                     if code!=0 { return Err(if code<0 {code} else {-5}); }
                 }
                 return Ok(());
@@ -2794,7 +2811,7 @@ impl Visitor<'_> {
                         raster.planes=p;
                         raster.shader=2;
                     }
-                    let code=(self.draw)(self.user, these.as_ptr(), n as u32, core::ptr::null(), 0, &raster);
+                    let code={ let _in = section(Section::Backend); prof::count(Count::Backend, 1); (self.draw)(self.user, these.as_ptr(), n as u32, core::ptr::null(), 0, &raster) };
                     if code!=0 { return Err(if code<0 {code} else {-5}); }
                 }
                 return Ok(());
@@ -2804,7 +2821,7 @@ impl Visitor<'_> {
                 let range = (raster.pixel[5][3],raster.pixel[6][3]);
                 (raster.pixel[5][3],raster.pixel[6][3]) = (0.0,0.0);
                 [raster.pixel[25],raster.pixel[26]] = [[0.0;4];2];
-                let code = (self.draw)(self.user, v.as_ptr(), v.len() as u32, order.as_ptr(), order.len() as u32, &raster);
+                let code = { let _in = section(Section::Backend); prof::count(Count::Backend, 1); (self.draw)(self.user, v.as_ptr(), v.len() as u32, order.as_ptr(), order.len() as u32, &raster) };
                 (raster.pixel[5][3],raster.pixel[6][3]) = range;
                 return if code == 0 { Ok(()) } else { Err(if code < 0 { code } else { -5 }) };
             }
@@ -2823,7 +2840,7 @@ impl Visitor<'_> {
                     n = 3*rest.chunks_exact(3).take_while(|t| level(t)).count().max(1);
                     [raster.pixel[25],raster.pixel[26]] = depth_plane(&rest[..3]);
                 }
-                let code = (self.draw)(self.user, rest.as_ptr(), n as u32, core::ptr::null(), 0, &raster);
+                let code = { let _in = section(Section::Backend); prof::count(Count::Backend, 1); (self.draw)(self.user, rest.as_ptr(), n as u32, core::ptr::null(), 0, &raster) };
                 if code != 0 { return Err(if code < 0 { code } else { -5 }) }
                 (raster.pixel[5][3],raster.pixel[6][3]) = range;
                 rest = &rest[n..];
@@ -2837,6 +2854,7 @@ impl Visitor<'_> {
             self.texture_dirty = texture_dirty.get();
             return Ok(0)
         }
+        let _in = section(Section::Vertices);
         stage.set(2);
         // The indices and the vertices read at once where that is possible,
         // instead of asking the host for each one. The host may put what it
@@ -4812,7 +4830,9 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     let mut memory = Memory { read, user };
     let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
     let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, tile: NO_TILE, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, reach: f32::MAX, within: None, texture_dirty: true };
+    let walking = section(Section::Walk);
     let result = ge.list.walk(&mut ge.state, &mut memory, &mut visitor, stall, budget);
+    drop(walking);
     // Once this returns, the game may change its memory.
     visitor.vram.texels.settle(&visitor.host);
     ge.on_screen = visitor.on_screen;
