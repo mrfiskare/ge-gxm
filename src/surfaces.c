@@ -156,6 +156,7 @@ static int make_color(Surfaces *s, Color *c, const GeSurface *want) {
         SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, width, height, width, s->memory + at);
     if (rc) return rc;
     c->is = *want; c->at = at; c->bytes = bytes;
+    memset(c->same, 0, sizeof c->same);
     return 0;
 }
 static int add_color(Surfaces *s, const GeSurface *want) {

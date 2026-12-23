@@ -20,6 +20,25 @@ pub struct Mesh {
     pub lights: u32, pub bones: u32, pub texgen: u32, pub cull: u32,
     pub uniforms: *const [f32; 4], pub vectors: u32,
 }
+impl Mesh {
+    /// Whether all of its vertices leave the vertex program opaque.
+    pub fn opaque(&self) -> bool {
+        // (`describe` has filled in what the lights' part of them needs.)
+        let u = |i: usize| unsafe { *self.uniforms.add(i) };
+        let colors = || self.color != NOWHERE && match self.format >> 2 & 7 {
+            4 => true,
+            kind => {
+                let (mask, stride) = (match kind { 5 => 0x80, 6 => 0xf0, _ => 0xff }, self.stride as usize);
+                let last = self.color as usize + if kind == 7 { 3 } else { 1 };
+                let bytes = unsafe { core::slice::from_raw_parts(self.vertices, self.bytes as usize) };
+                bytes.get(last..).is_some_and(|bytes| bytes.iter().step_by(stride).all(|alpha| alpha & mask == mask))
+            }
+        };
+        let material = || self.color == NOWHERE && u(9)[3] == 255.0;
+        if self.lights == 0 { return colors() || material() }
+        u(23)[3] == 511.0 && if u(27)[0] > 0.5 { colors() || material() } else { u(24)[3] == 511.0 }
+    }
+}
 /// The offset of a part a format has not.
 const NOWHERE: u32 = 0xffff_ffff;
 

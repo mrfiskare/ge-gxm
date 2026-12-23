@@ -184,8 +184,8 @@ impl Textures {
         bytes:None,kept:kept::Kept::new(),keeps:false,indexed:false,colors:[0;256] } }
 
     fn flush(&mut self) { self.last=None; self.flush=self.flush.wrapping_add(1).max(1); }
-    /// Whether every texel of a texture of one level, as decoded last, is
-    /// opaque.
+    /// Whether every texel of a texture, as decoded last, is opaque, with all
+    /// of its levels.
     fn opaque(&mut self, texels: *const u8, count: usize) -> bool {
         if let Some((serial,opaque)) = self.opaque { if serial == self.serial { return opaque } }
         let opaque = if self.indexed {
@@ -276,7 +276,7 @@ impl Textures {
         (self.keeps, self.indexed, self.bytes) = (true, false, Some(kept::EMPTY));
         let (w,h,levels,texels) = self.decode_again(ge, vram, host)?;
         // Asked for now: later draws have the backend's texels only.
-        let opaque = self.keeps && levels == 1 && self.opaque(texels, (w*h) as usize);
+        let opaque = self.keeps && self.opaque(texels, (w*h) as usize);
         match self.bytes {
             // Reading them may have had the backend write them back first.
             Some(bytes) if self.keeps && self.sources.1 != 0 => self.kept.insert(kept::Entry { key, bytes, sources: self.sources,
@@ -2279,8 +2279,9 @@ impl Visitor<'_> {
         let minz = ge.used(0xd6).min(65535);
         let maxz = ge.used(0xd7).min(65535);
         let depth_range = !through && (minz > 0 || maxz < 65535);
-        // The quick programs shade every pixel's own colour and fog too.
-        let quick = self.quick && !clear;
+        // The quick programs shade every pixel's own colour and fog too, and
+        // clear without a look at what is there.
+        let quick = self.quick;
         // Bones, lights, fog and texture coordinates are worked out in the
         // console's own floats, or the GE's way for numbers that are none.
         // Not where a vertex is: games put surfaces exactly on the planes of
@@ -2480,6 +2481,8 @@ impl Visitor<'_> {
                 } else { None }
             } else { None }
         } else { None };
+        // The source's alpha, and what it leaves, of what is there.
+        let normal_blend = blend && blend_mode == 0x32;
         let mesh;
         if let Some(whole) = whole {
             let [first, second] = [texgen_which & 3, texgen_which >> 8 & 3];
@@ -2557,6 +2560,18 @@ impl Visitor<'_> {
                         }
                     }
                 }
+            }
+            // Many games leave the alpha test and the blending on for what is
+            // opaque. Without them the GPU shades only what stays in sight.
+            if quick && !clear && (alpha_test || normal_blend) {
+                let own = raster.pixel[1][0] == 3.0 && raster.pixel[1][1] > 0.0;
+                let opaque = (!textured || raster.pixel[1][1] <= 0.0 || frame_source.is_none()
+                        && textures.opaque(raster.texture, (raster.texture_width*raster.texture_height) as usize))
+                    && (own || if raster.mesh.is_null() { v.iter().all(|v| v.rgba >> 24 == 255) } else { unsafe { (*raster.mesh).opaque() } });
+                let kept = alpha[3];
+                let passes = (kept - alpha[0])*(alpha[1] - kept)*alpha[2] >= 0.0;
+                raster.pixel[13] = if opaque && passes { [-0.5,255.5,1.0,255.0] } else { alpha };
+                raster.pixel[4][3] = (blend && !(opaque && normal_blend)) as u32 as f32;
             }
             // The part of the buffer these can reach takes memory's newest
             // bytes first and is the buffer's own from then on. Only once the
