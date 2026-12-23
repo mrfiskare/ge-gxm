@@ -15,7 +15,7 @@
 // screen.
 //
 // The variants, by what they #define before they include this:
-// LIGHTS   0 none, 1 directional ones, 2 any
+// LIGHTS   0 none, 1 directional ones, all four at once, 2 any
 // BONES    0 none, 4 up to four, 8 up to eight
 // TEXGEN   0 the vertex's coordinates, 1 the texture matrix, 2 shade mapping
 
@@ -28,6 +28,10 @@ uniform float4 uMesh[MESH_VECTORS] : BUFFER[0];
 #define uPlaceY uMesh[1]
 #define uPlaceZ uMesh[2]
 #define uPlaceW uMesh[3]
+// How much of a colour of 16 bits, of one of 32 and of the material's there is:
+// all of one of them. (Factors, because Vita3K 4691 has a comparison of all
+// four channels write over what the compiler keeps next to its result.)
+#define uColorFrom uMesh[4]
 #define uPositionScale uMesh[4].w
 #define uWeightScale uMesh[5].w
 #define uFogSlope uMesh[6].z
@@ -37,8 +41,7 @@ uniform float4 uMesh[MESH_VECTORS] : BUFFER[0];
 #define uTexcoord uMesh[8]
 #define uMaterial uMesh[9]
 // How a colour comes apart: 1 over how many values each channel has before the
-// next (xyz), those (next xyz), and what widens them. w: 0 no colour, 1 one of
-// 16 bits, 2 one of 32.
+// next (xyz), those (next xyz), and what widens them.
 #define uColorOver uMesh[10]
 #define uColorStep uMesh[11]
 #define uColorTimes uMesh[12]
@@ -63,13 +66,27 @@ uniform float4 uMesh[MESH_VECTORS] : BUFFER[0];
 // whether the specular part goes out by itself.
 #define uFrom uMesh[27]
 #define uView uMesh[28].xyz
-// Six for each light: the direction to it, or its place less the world
+// LIGHTS 2, six for each light: the direction to it, or its place less the world
 // matrix's translation, and whether it is a place; its attenuation (of a
-// directional light: the half vector) and whether it is a spot; the spot's
+// directional light: nothing) and whether it is a spot; the spot's
 // direction and cutoff; its ambient colour and the spot's exponent; its
 // diffuse colour and whether that is powered; its specular colour and whether
 // it has one. Colours are factors, 2c + 1.
 #define LIGHT(i, k) uMesh[29 + 6*(i) + (k)]
+// LIGHTS 1 (gelight.rs `describe_directional`): directions and half vectors by
+// coordinate, a light a channel, the lights' diffuse and specular colours,
+// 2c + 1 over 1024, all that is ambient, and what comes off for the GE's
+// cutting (x). y: whether anything is specular.
+#define uToX uMesh[29]
+#define uToY uMesh[30]
+#define uToZ uMesh[31]
+#define uHalfX uMesh[32]
+#define uHalfY uMesh[33]
+#define uHalfZ uMesh[34]
+#define DIFFUSE(i) uMesh[35 + (i)].xyz
+#define SPECULAR(i) uMesh[39 + (i)].xyz
+#define uAllAmbient uMesh[43]
+#define uCut uMesh[44]
 // The texture matrix by rows, and which source: the position, the coordinates
 // or the normal. w: whether the normal's length is taken out.
 #define uTexgen0 uMesh[53]
@@ -101,6 +118,7 @@ float Power(float x, float e)
 	float power = exp2(whole) * (1.0f + (t - whole));
 	return x > 0.0f ? power : x;
 }
+float Shine(float faces, float between) { return faces >= 0.0f ? clamp(Power(between, uExponent), 0.0f, 1.0f) : 0.0f; }
 float4 ColorProduct(float4 a, float4 b) { return floor(a * b * (1.0f / 1024.0f)); }
 float3 ColorScale(float3 c, float f)
 {
@@ -200,8 +218,7 @@ void main(
 	float4 narrow = float4(pair - above0 * uColorStep.x, above0 - above1 * uColorStep.y, above1 - above2 * uColorStep.z, above2);
 	narrow = narrow * uColorTimes + floor(narrow * uColorPlus);
 	narrow.w += uColorStep.w;
-	float4 color = uColorOver.w > 1.5f ? aColor : narrow;
-	color = uColorOver.w > 0.5f ? color : uMaterial;
+	float4 color = uColorFrom.x * narrow + uColorFrom.y * aColor + uColorFrom.z * uMaterial;
 
 	float3 separate = float3(0.0f, 0.0f, 0.0f);
 #if LIGHTS
@@ -209,12 +226,24 @@ void main(
 	float4 ambient = uFrom.x > 0.5f ? own : uMaterialAmbient;
 	float3 diffuse = uFrom.y > 0.5f ? own.xyz : uMaterialDiffuse;
 	float3 specular = uFrom.z > 0.5f ? own.xyz : uMaterialSpecular;
+#if LIGHTS == 1
+	float4 faces = world.x * uToX + world.y * uToY + world.z * uToZ;
+	float4 facing = clamp(faces, 0.0f, 1.0f);
+	float4 lighted = ambient * uAllAmbient;
+	lighted.w = floor(lighted.w);
+	lighted.xyz += diffuse * (facing.x * DIFFUSE(0) + facing.y * DIFFUSE(1) + facing.z * DIFFUSE(2) + facing.w * DIFFUSE(3));
+	if (uCut.y > 0.5f) {
+		float4 between = world.x * uHalfX + world.y * uHalfY + world.z * uHalfZ;
+		float4 shine = float4(Shine(faces.x, between.x), Shine(faces.y, between.y), Shine(faces.z, between.z), Shine(faces.w, between.w));
+		separate = specular * (shine.x * SPECULAR(0) + shine.y * SPECULAR(1) + shine.z * SPECULAR(2) + shine.w * SPECULAR(3));
+	}
+	lighted.xyz = max(floor(lighted.xyz + uCut.x + 0.002f), 0.0f) + uEmissive;
+	separate = floor(separate);
+#else
 	float4 lighted = ColorProduct(ambient, uAmbient);
 	lighted.xyz += uEmissive;
 	for (int i = 0; i < 4; i++) {
 		float3 to = LIGHT(i, 0).xyz;
-		float3 midway = LIGHT(i, 1).xyz;
-#if LIGHTS == 2
 		float point = LIGHT(i, 0).w;
 		float3 away = to - float3(dot(uWorld0, model), dot(uWorld1, model), dot(uWorld2, model));
 		float squared = dot(away, away);
@@ -230,22 +259,19 @@ void main(
 		float3 between = to + uView;
 		float between2 = dot(between, between);
 		between = between2 > 0.0f ? between * OverLength(between2) : float3(0.0f, 0.0f, 1.0f);
-		midway = between;
-#endif
 		float facing = dot(to, world);
 		float amount = LIGHT(i, 4).w > 0.5f ? Power(facing, uExponent) : facing;
 		float3 ambientPart = ColorProduct(LIGHT(i, 3), ambient).xyz;
 		float3 diffusePart = ColorScale(ColorProduct(float4(LIGHT(i, 4).xyz, 1.0f), float4(diffuse, 1.0f)).xyz, amount);
-		float shine = amount >= 0.0f ? Power(dot(midway, world), uExponent) : 0.0f;
+		float shine = amount >= 0.0f ? Power(dot(between, world), uExponent) : 0.0f;
 		float3 specularPart = ColorScale(ColorProduct(float4(LIGHT(i, 5).xyz, 1.0f), float4(specular, 1.0f)).xyz, shine);
-#if LIGHTS == 2
 		ambientPart = ColorScale(ColorScale(ambientPart, fall), spot);
 		diffusePart = ColorScale(ColorScale(diffusePart, fall), spot);
 		specularPart = ColorScale(ColorScale(specularPart, fall), spot);
-#endif
 		lighted.xyz += ambientPart + diffusePart;
 		separate += LIGHT(i, 5).w * specularPart;
 	}
+#endif
 	lighted.xyz += (1.0f - uFrom.w) * separate;
 	separate = uFrom.w * min(separate, 255.0f);
 	color = min(lighted, 255.0f);
