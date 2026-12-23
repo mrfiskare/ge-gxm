@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// shacc: precise
+// shacc: exact-math
+// Brings pixels of one drawn buffer into another that has the same bytes of
+// video memory in a format or a width of its own, as going through that memory
+// would (vram.rs encode and decode). A pixel drawn at several times the PSP's
+// size stays apart in all of its parts, so what goes there and back comes back
+// as it was. Behind nativeres_texture_v.cg, with the target's PSP pixels as
+// texture coordinates.
+float4 main(float2 at : TEXCOORD0, uniform sampler2D from : TEXUNIT0,
+    // The bytes in a row and in a pixel of the target, how many bytes past the
+    // source's start it starts, and how many times the PSP's size both are.
+    uniform float4 uTarget,
+    // The bytes in a row and in a pixel of the source, and one over its size.
+    uniform float4 uSource,
+    // For a source of 16 bits: what cuts each colour to its own bits, and
+    // where those go.
+    uniform float4 uCut, uniform float4 uPlace,
+    // For a target of 16 bits: where each colour's bits are, how many values
+    // they have, what these are times for eight bits, with the highest ones
+    // again below, and the least it is.
+    uniform float4 uShift, uniform float4 uValues, uniform float4 uTimes, uniform float4 uAgain, uniform float4 uLeast
+    ) : COLOR {
+    float2 drawn = floor(at * uTarget.w);
+    float2 pixel = floor((drawn + 0.5) / uTarget.w);
+    float2 part = drawn - pixel * uTarget.w + 0.5;
+    float place = pixel.y * uTarget.x + pixel.x * uTarget.y + uTarget.z;
+    float row = floor((place + 0.5) / uSource.x);
+    float byte = place - row * uSource.x;
+    float column = floor((byte + 0.5) / uSource.y);
+    float4 first = floor(tex2D(from, (float2(column, row) * uTarget.w + part) * uSource.zw) * 255.0 + 0.5);
+    float value;
+    if (uSource.y < 3.0) {
+        value = dot(floor(first * uCut), uPlace);
+        if (uTarget.y > 3.0) {
+            float4 second = floor(tex2D(from, (float2(column + 1.0, row) * uTarget.w + part) * uSource.zw) * 255.0 + 0.5);
+            float2 both = float2(value, dot(floor(second * uCut), uPlace));
+            float2 high = floor(both * (1.0 / 256.0));
+            float2 low = both - high * 256.0;
+            return float4(low.x, high.x, low.y, high.y) * (1.0 / 255.0);
+        }
+    } else {
+        if (uTarget.y > 3.0) return first * (1.0 / 255.0);
+        float2 half_ = byte - column * 4.0 > 1.0 ? first.zw : first.xy;
+        value = half_.x + half_.y * 256.0;
+    }
+    float4 bits = floor(value * uShift);
+    bits -= floor(bits / uValues) * uValues;
+    return max(bits * uTimes + floor(bits * uAgain), uLeast) * (1.0 / 255.0);
+}
