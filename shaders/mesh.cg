@@ -3,11 +3,14 @@
 // the GPU. Its outputs are pixel_v.cg's, so every fragment program runs behind
 // it as behind that one. Adapted from NativeRes' nativeres_raw_v.cg
 // (GPL-3.0-or-later), whose way it is to have the attributes read the PSP's
-// own layout and to do the GE's 24-bit arithmetic in floats.
+// own layout.
 //
-// A vertex lands on the very same sixteenth of a pixel and the same whole
-// depth as from ge.rs, so that a surface drawn once here and once there is
-// one surface. The position goes out divided by w already, as from pixel_v:
+// A vertex falls on the sixteenth of a pixel and the whole depth that
+// gesimd.rs `Place` gives it: ge.rs moves by the same matrix, in the same plain
+// floats, the vertices it draws itself, so that a surface drawn once here and
+// once there is one surface. The GE's own 24-bit arithmetic is not to be had
+// here: the compiler takes (x + large) - large for x, and it would be most of
+// the program. The position goes out divided by w already, as from pixel_v:
 // ge.rs only sends triangles in front of the near plane and on the GE's
 // screen.
 //
@@ -17,20 +20,16 @@
 // TEXGEN   0 the vertex's coordinates, 1 the texture matrix, 2 shade mapping
 
 uniform float4 uScissorClip : BUFFER[1];
-// The GE's reciprocals (nativeres_core ge_math RECIP): start and slope.
-uniform float2 uRecip[128] : BUFFER[2];
 
 // What ge.rs works out for a draw (mesh.rs `Uniforms`, the same places).
 uniform float4 uMesh[MESH_VECTORS] : BUFFER[0];
-#define uClipX uMesh[0]
-#define uClipY uMesh[1]
-#define uClipZ uMesh[2]
-#define uClipW uMesh[3]
-#define uScreenScale uMesh[4].xyz
+// The place on the screen times w, x and y in sixteenths of a pixel, and w.
+#define uPlaceX uMesh[0]
+#define uPlaceY uMesh[1]
+#define uPlaceZ uMesh[2]
+#define uPlaceW uMesh[3]
 #define uPositionScale uMesh[4].w
-#define uScreenCentre uMesh[5].xyz
 #define uWeightScale uMesh[5].w
-#define uOffset uMesh[6].xy
 #define uFogSlope uMesh[6].z
 #define uFogEnd uMesh[6].w
 #define uFogRow uMesh[7].xyz
@@ -84,78 +83,6 @@ uniform float4 uMesh[MESH_VECTORS] : BUFFER[0];
 #define uShadeHalf uMesh[59].xy
 // Three rows for each bone.
 #define BONE(i, k) uMesh[60 + 3*(i) + (k)]
-
-// The GE's 24-bit floats, in floats of 32 (nativeres_raw_v.cg GE_DEPTH, core
-// ge_math::float_steps): every product in two parts that fit, every sum cut
-// at the largest term's last bit, all steps exact whichever way a GPU rounds.
-float Unit(float f) { return intBitsToFloat(floatToRawIntBits(f) & -8388608); }
-float4 Unit4(float4 f) { return float4(Unit(f.x), Unit(f.y), Unit(f.z), Unit(f.w)); }
-float High8(float f) { return intBitsToFloat(floatToRawIntBits(f) & -65536); }
-float4 High84(float4 f) { return float4(High8(f.x), High8(f.y), High8(f.z), High8(f.w)); }
-float Cut24(float f) { return intBitsToFloat(floatToRawIntBits(f) & -256); }
-float4 Cut244(float4 f) { return float4(Cut24(f.x), Cut24(f.y), Cut24(f.z), Cut24(f.w)); }
-float4 Sign4(float4 f)
-{
-	return float4(f.x < 0.0f ? -1.0f : 1.0f, f.y < 0.0f ? -1.0f : 1.0f, f.z < 0.0f ? -1.0f : 1.0f, f.w < 0.0f ? -1.0f : 1.0f);
-}
-
-// x cut toward zero to a multiple of |grid|; `large` is 3 x 2^22 grids. It and
-// grid have x's sign, which is `way`.
-float4 CutTo(float4 x, float4 large, float4 grid, float4 way)
-{
-	float4 rounded = (x + large) - large;
-	float4 over = (rounded - x) * way;
-	return rounded - float4(over.x > 0.0f ? grid.x : 0.0f, over.y > 0.0f ? grid.y : 0.0f,
-		over.z > 0.0f ? grid.z : 0.0f, over.w > 0.0f ? grid.w : 0.0f);
-}
-
-// One clip coordinate of `v`, a position of 24-bit floats and 1.
-float Clip(float4 v, float4 unit, float4 across)
-{
-	float4 high = High84(across);
-	float4 weight = unit * Unit4(across);
-	float4 way = Sign4(weight);
-	float4 low = CutTo(v * (across - high), 3.0f * weight, weight * (1.0f / 4194304.0f), way);
-	float4 terms = v * high + low;
-	float4 size = abs(weight);
-	float4 grid = way * (max(max(size.x, size.y), max(size.z, size.w)) * (1.0f / 32768.0f));
-	float4 cut = CutTo(terms, grid * 12582912.0f, grid, way);
-	return Cut24((cut.x + cut.y) + (cut.z + cut.w));
-}
-
-// a x b of 24-bit floats.
-float4 Product(float4 a, float4 b)
-{
-	float4 bHigh = High84(b);
-	float4 high = a * bHigh;
-	float4 low = a * (b - bHigh);
-	float4 sum = high + low;
-	float4 left = (low - (sum - high)) * Sign4(sum);
-	float4 last = Unit4(sum) * (1.0f / 8388608.0f);
-	return Cut244(sum - float4(left.x < 0.0f ? last.x : 0.0f, left.y < 0.0f ? last.y : 0.0f,
-		left.z < 0.0f ? last.z : 0.0f, left.w < 0.0f ? last.w : 0.0f));
-}
-
-// The GE's adder.
-float4 Sum(float4 a, float4 b)
-{
-	float4 grid = max(abs(Unit4(a)), abs(Unit4(b))) * (1.0f / 32768.0f);
-	float4 wayA = Sign4(a), wayB = Sign4(b);
-	return CutTo(a, wayA * grid * 12582912.0f, wayA * grid, wayA)
-		+ CutTo(b, wayB * grid * 12582912.0f, wayB * grid, wayB);
-}
-
-// The GE's reciprocal of a normal, positive number.
-float Reciprocal(float w)
-{
-	// 2^-e of w: its exponent mirrored.
-	float over = intBitsToFloat(2130706432 - (floatToRawIntBits(w) & 2139095040));
-	float i = (w * over - 1.0f) * 32768.0f;
-	float high = floor(i * (1.0f / 256.0f));
-	float2 segment = uRecip[(int)high];
-	float q = floor((64.0f * segment.x + 63.0f + segment.y * (i - 256.0f * high)) * (1.0f / 128.0f));
-	return q * (over * (1.0f / 65536.0f));
-}
 
 #if LIGHTS || TEXGEN
 float OverLength(float squared) { return squared > 0.0f ? rsqrt(squared) : 1.0f; }
@@ -249,15 +176,13 @@ void main(
 	world *= OverLength(dot(world, world));
 #endif
 
-	float4 v = float4(Cut24(model.x), Cut24(model.y), Cut24(model.z), 1.0f);
-	float4 unit = Unit4(v);
-	float w = Clip(v, unit, uClipW);
-	float4 clipped = float4(Clip(v, unit, uClipX), Clip(v, unit, uClipY), Clip(v, unit, uClipZ), 1.0f);
-	float r = Reciprocal(w);
-	float4 ndc = Product(clipped, float4(r, r, r, 1.0f));
-	float3 screen = Sum(Product(ndc, float4(uScreenScale, 1.0f)), float4(uScreenCentre, 1.0f)).xyz;
-	float2 at = (floor(screen.xy * 16.0f) - uOffset) * (1.0f / 16.0f);
-	float depth = floor(clamp(screen.z, 0.0f, 65535.0f)) * (1.0f / 65536.0f);
+	float4 v = float4(model, 1.0f);
+	float over = 1.0f / dot(uPlaceW, v);
+	float3 place = float3(dot(uPlaceX, v), dot(uPlaceY, v), dot(uPlaceZ, v)) * over;
+	// A little more, so that a whole number stays one.
+	place = floor(place + 0.0078125f);
+	float2 at = place.xy * (1.0f / 16.0f);
+	float depth = clamp(place.z, 0.0f, 65535.0f) * (1.0f / 65536.0f);
 
 	vPosition = mul(float4(at, depth, 1.0f), wvp);
 	float4 scissorDistance = float4(at, -at) + uScissorClip;
@@ -328,7 +253,6 @@ void main(
 	vColor = color * (1.0f / 255.0f);
 	vSpecular = separate * (1.0f / 255.0f);
 
-	float over = 1.0f / w;
 	float2 uv = aTexcoord * uTexcoord.xy + uTexcoord.zw;
 	float q = 1.0f;
 #if TEXGEN == 1
