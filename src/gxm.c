@@ -16,8 +16,8 @@ enum { BATCH_MAX_TRIS = 256, INDEX_COUNT = BATCH_MAX_TRIS * 3, INDEX_BYTES = IND
     /* pixel_f.cg as the quick mode has it, without a texture and with one. */
     ANY = 20,
     /* The quick programs, one for each way to blend that a draw has asked for. */
-    QUICK = ANY + 2, QUICK_COUNT = 64, QUICK_UNIFORMS = 7,
-    QUICK_IDS = 24,
+    QUICK = ANY + 2, QUICK_COUNT = 64, QUICK_UNIFORMS = 13,
+    QUICK_IDS = 24, QUICK_PROGRAMS = 6,
     /* The uniforms of recast_f.cg. */
     RECAST = 9,
     /* The programs that move a mesh's vertices themselves (mesh.cg): by lights,
@@ -62,7 +62,7 @@ typedef struct { uint32_t sum[4], known; } Sum;
 struct GeGxm {
     SceGxmContext *ctx;
     SceGxmShaderPatcher *patch;
-    SceGxmShaderPatcherId ids[QUICK_IDS+4];
+    SceGxmShaderPatcherId ids[QUICK_IDS+QUICK_PROGRAMS];
     SceGxmVertexProgram *vs[4];
     SceGxmFragmentProgram *fs[FRAGMENTS];
     struct {
@@ -83,8 +83,8 @@ struct GeGxm {
     uint32_t quick_keys[QUICK_COUNT];
     unsigned quick_count;
     int quick_error;
-    int16_t quick_slots[4][QUICK_UNIFORMS];
-    uint32_t quick_uniforms[4];
+    int16_t quick_slots[QUICK_PROGRAMS][QUICK_UNIFORMS];
+    uint32_t quick_uniforms[QUICK_PROGRAMS];
     /* Where each uniform lies in its program's buffer, in floats, or -1. The
      * first index: general and fixed LOD programs, with and without depth, then
      * the quick mode's. */
@@ -424,7 +424,7 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     if (memory->textures) { g->kept.memory = memory->textures; g->kept.bytes = memory->texture_bytes; }
     const SceGxmProgram *vp = (const SceGxmProgram *)nativeres_color_v;
     const SceGxmProgram *fp = (const SceGxmProgram *)nativeres_color_f;
-    const SceGxmProgram *programs[QUICK_IDS+4] = {vp, fp, (const SceGxmProgram *)nativeres_texture_v,
+    const SceGxmProgram *programs[QUICK_IDS+QUICK_PROGRAMS] = {vp, fp, (const SceGxmProgram *)nativeres_texture_v,
         (const SceGxmProgram *)nativeres_texture_tint_f, (const SceGxmProgram *)nativeres_color_read_f,
         (const SceGxmProgram *)nativeres_textured_v, (const SceGxmProgram *)nativeres_textured_fix_ge_f,
         (const SceGxmProgram *)nativeres_textured_read_nodepth_f,(const SceGxmProgram *)planes_f,(const SceGxmProgram *)pixel_f,
@@ -443,9 +443,10 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     g->ring.most_draws = (vdm_ring - vdm_ring/8)/96;
     programs[22] = (const SceGxmProgram *)pixel_quick_plain_f;
     programs[23] = (const SceGxmProgram *)pixel_quick_textured_f;
-    /* By Quick.program: 1 textured, 2 tested. */
-    static const unsigned char *const quick[] = {quick_plain_f, quick_textured_f, quick_plain_tested_f, quick_textured_tested_f};
-    for (unsigned i = 0; i < 4; ++i) programs[QUICK_IDS+i] = (const SceGxmProgram *)quick[i];
+    /* By Quick.program: 1 textured, 2 tested, 4 one that reads the pixel. */
+    static const unsigned char *const quick[] = {quick_plain_f, quick_textured_f, quick_plain_tested_f, quick_textured_tested_f,
+        quick_plain_read_f, quick_textured_read_f};
+    for (unsigned i = 0; i < QUICK_PROGRAMS; ++i) programs[QUICK_IDS+i] = (const SceGxmProgram *)quick[i];
     int rc;
     /* A scene's notification has to lie in the region GXM sets aside for
      * them: a console refuses to end the scene with any other address. */
@@ -533,12 +534,13 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         /* All but the first two may do without some. */
         if (g->pixel_slots[j][i]<0 && (j<2 || sceGxmProgramFindParameterByName(program,pixel_names[i]))) { rc=-5; goto fail; }
     }
-    static const char *const quick_names[QUICK_UNIFORMS] = {"part","least","alpha","fogColor","fixedSource","test","scissor"};
-    for (unsigned j=0;j<4;j++) {
+    static const char *const quick_names[QUICK_UNIFORMS] = {"part","least","alpha","fogColor","fixedSource","test","scissor",
+        "stencil","sourceFixed","sourceFrom","targetFixed","targetFrom","alphaOut"};
+    for (unsigned j=0;j<QUICK_PROGRAMS;j++) {
         g->quick_uniforms[j]=(sceGxmProgramGetDefaultUniformBufferSize(programs[QUICK_IDS+j]) + 15u) & ~15u;
         if (g->quick_uniforms[j] > g->ring.largest) g->ring.largest = g->quick_uniforms[j];
     }
-    for (unsigned j=0;j<4;j++) for (unsigned i=0;i<QUICK_UNIFORMS;i++) {
+    for (unsigned j=0;j<QUICK_PROGRAMS;j++) for (unsigned i=0;i<QUICK_UNIFORMS;i++) {
         /* The compiler may leave out what a program has no use for. */
         g->quick_slots[j][i]=float4_slot(programs[QUICK_IDS+j],quick_names[i],1);
         if (g->quick_slots[j][i]<0 && sceGxmProgramFindParameterByName(programs[QUICK_IDS+j],quick_names[i])) { rc=-5; goto fail; }
@@ -1408,6 +1410,71 @@ static uint32_t quick_levels(const GeRaster *r, Quick *q) {
     q->sampling = q->linear | (r->filter & 1) << 1 | (r->filter >> 1 & 1) << 2 | q->mips << 3 | q->bias << 8;
     return skip;
 }
+/* The colour before any test, which all quick programs make alike, and the
+ * tests' limits. */
+static int quick_colour(const GeRaster *r, Quick *q) {
+    const float (*p)[4] = r->pixel;
+    float (*u)[4] = q->uniforms;
+    u[0][2] = p[1][2];
+    u[2][1] = 1;
+    if (q->program & 1) {
+        unsigned function = (unsigned)p[1][0], alpha = p[1][1] > 0;
+        /* Modulate and replace; decal is replace without the texture's alpha. */
+        if (function != 0 && function != 3 && (function != 1 || alpha)) return 0;
+        if (function) u[1][0] = u[1][1] = u[1][2] = 1;
+        if (function == 3 && alpha) u[1][3] = 1;
+        if (!alpha) u[2][0] = 1;
+    }
+    for (unsigned i = 0; i < 3; ++i) u[3][i] = p[3][i]/255;
+    u[3][3] = p[3][3] > 0 ? 0 : 1;
+    memcpy(u[5], p[13], sizeof u[5]);
+    for (unsigned i = 0; i < 4; ++i) u[6][i] = r->scissor[i];
+    return 1;
+}
+/* One side's factor for a program that blends by itself: what it is, and how
+ * much of the other colour and the two alphas is in it. */
+static int read_factor(unsigned id, const float fixed[4], float own[4], float from[4]) {
+    if (id >= 6 && id < 10) return 0;
+    float way = id & 1 ? -1 : 1;
+    for (unsigned i = 0; i < 3; ++i) own[i] = id >= 10 ? fixed[i] : id & 1 ? 255 : 0;
+    if (id < 10) from[id/2] = way;
+    return 1;
+}
+/* Whether the program that reads the pixel can do what quick_state can't. */
+static int read_state(const GeRaster *r, Quick *q) {
+    const float (*p)[4] = r->pixel;
+    float (*u)[4] = q->uniforms, part[2] = {u[0][0], u[0][1]};
+    /* No dither or 16 bits to keep, no logic operation or colour test. */
+    if (p[16][3] != 0 || p[12][2] >= 0 || p[24][1] > 0 || p[18][0] != 0) return 0;
+    if (p[7][3] != 255 && p[7][3] != 0) return 0;
+    if (p[7][0] != p[7][1] || p[7][1] != p[7][2] || (p[7][0] != 0 && p[7][0] != 255)) return 0;
+    memset(u, 0, sizeof q->uniforms);
+    memcpy(u[0], part, sizeof part);
+    q->program &= 1;
+    if (!quick_colour(r, q)) return 0;
+    q->program |= 4;
+    q->blend = (SceGxmBlendInfo){.colorMask = SCE_GXM_COLOR_MASK_ALL,
+        .colorFunc = SCE_GXM_BLEND_FUNC_NONE, .alphaFunc = SCE_GXM_BLEND_FUNC_NONE};
+    memcpy(u[7], p[14], sizeof u[7]);
+    if (p[7][0] == 255) {
+        for (unsigned i = 0; i < 3; ++i) u[10][i] = 255;
+        u[10][3] = 1;
+    } else if (p[4][3] > 0) {
+        unsigned equation = (unsigned)p[4][2];
+        if (equation > 2) return 0;
+        if (!read_factor((unsigned)p[4][0], p[5], u[8], u[9]) || !read_factor((unsigned)p[4][1], p[6], u[10], u[11])) return 0;
+        u[8][3] = equation == 2 ? -1 : 1;
+        u[10][3] = equation == 1 ? -1 : 1;
+    } else {
+        for (unsigned i = 0; i < 3; ++i) u[8][i] = 255;
+        u[8][3] = 1;
+    }
+    if (p[7][3] == 255 || p[15][0] == 0) u[12][0] = 1;
+    else if (p[15][0] < 0) u[12][1] = 1;
+    else if (p[15][0] == 2) u[12][2] = p[15][1];
+    else if (p[15][0] != 1) return 0;
+    return 1;
+}
 /* Whether a quick program can do the rest with the state GXM has. */
 static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
     const float (*p)[4] = r->pixel;
@@ -1416,25 +1483,13 @@ static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
         || p[14][0] > 0 || p[14][1] < 255 || p[14][2] < 0 || p[13][3] != 255) return 0;
     for (unsigned i = 0; i < 3; ++i) if (p[7][i] != 0 && p[7][i] != 255) return 0;
     float (*u)[4] = q->uniforms;
-    u[0][2] = p[1][2];
-    u[2][1] = 1;
-    if (q->program) {
-        unsigned function = (unsigned)p[1][0], alpha = p[1][1] > 0;
-        /* Modulate and replace; decal is replace without the texture's alpha. */
-        if (function != 0 && function != 3 && (function != 1 || alpha)) return 0;
-        if (function) u[1][0] = u[1][1] = u[1][2] = 1;
-        if (function == 3 && alpha) u[1][3] = 1;
-        if (!alpha) u[2][0] = 1;
-    }
-    for (unsigned i = 0; i < 3; ++i) { u[3][i] = p[3][i]/255; u[4][i] = 1; }
-    u[3][3] = p[3][3] > 0 ? 0 : 1;
+    if (!quick_colour(r, q)) return 0;
+    for (unsigned i = 0; i < 3; ++i) u[4][i] = 1;
     /* The GE cuts the colour to whole levels, and again each half of a blend
      * (pixel_f.cg blendTerm). The GPU takes the nearest, which adds up where
      * a game blurs its picture over and over. A little less than half a level,
      * so that what is whole already stays. */
     float cut = -0.4f;
-    memcpy(u[5], p[13], sizeof u[5]);
-    for (unsigned i = 0; i < 4; ++i) u[6][i] = r->scissor[i];
     unsigned right = r->scissor[2] + 1, bottom = r->scissor[3] + 1, tile = 32/g->scale - 1;
     if (r->scissor[0] & tile || r->scissor[1] & tile || (right < r->target.width && right & tile)
         || (bottom < r->target.height && bottom & tile)
@@ -1604,14 +1659,14 @@ static void whole_colour(const Color *c, const GeRaster *r, Quick *q) {
  * asks for it, or 0. */
 static unsigned quick_program(GeGxm *g, const Quick *q) {
     const SceGxmBlendInfo *b = &q->blend;
-    uint32_t key = q->program | (uint32_t)b->colorMask << 2 | (uint32_t)b->colorFunc << 6 | (uint32_t)b->alphaFunc << 10
-        | (uint32_t)b->colorSrc << 14 | (uint32_t)b->colorDst << 18
-        | (uint32_t)b->alphaSrc << 22;
+    uint32_t key = q->program | (uint32_t)b->colorMask << 3 | (uint32_t)b->colorFunc << 7 | (uint32_t)b->alphaFunc << 11
+        | (uint32_t)b->colorSrc << 15 | (uint32_t)b->colorDst << 19
+        | (uint32_t)b->alphaSrc << 23;
     for (unsigned i = 0; i < g->quick_count; ++i) if (g->quick_keys[i] == key) return g->fs[QUICK + i] ? QUICK + i : 0;
     if (g->quick_count == QUICK_COUNT) return 0;
     unsigned at = g->quick_count;
     /* Without any blending GXM only shades what stays in sight. */
-    unsigned plain = b->colorMask == SCE_GXM_COLOR_MASK_ALL && b->colorFunc == SCE_GXM_BLEND_FUNC_NONE
+    unsigned plain = !(q->program & 4) && b->colorMask == SCE_GXM_COLOR_MASK_ALL && b->colorFunc == SCE_GXM_BLEND_FUNC_NONE
         && b->alphaFunc == SCE_GXM_BLEND_FUNC_NONE;
     int rc = sceGxmShaderPatcherCreateFragmentProgram(g->patch, g->ids[QUICK_IDS + q->program], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
         SCE_GXM_MULTISAMPLE_NONE, plain ? NULL : b, (const SceGxmProgram *)pixel_v, &g->fs[QUICK + at]);
@@ -2172,7 +2227,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
             if (quick_state(g, r, &quick)) {
                 if (g->drawn) whole_colour(g->drawn, r, &quick);
                 quick_fragment = quick_program(g, &quick);
-            }
+            } else if (read_state(r, &quick)) quick_fragment = quick_program(g, &quick);
             fragment = quick_fragment ? quick_fragment : ANY + sampled;
         } else {
             quick.linear = quick.height = quick.sampling = 0;
