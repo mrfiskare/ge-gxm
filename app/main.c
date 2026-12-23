@@ -6,6 +6,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
+#include <psp2/power.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -2159,10 +2160,24 @@ static int run_all(Ge *ge, const uint32_t **pixels, uint32_t *stride) {
     return failed ? -7 : 0;
 }
 
+/* The clocks a game runs at in Adrenaline: an application by itself gets 333
+ * and 111 MHz, so its times are longer than a game's. */
+static void set_clocks(void) {
+#ifdef GAME_CLOCKS
+    scePowerSetArmClockFrequency(444);
+    scePowerSetBusClockFrequency(222);
+    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuXbarClockFrequency(166);
+#endif
+    record("CLOCKS cpu=%d gpu=%d bus=%d xbar=%d\n", scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency(),
+        scePowerGetBusClockFrequency(), scePowerGetGpuXbarClockFrequency());
+}
+
 int main(void) {
     SceUID file = sceIoOpen("ux0:data/gegpu0001.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (file >= 0) { sceIoWrite(file, "START\n", 6); sceIoClose(file); }
     Ge *ge = ge_create();
+    set_clocks();
     int rc = ge ? gpu_init() : -1;
     record("INIT rc=%d\n", rc);
     if (rc) goto done;

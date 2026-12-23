@@ -8,6 +8,9 @@ blends in place of the fragment programs, a texture is sampled at every pixel of
 pixel, and a mesh is one draw. The picture is not the GE's exact one. The renderer needs 256 KiB of the shader
 patcher's fragment memory: with 64 KiB a Vita refused the quick programs (`0x805b0024`) and drew with much longer ones.
 
+The app runs at an application's usual clocks, 333 MHz CPU and 111 MHz GPU. A game in Adrenaline was measured at 444
+and 222 MHz: `APP_FLAGS=-DGAME_CLOCKS` sets those. The log's `CLOCKS` line says which a run had.
+
 On a Vita, 2026-12-22, standalone timing at 333 MHz CPU and 111 MHz GPU, drawn at 960x544, in ms per frame. Measured
 on `d9167b7` with the first version of the mode, before sprites took their planes' coordinates and before mip levels.
 CPU submit includes the front end.
