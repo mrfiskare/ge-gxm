@@ -2051,11 +2051,12 @@ impl Visitor<'_> {
         let mut known = None;
         let (mut key, mut checking) = (None, false);
         if let Some(held) = self.host.buffers.and_then(|b| b.mesh_held).filter(|_| self.names && !f.is_through() && self.scratch.models.tally.trusted()) {
-            let name = models::Models::key(&self.scratch.pieces[..count], f.0);
+            let contents = self.contents(count, ge)?;
+            let name = match contents { Some(contents) => models::Models::name(contents, count, f.0), None => models::Models::key(&self.scratch.pieces[..count], f.0) };
             let host = &self.host;
             let ranges = &mut self.textures.ranges;
             known = self.scratch.models.find(&name, |sources| Self::digest_of(sources, ranges, host));
-            key = Some(name);
+            key = Some((name, contents.is_some()));
             checking = known.is_some() && self.scratch.models.tally.check();
             if let Some(model) = known.as_ref().filter(|_| !checking) {
                 use mesh::Verdict::{Inside, Outside, Unsure};
@@ -2076,14 +2077,47 @@ impl Visitor<'_> {
                     if let Some(whole) = whole { self.draw_whole(&whole, ge, mem)?; }
                     return self.carry(count, ge, mem)
                 }
+                let gone = &mut self.scratch.models.misses.gone;
+                *gone = gone.wrapping_add(1);
             }
         }
         self.read_pieces((0, 0), (count, 0), &view, key, checking, known, ge, mem)?;
         self.carry(count, ge, mem)
     }
+    /// A digest of the vertices of PRIMs in video memory, and of how they share
+    /// them. Many games copy one model after another to the same place there
+    /// and draw it, so the place says nothing.
+    fn contents(&mut self, count: usize, ge: &GeState) -> Result<Option<kept::Digest>, i32> {
+        let pieces = &self.scratch.pieces[..count];
+        let (stride, first) = (ge.vertex_layout().size, physical(pieces[0].vertices));
+        if index_bytes(ge.vertex_format()) != 0 || pieces.iter().any(|piece| !(0x0400_0000..0x0480_0000).contains(&physical(piece.vertices))) { return Ok(None) }
+        let _in = section(Section::Gather);
+        let (mut sums, mut at, mut end) = (kept::EMPTY, first, first);
+        let mut bytes = |at: u32, end: u32, sums: kept::Digest| -> Result<Option<kept::Digest>, i32> {
+            self.vram.clean(&self.host, at, end - at)?;
+            let p = (self.read)(self.user, at, end - at);
+            if p.is_null() { return Ok(None) }
+            Ok(Some(kept::digest(sums, unsafe { slice::from_raw_parts(p, (end - at) as usize) })))
+        };
+        for some in pieces.chunks(16) {
+            let mut how = [0; 32];
+            for (how, piece) in how.as_chunks_mut::<2>().0.iter_mut().zip(some) {
+                let from = physical(piece.vertices);
+                *how = [piece.prim << 16 | piece.count, from.wrapping_sub(first)];
+                if from != end {
+                    let Some(more) = bytes(at, end, sums)? else { return Ok(None) };
+                    (sums, at) = (more, from);
+                }
+                end = from + piece.count*stride;
+            }
+            sums = kept::digest_words(sums, &how[..2*some.len()]);
+        }
+        bytes(at, end, sums)
+    }
     /// Reads the PRIMs from one triangle up to another and draws them. `known`
-    /// is what they are all together, and `key` its name.
-    fn read_pieces(&mut self, start: (usize, u32), end: (usize, u32), view: &mesh::View, key: Option<[u32; 5]>, checking: bool, mut known: Option<models::Model>,
+    /// is what they are all together, and `key` its name and whether that says
+    /// what their bytes are.
+    fn read_pieces(&mut self, start: (usize, u32), end: (usize, u32), view: &mesh::View, key: Option<([u32; 5], bool)>, checking: bool, mut known: Option<models::Model>,
         ge: &mut GeState, mem: &mut impl PspMemory) -> Result<(), i32> {
         let f = ge.vertex_format();
         let (stride, index_size) = (ge.vertex_layout().size, index_bytes(f));
@@ -2105,7 +2139,7 @@ impl Visitor<'_> {
             let around = if f.is_through() { None } else { self.judge(n, view, ge, stride as usize) };
             // Only one that is read in one go.
             if !(all && (i, from) == end) { known = None; }
-            else if let (Some(key), Some((bounds, weights))) = (key.filter(|_| checking || known.is_none()), around) {
+            else if let (Some((key, named)), Some((bounds, weights))) = (key.filter(|_| checking || known.is_none()), around) {
                 let triangles = if checking || self.scratch.models.stays(&key) { self.triangles(0..n, 0, index_size, |_| true)? } else { &[] };
                 let vertices = &self.scratch.packed.room(Packing::ROOM).ok_or(-6)?[..(packing.at*stride) as usize];
                 let opaque = mesh::Mesh::opaque_colors(f, ge.vertex_layout(), vertices);
@@ -2113,7 +2147,7 @@ impl Visitor<'_> {
                     Some(model) => if !self.scratch.models.check(model, bounds, weights, vertices, triangles, opaque) { known = None; },
                     None => {
                         let (host, ranges) = (&self.host, &mut self.textures.ranges);
-                        self.scratch.models.keep(key, packing.sources, |sources| Self::digest_of(sources, ranges, host), bounds, weights, vertices, triangles, 3*packing.triangles, opaque);
+                        self.scratch.models.keep(key, if named { models::Sources::NAMED } else { packing.sources }, |sources| Self::digest_of(sources, ranges, host), bounds, weights, vertices, triangles, 3*packing.triangles, opaque);
                     }
                 }
             }
@@ -5148,6 +5182,12 @@ pub unsafe extern "C" fn ge_stores(ge: *const Ge, out: *mut [tally::Tally; 2]) {
     if let Some(ge) = ge.as_ref() { *out = [ge.scratch.prepared.tally, ge.scratch.models.tally]; }
 }
 
+/// Why meshes were not found or not kept (ge.h).
+#[no_mangle]
+pub unsafe extern "C" fn ge_store_misses(ge: *const Ge, out: *mut models::Misses) {
+    if let Some(ge) = ge.as_ref() { *out = ge.scratch.models.misses; }
+}
+
 /// Copy a CPU view of synchronized VRAM through one of its mirrors.
 #[no_mangle]
 pub unsafe extern "C" fn ge_vram_read(ge: *const Ge, address: u32, dest: *mut u8, bytes: u32, read: Option<Read>, user: *mut c_void) -> i32 {
@@ -5765,6 +5805,81 @@ mod tests {
             // A batch takes 192, and the next starts with two of them again.
             assert!(once <= 2*(squares as usize+1) + 2*(squares as usize/95 + 1), "{once}");
         }
+    }
+    /// Models that a game copies one after another to the same place in video
+    /// memory are found again by what they are, whatever lies between their
+    /// strips, and never taken for each other.
+    #[test]
+    fn models_are_kept_that_take_turns_in_video_memory() {
+        #[derive(Default)]
+        struct Host { ram: Vec<u8>, vram: Vec<u8>, kept: std::collections::HashMap<u32,(Vec<u8>,Vec<u16>)>, drawn: Vec<Vec<Vec<u8>>>, given: usize }
+        impl Host {
+            extern "C" fn read(p: *mut c_void, at: u32, n: u32) -> *const u8 { Self::write(p, at, n) }
+            extern "C" fn write(p: *mut c_void, at: u32, n: u32) -> *mut u8 {
+                let host = unsafe { &mut *p.cast::<Self>() };
+                let (memory, from) = if at < BASE { (&mut host.vram, at - 0x0400_0000) } else { (&mut host.ram, at - BASE) };
+                memory.get_mut(from as usize..(from+n) as usize).map_or(core::ptr::null_mut(), |s| s.as_mut_ptr())
+            }
+            extern "C" fn held(p: *mut c_void, serial: u32) -> i32 { unsafe { (*p.cast::<Self>()).kept.contains_key(&serial) as i32 } }
+            extern "C" fn draw(p: *mut c_void, _: *const Vertex, _: u32, order: *const u16, count: u32, r: *const Raster) -> i32 {
+                let host = unsafe { &mut *p.cast::<Self>() };
+                // (What the buffer holds already is drawn first.)
+                let Some(mesh) = (unsafe { (*r).mesh.as_ref() }) else { return 0 };
+                let (vertices, order) = if let Some(kept) = host.kept.get(&mesh.serial) { kept.clone() } else {
+                    host.given += 1;
+                    unsafe { (slice::from_raw_parts(mesh.vertices, mesh.bytes as usize).to_vec(), slice::from_raw_parts(order, count as usize).to_vec()) }
+                };
+                if mesh.serial != 0 { host.kept.insert(mesh.serial, (vertices.clone(), order.clone())); }
+                let stride = mesh.stride as usize;
+                host.drawn.push(order[..count as usize].iter().map(|&i| vertices[i as usize*stride..][..stride].to_vec()).collect());
+                0
+            }
+        }
+        let run = |quick: i32| {
+            let mut host = Host { ram: vec![0;0x2_0000], vram: vec![0;vram::VRAM as usize], ..Default::default() };
+            let mut ge = Ge::new();
+            unsafe { ge_quick(&mut ge, quick); }
+            for frame in 0..12u32 {
+                let mut list = vec![0x9c00_0000, 0x9d04_0200, 0xd400_0000, 0xd500_0000 | 271<<10 | 479, 0x1500_0000, 0x1600_0000 | 271<<10 | 479,
+                    0xd600_0000, 0xd700_ffff, 0x4243_7000, 0x43c3_0800, 0x4446_fffe, 0x4545_0000, 0x4645_0000, 0x4746_fffe,
+                    0x4c00_0000 | (2048-240)*16, 0x4d00_0000 | (2048-136)*16, 0x5000_0001, 0x1200_0000 | 3<<7 | 7<<2];
+                for (at, rows, columns) in [(0x3a, 4, 3), (0x3c, 4, 3), (0x3e, 4, 4)] {
+                    list.push(at << 24);
+                    for i in 0..rows*columns { list.push((at+1) << 24 | if i/columns == i%columns { 0x3f_8000 } else { 0 }); }
+                }
+                for model in 0..8u32 {
+                    // Two strips of eight, sixteen bytes a vertex: beside each
+                    // other, or with a block between that changes every time.
+                    // Models 6 and 7 change, in every frame and in every fourth.
+                    let gap = model & 1;
+                    let version = [0, 0, 0, 0, 0, 0, frame, frame/4][model as usize];
+                    let from = 0x1000 + model*0x400;
+                    for strip in 0..2u32 { for i in 0..8u32 {
+                        let vertex = [0xff00_0000 | model << 8 | version, ((i/2) as f32/8.0 - 0.25).to_bits(), ((i%2 + strip) as f32/8.0 - 0.25).to_bits(), 0];
+                        let at = (from + strip*(128 + 16*gap) + 16*i) as usize;
+                        for (k, word) in vertex.iter().enumerate() { host.ram[at+4*k..at+4*k+4].copy_from_slice(&word.to_le_bytes()); }
+                    } }
+                    if gap != 0 { for k in 0..16 { host.ram[(from + 128) as usize + k] = (frame*31 + model) as u8; } }
+                    let from = from + BASE;
+                    list.extend([0xb200_0000 | from & 0xff_ffff, 0xb300_0000 | from >> 8 & 0xff_0000 | 512, 0xb410_0000, 0xb504_0000 | 512,
+                        0xeb00_0000, 0xec00_0000, 0xee00_0000 | 255, 0xea00_0000]);
+                    for strip in 0..2 { list.extend([0x1004_0000, 0x0110_0000 | strip*(128 + 16*gap), 0x0404_0008]); }
+                }
+                list.extend([0x0f00_0000, 0x0c00_0000]);
+                for (i, word) in list.iter().enumerate() { host.ram[4*i..4*i+4].copy_from_slice(&word.to_le_bytes()); }
+                let buffers = Buffers { reserve: Sampler::reserve, store: Sampler::store, forget: Sampler::forget, depth: None, texture: None, aside: None,
+                    forget_depth: None, recasts: 0, mesh_held: Some(Host::held), mesh_keep: None };
+                assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+                assert_eq!(unsafe { ge_run_buffers(&mut ge, 0, 1<<20, Some(Host::read), Some(Host::write), &buffers, Some(Host::draw), (&raw mut host).cast()) }, 0,
+                    "fault {:08x}", ge.fault);
+            }
+            (host.drawn, host.given, ge.scratch.models.tally)
+        };
+        let ((plain, all, _), (kept, given, tally)) = (run(3), run(11));
+        assert_eq!((plain.len(), all), (96, 96));
+        assert!(plain == kept);
+        // Each comes three times first: new, noted, and given to be kept.
+        assert_eq!((given, tally.wrong), (6*3 + 12 + 3*3, 0));
     }
     /// The GE draws a sprite whose corners differ in fog as two halves, each
     /// with the other corner's.
