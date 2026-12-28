@@ -275,6 +275,16 @@ void ge_profile_take(uint32_t out[GE_PROFILE]);
  * address that is no multiple of 4. The last entry takes all that find none. */
 #define GE_PROFILE_KINDS 16
 void ge_profile_kinds(uint32_t out[5 * GE_PROFILE_KINDS]);
+/* Exclusive CPU fallback reasons for transformed textured triangle draws,
+ * with the same draw, vertex and vertex-clock units as ge_profile_kinds.
+ * Rows count CPU draw calls after joining, with mixed for one call joining
+ * several reasons. This takes and resets the table. Row order is:
+ * unclassified, meshes off, too few vertices, clear, format, morph, flat,
+ * row spill, feedback, fog, transform, packing unavailable, unpacked part,
+ * numeric bounds, clip W, near plane, far plane, side clip plane, screen, tall,
+ * depth, mixed. */
+#define GE_PROFILE_FALLBACKS 22
+void ge_profile_fallbacks(uint32_t out[3 * GE_PROFILE_FALLBACKS]);
 /* Fills 32768 words with the GE's reciprocals, for a backend that divides
  * texture coordinates the way it does (ge.rs). */
 void ge_reciprocals(uint32_t *table);

@@ -10,7 +10,7 @@
 
 use core::simd::{cmp::{SimdPartialOrd, SimdOrd}, num::{SimdInt, SimdUint, SimdFloat}, Select, f32x4, i16x4, u16x8, u8x8, Mask};
 use nativeres_core::{ge_state::GeState, vertex::{VertexFormat, VertexLayout}};
-use crate::{gelight::Lights, gesimd, Vertex, DEPTHS};
+use crate::{gelight::Lights, gesimd, prof::Fallback, Vertex, DEPTHS};
 
 /// What a backend draws a mesh from, as `GeMesh` in the C interface.
 #[repr(C)]
@@ -245,12 +245,15 @@ impl View {
         Self { seen, sizes: columns.map(|c| c.abs()), columns, scale, centre, off, near, depth, scissor, tall }
     }
     pub fn verdict(&self, b: &Bounds) -> Verdict {
+        self.checked(b).unwrap_or(Verdict::Unsure)
+    }
+    pub(crate) fn checked(&self, b: &Bounds) -> Result<Verdict, Fallback> {
         // How far the GE's arithmetic, with 16 bits, may be from this.
         let mut size = self.sizes[3];
         for k in 0..3 { size += self.sizes[k]*f32x4::splat(b.low[k].abs().max(b.high[k].abs())); }
         let [ex, ey, ez, ew] = (size*f32x4::splat(1.0/8192.0)).to_array();
         // (Numbers this large leave a float on the way.)
-        if !size.simd_lt(f32x4::splat(1e18)).all() { return Verdict::Unsure }
+        if !size.simd_lt(f32x4::splat(1e18)).all() { return Err(Fallback::NumericBounds) }
         // The box's corners four at a time, those with the least z and those
         // with the most.
         let splat = f32x4::splat;
@@ -262,17 +265,22 @@ impl View {
         });
         let [xs, ys, zs, ws] = flat;
         let mut past = 63u32;
-        let mut cut = false;
+        let (mut clip_w, mut near, mut far, mut side) = (false, false, false, false);
         for half in 0..2 {
             let (x, y, z, w) = (xs[half], ys[half], zs[half], ws[half]);
             for (plane, (over, e)) in [(x - w, ex), (-x - w, ex), (y - w, ey), (-y - w, ey), (z - w, ez), (-z - w, ez)].into_iter().enumerate() {
                 if !over.simd_gt(splat(e + ew)).all() { past &= !(1 << plane); }
-                if plane < 5 && self.seen >> plane & 1 != 0 { cut |= over.simd_gt(splat(-e - ew)).any(); }
+                if plane < 4 && self.seen >> plane & 1 != 0 { side |= over.simd_gt(splat(-e - ew)).any(); }
+                if plane == 4 && self.seen >> plane & 1 != 0 { far |= over.simd_gt(splat(-e - ew)).any(); }
             }
-            cut |= !w.simd_gt(splat(2.0*ew + 1e-12)).all() || self.near && !(z + w).simd_gt(splat(ez + ew)).all();
+            clip_w |= !w.simd_gt(splat(2.0*ew + 1e-12)).all();
+            near |= self.near && !(z + w).simd_gt(splat(ez + ew)).all();
         }
-        if past != 0 { return Verdict::Outside }
-        if cut { return Verdict::Unsure }
+        if past != 0 { return Ok(Verdict::Outside) }
+        if clip_w { return Err(Fallback::ClipW) }
+        if near { return Err(Fallback::NearPlane) }
+        if far { return Err(Fallback::FarPlane) }
+        if side { return Err(Fallback::SideClipPlane) }
         let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
         let over = ws.map(|w| splat(1.0)/w);
         for (k, (c, e)) in [(xs, ex), (ys, ey), (zs, ez)].into_iter().enumerate() {
@@ -284,12 +292,13 @@ impl View {
                 high[k] = high[k].max((at + spare).reduce_max());
             }
         }
-        if !(low[0] > 2.0 && low[1] > 2.0 && high[0] < 4093.0 && high[1] < 4093.0) || !(high[1] - low[1] < self.tall)
-            || !(low[2] > self.depth[0] && high[2] < self.depth[1]) { return Verdict::Unsure }
+        if !(low[0] > 2.0 && low[1] > 2.0 && high[0] < 4093.0 && high[1] < 4093.0) { return Err(Fallback::Screen) }
+        if !(high[1] - low[1] < self.tall) { return Err(Fallback::Tall) }
+        if !(low[2] > self.depth[0] && high[2] < self.depth[1]) { return Err(Fallback::Depth) }
         let at = [low[0] - self.off[0] - 1.0, low[1] - self.off[1] - 1.0, high[0] - self.off[0] + 1.0, high[1] - self.off[1] + 1.0];
         let [left, top, right, bottom] = self.scissor;
-        if at[0] >= right || at[1] >= bottom || at[2] <= left || at[3] <= top { return Verdict::Outside }
-        Verdict::Inside(at)
+        if at[0] >= right || at[1] >= bottom || at[2] <= left || at[3] <= top { return Ok(Verdict::Outside) }
+        Ok(Verdict::Inside(at))
     }
 }
 

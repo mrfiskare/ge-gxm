@@ -1940,24 +1940,33 @@ impl Visitor<'_> {
         prof::count(Count::Prims, 1);
         self.flush_immediate(ge, mem)?;
         if self.waits(data, ge) { return Ok(0) }
+        let _why = prof::fallback(|| self.mesh_refusal(data, ge).unwrap_or(prof::Fallback::Unclassified));
         self.draw(data, ge, mem, None)
+    }
+
+    fn mesh_refusal(&self, data: u32, ge: &GeState) -> Option<prof::Fallback> {
+        use prof::Fallback::*;
+        let (prim, count, f) = (data >> 16 & 7, data & 65535, ge.vertex_format());
+        if !self.meshes { return Some(MeshesOff) }
+        if !matches!(prim, 3..=5) { return Some(if prim == 7 { Unclassified } else { Format }) }
+        if count < 3 { return Some(TooFew) }
+        if ge.is_clear_mode() { return Some(Clear) }
+        if self.scratch.waiting != 0 { return None }
+        // A flat triangle takes just its provoking vertex's colour.
+        if f.0 & 0x180 == 0 { return Some(Format) }
+        if f.morph_count() != 1 { return Some(Morph) }
+        if !f.is_through() && ge.used(0x50) == 0 && (ge.used(0x17) != 0 || f.has_color()) { return Some(Flat) }
+        if !check(Command((u32::from(op::VERTEX_TYPE) << 24) | f.0)) { return Some(Format) }
+        if u32::from(ge.scissor().2).min(ge.used(0x16) & 1023) >= ge.framebuffer_stride() { return Some(RowSpill) }
+        None
     }
 
     /// Whether a PRIM is one to draw as a mesh of the backend's, or already
     /// lies on the screen: it then waits for others that differ in nothing but
     /// their vertices.
     fn waits(&mut self, data: u32, ge: &GeState) -> bool {
-        let (prim, count, f) = (data >> 16 & 7, data & 65535, ge.vertex_format());
-        if !self.meshes || !matches!(prim, 3..=5) || count < 3 || ge.is_clear_mode() { return false }
-        let first = self.scratch.waiting == 0;
-        // All that follow the first one have its state.
-        if first {
-            // A flat triangle has one corner's colour, which a vertex program
-            // does not know.
-            if f.0 & 0x180 == 0 || f.morph_count() != 1 || !f.is_through() && ge.used(0x50) == 0 && (ge.used(0x17) != 0 || f.has_color())
-                || !check(Command((u32::from(op::VERTEX_TYPE) << 24) | f.0))
-                || u32::from(ge.scissor().2).min(ge.used(0x16) & 1023) >= ge.framebuffer_stride() { return false }
-        }
+        let (prim, count) = (data >> 16 & 7, data & 65535);
+        if self.mesh_refusal(data, ge).is_some() { return false }
         let piece = mesh::Piece { prim, count, vertices: ge.vertex_address, indices: ge.index_address };
         self.scratch.pieces[self.scratch.waiting] = piece;
         self.scratch.waiting += 1;
@@ -2021,11 +2030,15 @@ impl Visitor<'_> {
         // it samples waits for no other; and the programs take plain numbers
         // only.
         let sampled = ge.is_texture_enabled().then(|| frame_texture(ge, self.vram)).flatten();
-        let alone = sampled.is_some_and(|found| !apart(ge, &found))
-            || ge.used(0x1f) != 0 && !(float24(0xcd).is_finite() && float24(0xce).is_finite())
-            || self.within.is_some_and(|(_,column,_)| u32::from(right).min(ge.used(0x16) & 1023) + column >= ge.framebuffer_stride())
-            || !f.is_through() && (self.derived.unpacked.is_none() || gesimd::Viewport::of(scale, centre).is_none());
-        if alone || !self.scratch.packs() {
+        use prof::Fallback;
+        let alone = if sampled.is_some_and(|found| !apart(ge, &found)) { Some(Fallback::FrameFeedback) }
+            else if ge.used(0x1f) != 0 && !(float24(0xcd).is_finite() && float24(0xce).is_finite()) { Some(Fallback::NonfiniteFog) }
+            else if self.within.is_some_and(|(_,column,_)| u32::from(right).min(ge.used(0x16) & 1023) + column >= ge.framebuffer_stride()) { Some(Fallback::RowSpill) }
+            else if !f.is_through() && (self.derived.unpacked.is_none() || gesimd::Viewport::of(scale, centre).is_none()) { Some(Fallback::NonfiniteTransform) }
+            else if !self.scratch.packs() { Some(Fallback::NoPacking) }
+            else { None };
+        if let Some(why) = alone {
+            let _why = prof::fallback(|| why);
             for i in 0..count { let piece = self.scratch.pieces[i]; self.draw_piece(&piece, ge, mem)?; }
             return Ok(())
         }
@@ -2092,7 +2105,7 @@ impl Visitor<'_> {
                     }
                 }
             }
-            self.emit(n, ge, mem, index_size, known.as_ref())?;
+            self.emit(n, ge, mem, index_size, known.as_ref(), &view)?;
         }
         self.carry(count, ge, mem)
     }
@@ -2290,7 +2303,7 @@ impl Visitor<'_> {
 
     /// Draws the parts in their order, those the backend may draw together.
     /// `model` is what they are together.
-    fn emit(&mut self, n: usize, ge: &mut GeState, mem: &mut impl PspMemory, index_size: u32, model: Option<&models::Model>) -> Result<(), i32> {
+    fn emit(&mut self, n: usize, ge: &mut GeState, mem: &mut impl PspMemory, index_size: u32, model: Option<&models::Model>, view: &mesh::View) -> Result<(), i32> {
         use mesh::Verdict::{Inside, Outside, Unsure};
         let stride = ge.vertex_layout().size as usize;
         let mut from = 0;
@@ -2300,6 +2313,13 @@ impl Visitor<'_> {
                 Outside => { from += 1; continue }
                 Unsure => {
                     let run = self.scratch.parts[from..n].iter().take_while(|part| part.verdict == Unsure && part.vertices != 0).count();
+                    let _why = prof::fallback(|| {
+                        use prof::Fallback;
+                        let why = |p: &mesh::Part| if p.vertices == 0 { Fallback::Unpacked }
+                            else { view.checked(&p.bounds).err().unwrap_or(Fallback::Unclassified) };
+                        let reason = why(&part);
+                        if self.scratch.parts[from+1..from+run.max(1)].iter().any(|p| why(p) != reason) { Fallback::Mixed } else { reason }
+                    });
                     if run > 1 { self.draw_joined(from..from + run, ge, mem, index_size)?; } else { self.draw_piece(&part.piece, ge, mem)?; }
                     from += run.max(1);
                     continue
