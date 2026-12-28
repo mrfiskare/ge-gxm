@@ -1861,7 +1861,7 @@ static unsigned mesh_attributes(const GeMesh *m, const SceGxmProgram *program, S
     /* What a format has not is read from its first bytes, times 0. */
     unsigned texcoord = m->texcoord != GE_NOWHERE, normal = m->normal != GE_NOWHERE, color = m->color != GE_NOWHERE;
     const struct { const char *name; uint32_t offset; unsigned format, components; } all[] = {
-        {"aPosition", m->position, with_sign[f >> 7 & 3], 3},
+        {"aPosition", m->position, f & (1u << 23) ? SCE_GXM_ATTRIBUTE_FORMAT_U16 : with_sign[f >> 7 & 3], 3},
         {"aTexcoord", texcoord ? m->texcoord : 0, texcoord ? whole[f & 3] : SCE_GXM_ATTRIBUTE_FORMAT_U8, 2},
         {"aColor", color ? m->color : 0, SCE_GXM_ATTRIBUTE_FORMAT_U8, 4},
         {"aNormal", normal ? m->normal : 0, normal ? with_sign[f >> 5 & 3] : SCE_GXM_ATTRIBUTE_FORMAT_S8, 3},
@@ -1892,9 +1892,9 @@ static int mesh_forget(GeGxm *g) {
 static int mesh_program(GeGxm *g, const GeMesh *m, unsigned *at) {
     unsigned variant = 9*m->lights + 3*(m->bones/4) + m->texgen;
     if (variant >= MESH_PROGRAMS) return -5;
-    /* All of the format that says where its parts are: not how the indices
-     * are, nor whether it is moved at all. */
-    uint32_t key = (m->format & 0x1c7ff) | variant << 20 | 1u << 31;
+    /* Through meshes have unsigned positions. Keep their layouts distinct
+     * from the signed transformed ones. Bit 19 is below the variant. */
+    uint32_t key = (m->format & 0x1c7ff) | (m->format & (1u << 23)) >> 4 | variant << 20 | 1u << 31;
     if (g->mesh.keys[g->mesh.last] == key) { *at = g->mesh.last; return 0; }
     for (unsigned i = 0; i < g->mesh.count; ++i) if (g->mesh.keys[i] == key) { *at = g->mesh.last = i; return 0; }
     if (g->mesh.count == MESH_FORMATS) {

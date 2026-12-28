@@ -135,8 +135,73 @@ static void scene(unsigned number_of) {
     cmd(0x0f, 0); cmd(0x0c, 0);
 }
 
-unsigned check_meshes(Ge *ge, uint8_t *vram, void (*record)(const char *, ...)) {
+/* Write one triangle, then use EQUAL with the same and adjacent depths.
+ * Reverse which path writes depth in the second row. The high bit of Z is
+ * set: it is unsigned even though the GE interprets X/Y as signed. */
+static unsigned check_through_depth(Ge *ge, uint8_t *vram, void (*record)(const char *, ...)) {
+    at = 0;
+    /* Fill a separate 8x8 color buffer, then bind it as a texture. */
+    const uint16_t clear[2][3] = {{0, 0, 0}, {8, 8, 0}};
+    memcpy(memory.bytes + TEXELS, clear, sizeof clear);
+    const uint16_t display[2][3] = {{0, 0, 0}, {480, 272, 0}};
+    memcpy(memory.bytes + TEXELS + 16, display, sizeof display);
+    cmd(0x10, 8 << 16);
+    /* gpu_render reads the first render target. Establish it before the
+     * off-screen texture, just as a list that clears its screen first. */
+    cmd(0x9c, 0); cmd(0x9d, 0x40200); cmd(0xd2, 3);
+    cmd(0x15, 0); cmd(0x16, 271 << 10 | 479); cmd(0xd4, 0); cmd(0xd5, 271 << 10 | 479);
+    cmd(0x55, 0); cmd(0xd3, 0x101); cmd(0x12, 0x800100); cmd(1, TEXELS + 16); cmd(4, 6 << 16 | 2); cmd(0xd3, 0);
+    cmd(0x9c, 0x1a0000); cmd(0x9d, 0x40008); cmd(0xd2, 3);
+    cmd(0x15, 0); cmd(0x16, 7 << 10 | 7); cmd(0xd4, 0); cmd(0xd5, 7 << 10 | 7);
+    cmd(0x55, 0xffffff); cmd(0x58, 255);
+    cmd(0xd3, 0x101); cmd(0x12, 0x800100); cmd(1, TEXELS); cmd(4, 6 << 16 | 2); cmd(0xd3, 0);
+    cmd(0x9c, 0); cmd(0x9d, 0x40200); cmd(0xd2, 3); cmd(0x9e, 0x110000); cmd(0x9f, 0x40200);
+    cmd(0x15, 0); cmd(0x16, 271 << 10 | 479); cmd(0xd4, 0); cmd(0xd5, 271 << 10 | 479);
+    cmd(0x10, 8 << 16); cmd(0x23, 1); cmd(0x58, 255);
+    cmd(0xa0, 0x1a0000); cmd(0xa8, 0x40008); cmd(0xb8, 3 << 8 | 3); cmd(0xc3, 3);
+    cmd(0xc6, 0x101); cmd(0xc7, 0x101);
+    for (unsigned row = 0; row < 2; ++row) for (unsigned col = 0; col < 3; ++col) {
+        unsigned x = 16 + 32*col, y = 16 + 32*row;
+        for (unsigned second = 0; second < 2; ++second) {
+            unsigned mesh = row ^ second;
+            uint16_t z = (uint16_t)(50001 + (second ? (int)col - 1 : 0));
+            const uint16_t wide[3][5] = {{0, 0, x, y, z}, {4, 0, x+24, y, z}, {0, 4, x, y+24, z}};
+            const uint16_t plain[3][3] = {{x,y,z}, {x+24,y,z}, {x,y+24,z}};
+            unsigned address = VERTICES + (6*row + 2*col + second)*32;
+            if (mesh) memcpy(memory.bytes + address, wide, sizeof wide);
+            else memcpy(memory.bytes + address, plain, sizeof plain);
+            cmd(0x55, second ? 0x00ff00 : 0x0000ff);
+            cmd(0x1e, mesh); cmd(0x12, mesh ? 0x800102 : 0x800100);
+            cmd(0xde, second ? 2 : 1); cmd(0xe7, second);
+            cmd(1, address); cmd(4, 3 << 16 | 3);
+        }
+    }
+    cmd(0x0f, 0); cmd(0x0c, 0);
     unsigned failed = 0;
+    for (unsigned scale = 1; scale <= 2; ++scale) for (unsigned mode = 1; mode <= 3; mode += 2) {
+        const uint32_t *pixels;
+        uint32_t stride;
+        gpu_reset(ge);
+        memset(vram, 0, 0x200000);
+        gpu_quick(mode);
+        int rc = ge_start(ge, BASE);
+        if (!rc) rc = gpu_render(ge, scale, guest, guest_write, vram, NULL, &pixels, &stride);
+        unsigned wrong = 0;
+        if (!rc) for (unsigned row = 0; row < 2; ++row) for (unsigned col = 0; col < 3; ++col) {
+            unsigned x = (20 + 32*col)*scale, y = (20 + 32*row)*scale;
+            wrong += (pixels[y*stride+x] & 0xffffff) != (col == 1 ? 0x00ff00 : 0x0000ff);
+        }
+        unsigned meshes = gpu_meshes();
+        int bad = rc || wrong || meshes != (mode == 3 ? 6u : 0u);
+        record("THROUGH_DEPTH scale=%u mode=%u rc=%d meshes=%u wrong=%u%s\n", scale, mode, rc, meshes, wrong, bad ? " BAD" : "");
+        failed += bad;
+    }
+    gpu_quick(-1);
+    return failed;
+}
+
+unsigned check_meshes(Ge *ge, uint8_t *vram, void (*record)(const char *, ...)) {
+    unsigned failed = check_through_depth(ge, vram, record);
     for (unsigned scale = 1; scale <= 2; ++scale) for (unsigned n = 0; n < MOST; ++n) {
         int rc = 0;
         unsigned different = 0, most = 0, wide = 0, lit = 0, meshes = 0, held = 0;

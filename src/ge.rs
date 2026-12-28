@@ -12,6 +12,7 @@ mod room;
 mod gelight;
 mod gesimd;
 mod mesh;
+mod mesh_through;
 mod vram;
 mod texels;
 mod list;
@@ -2019,7 +2020,8 @@ impl Visitor<'_> {
         // end of a buffer the list drew into, and one that may change what
         // it samples waits for no other; and the programs take plain numbers
         // only.
-        let alone = ge.is_texture_enabled() && frame_texture(ge, self.vram).is_some_and(|found| !apart(ge, &found))
+        let sampled = ge.is_texture_enabled().then(|| frame_texture(ge, self.vram)).flatten();
+        let alone = sampled.is_some_and(|found| !apart(ge, &found))
             || ge.used(0x1f) != 0 && !(float24(0xcd).is_finite() && float24(0xce).is_finite())
             || self.within.is_some_and(|(_,column,_)| u32::from(right).min(ge.used(0x16) & 1023) + column >= ge.framebuffer_stride())
             || !f.is_through() && (self.derived.unpacked.is_none() || gesimd::Viewport::of(scale, centre).is_none());
@@ -2072,7 +2074,10 @@ impl Visitor<'_> {
                 if from >= piece.triangles() { (i, from) = (i + 1, 0); }
             }
             self.close(n, &mut packing, stride)?;
-            let around = if f.is_through() { None } else { self.judge(n, &view, ge, stride as usize) };
+            let around = if f.is_through() {
+                if self.within.is_none() && sampled.is_some() { mesh_through::judge(&mut self.scratch, n, ge)?; }
+                None
+            } else { self.judge(n, &view, ge, stride as usize) };
             // Only one that is read in one go.
             if !(all && i == count) { known = None; }
             else if let (Some(key), Some((bounds, weights))) = (key.filter(|_| checking || known.is_none()), around) {
@@ -2320,7 +2325,7 @@ impl Visitor<'_> {
     }
 
     fn draw_whole(&mut self, whole: &Whole, ge: &GeState, mem: &mut impl PspMemory) -> Result<(), i32> {
-        if !self.draw_prepared(ge, whole)? { self.draw_rows(3, ge, mem, None, 0, Some(whole))?; }
+        if ge.vertex_format().is_through() || !self.draw_prepared(ge, whole)? { self.draw_rows(3, ge, mem, None, 0, Some(whole))?; }
         Ok(())
     }
 
@@ -2800,8 +2805,12 @@ impl Visitor<'_> {
             which: [texgen_which & 3, texgen_which >> 8 & 3], cull: if cull_enabled { 1 + cull_ccw as u32 } else { 0 } };
         if let Some(whole) = whole {
             let _in = section(Section::Describe);
-            mesh = fixed.describe(ge, f, &place, &derived.view_world, lighting, self.carried.for_mesh(self.generated_normals),
-                whole.vertices, &mut self.scratch.uniforms);
+            mesh = if through {
+                mesh_through::describe(ge, whole.vertices, [tw, th], shift, &mut self.scratch.uniforms)
+            } else {
+                fixed.describe(ge, f, &place, &derived.view_world, lighting, self.carried.for_mesh(self.generated_normals),
+                    whole.vertices, &mut self.scratch.uniforms)
+            };
             whole.name(&mut mesh);
             raster.mesh = &mesh;
         }

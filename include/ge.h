@@ -30,7 +30,9 @@ typedef struct {
 /* Triangles whose vertices the backend's GPU moves, lights and textures
  * itself, with shaders/mesh.cg: `bytes` of them as the game has them, `stride`
  * apart, with each part at its offset (GE_NOWHERE for one the format has not).
- * `format` is the GE's VERTEX_TYPE. `lights`, `bones` and `texgen` say which
+ * `format` is the GE's VERTEX_TYPE. In through mode the position fields here
+ * are unsigned shorts (the front end checks that signed X/Y are nonnegative).
+ * `lights`, `bones` and `texgen` say which
  * variant of the program, which reads `vectors` of `uniforms`. `cull` leaves
  * out the triangles that run clockwise on the screen if 1, the others if 2. */
 #define GE_NOWHERE 0xffffffffu
