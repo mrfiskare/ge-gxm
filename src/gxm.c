@@ -2077,6 +2077,9 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         || overlap(g->covers, g->taken) || g->target.depth != r->target.depth || g->target.depth_stride != r->target.depth_stride) {
         int rc = begin(g, &r->target);
         if (rc) return rc;
+        /* Nothing is drawn in it yet: what this draw reads of its own buffer
+         * is what earlier scenes left. */
+        memcpy(g->over, nowhere, sizeof nowhere);
     }
     /* A batch that waits and this draw each take uniforms once at most. The
      * earlier scene's share is only free again once that scene is done. */
