@@ -98,6 +98,19 @@ HOT = [
 ]
 
 
+def demangled(symbols, candidates):
+    """Their names, by the first of these tools that knows Rust's newer names:
+    binutils 2.34, which comes with some vitasdks, prints them unchanged."""
+    for tool in candidates:
+        try:
+            known = subprocess.run([tool], input="_RNvCs1234_7mycrate3foo", capture_output=True, text=True).stdout
+        except FileNotFoundError:
+            continue
+        if "mycrate" in known and "::foo" in known:
+            return subprocess.run([tool], input="\n".join(symbols), capture_output=True, text=True, check=True).stdout.split("\n")
+    sys.exit("%s: none of %s reads Rust's symbol names; binutils 2.36 or later has one that does" % (sys.argv[0], ", ".join(candidates)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("library")
@@ -108,7 +121,7 @@ def main():
     sections = sorted(set(re.findall(r" (\.text\.[^ \n]+)", headers)))
     # (Some are named .text.unlikely.… by the compiler: not what runs often.)
     symbols = [s[len(".text."):] for s in sections]
-    names = subprocess.run([args.nm_prefix + "c++filt"], input="\n".join(symbols), capture_output=True, text=True, check=True).stdout.split("\n")
+    names = demangled(symbols, [args.nm_prefix + "c++filt", "c++filt", "rustfilt"])
     names = [re.sub(r"\[[0-9a-f]+\]", "", name) for name in names]
     placed = {}
     for pattern in HOT:

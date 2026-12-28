@@ -1496,8 +1496,6 @@ mod tests {
         unsafe { assert_eq!(ge_sync(ge, 0x0400_0000, VRAM, 0, Some(read), Some(write), &CALLS, screen.user()), 0); ge_destroy(ge); }
     }
 
-    /// The steps of a glow lie beside and below one another in the same rows,
-    /// each a buffer with an address of its own.
     #[test]
     fn what_was_written_is_known_by_its_place() {
         let mut vram = Box::new(Vram::new());
@@ -1515,6 +1513,8 @@ mod tests {
         vram.note_written(0x12345, 3*VRAM);
         assert!((0..VRAM/Vram::PIECE).all(|piece| vram.written_since(0x0400_0000 + piece*Vram::PIECE, 1, then)));
     }
+    /// The steps of a glow lie beside and below one another in the same rows,
+    /// each a buffer with an address of its own.
     #[test]
     fn windows_of_a_buffer_are_drawn_into_it() {
         let mut screen = Screen::new();
