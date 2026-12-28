@@ -35,6 +35,7 @@ pub(crate) const KINDS: usize = 16;
 /// First mesh admission failure, in order within each gate. Mixed means
 /// that a single CPU call batches parts with different failures.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 #[repr(u8)]
 pub(crate) enum Fallback {
     Unclassified, MeshesOff, TooFew, Clear, Format, Morph, Flat, RowSpill,
