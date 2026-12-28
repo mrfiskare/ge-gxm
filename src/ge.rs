@@ -695,7 +695,7 @@ struct Scratch {
     models: models::Models,
     /// The state of the mesh being drawn, by which to keep what is prepared
     /// for it, if anything.
-    state: Option<kept::Digest>,
+    state: Option<prepared::Key>,
 }
 /// A mesh's vertices, transformed four at a time before its triangles are put
 /// together (`Mesh::of`). What a corner takes with it is worked out for the
@@ -2469,13 +2469,13 @@ impl Visitor<'_> {
         let lights = if lit { derived.lights.as_ref() } else { None };
         let palette = if textured { self.textures.palette_digest(ge) } else { kept::EMPTY };
         let others = u32::from(texgen == 1 && projective_texgen(ge)) | u32::from(lights.is_some_and(|l| l.separate_specular)) << 1;
-        let key = prepared::Store::key(ge, palette, others);
+        let key = prepared::Key::new(ge, palette, others);
         self.scratch.state = Some(key);
         let store = &mut self.scratch.prepared;
         store.tally.asked = store.tally.asked.wrapping_add(1);
-        if store.find(&key, ge).is_none() { return Ok(false) }
-        if store.tally.check() { store.checking = true; return Ok(false) }
-        let Some(one) = store.find(&key, ge) else { return Ok(false) };
+        let Some(at) = store.find(&key, ge) else { return Ok(false) };
+        let check = store.tally.check();
+        let one = store.at(at);
         let into = self.vram.target(&self.host, &one.want, one.deep)?;
         let behind = self.vram.surface(into);
         if (one.raster.target.depth, one.raster.target.depth_stride) != (behind.depth, behind.depth_stride) { return Ok(false) }
@@ -2488,6 +2488,9 @@ impl Visitor<'_> {
             self.stage.set(4);
             let _in = section(Section::Texture);
             if let Some(i) = one.texture { if !self.textures.again(i, one.raster.texture_serial, self.vram, &self.host) { return Ok(false) } }
+            // Only now is it sure that this one would be drawn: a texture may
+            // have been decoded anew since, under another number.
+            if check { self.scratch.prepared.checking = true; return Ok(false) }
         }
         self.scratch.state = None;
         self.textures.primitive = self.textures.primitive.wrapping_add(1).max(1);

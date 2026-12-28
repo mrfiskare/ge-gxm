@@ -4,8 +4,9 @@
 //! of a draw is kept here and worked out once; where it is, what it is lit by
 //! and what it reaches is each draw's own.
 // SPDX-License-Identifier: GPL-3.0-or-later
+use core::simd::{num::SimdUint, u32x4};
 use nativeres_core::{ge_state::GeState, vertex::VertexFormat};
-use crate::{gelight::Lights, gesimd, kept::{self, Digest}, malloc, free, mesh, Raster, Surface, tally::Tally};
+use crate::{gelight::Lights, gesimd, kept::Digest, malloc, free, mesh, Raster, Surface, tally::Tally};
 
 /// What the registers say of a mesh's uniforms.
 #[derive(Clone, Copy, PartialEq)]
@@ -48,9 +49,10 @@ impl Mixes {
 }
 
 pub(crate) struct Prepared {
-    key: Digest,
-    /// The registers it was made from, all that `ASKED` names.
-    registers: [u32; ASKED_WORDS],
+    key: Key,
+    /// The registers it was made from, and zeros for those `ASKED` leaves out.
+    /// (`malloc` aligns no vectors.)
+    registers: [[u32; 4]; ASKED_BLOCKS],
     /// The buffer to ask for, and whether with its depth.
     pub want: Surface, pub deep: bool,
     pub fixed: Fixed,
@@ -64,64 +66,93 @@ pub(crate) struct Prepared {
     pub raster: Raster,
 }
 
-const COUNT: usize = 96;
+/// Names a state: the palette and what else decides, beside the registers, and
+/// a quick sum of these. The sum only says where to look: what is found there
+/// has its registers compared, every one.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Key { palette: Digest, others: u32, sum: u32 }
+impl Key {
+    const NONE: Self = Self { palette: [0; 4], others: 0, sum: 0 };
+    pub fn new(ge: &GeState, palette: Digest, others: u32) -> Self {
+        // The second sum tells where a word is.
+        let (mut words, mut places) = (u32x4::from_array(palette), u32x4::splat(others));
+        for asked in asked(ge) { words += asked; places += words; }
+        let sums = words*u32x4::splat(0x9e37_79b1) ^ places;
+        let sum = (sums*u32x4::from_array([0x85eb_ca77, 0xc2b2_ae3d, 0x27d4_eb2f, 0x1656_67b1])).reduce_xor();
+        // (No draw is named like an empty place.)
+        Self { palette, others, sum: sum | 1 }
+    }
+    /// The first of the places it may be at.
+    fn places(&self) -> usize { (self.sum >> 16) as usize % (COUNT/WAYS)*WAYS }
+}
+
+const COUNT: usize = 128;
+/// How many places each may be at.
+const WAYS: usize = 4;
 /// None until there is one to keep, or without the memory.
-pub(crate) struct Store { all: *mut Prepared, keys: [Digest; COUNT], pub tally: Tally,
+pub(crate) struct Store { all: *mut Prepared, keys: [Key; COUNT],
+    /// When each was last asked for, counted in draws.
+    used: [u32; COUNT], now: u32, pub tally: Tally,
     /// Whether the next one to be kept is there already, and to be compared.
     pub checking: bool }
 /// The registers a draw may ask for: not where its vertices are, nor what a
 /// matrix's or a palette's loading leaves behind.
 const ASKED: [core::ops::Range<usize>; 7] = [0x12..0x13, 0x15..0x2a, 0x2c..0x3a, 0x42..0xb0, 0xb8..0xc4, 0xc5..0xcb, 0xcd..0xea];
-const ASKED_WORDS: usize = {
-    let (mut i, mut n) = (0, 0);
-    while i < ASKED.len() { n += ASKED[i].end - ASKED[i].start; i += 1; }
-    n
+/// From the first of them on, four at a time.
+const FIRST: usize = ASKED[0].start;
+const ASKED_BLOCKS: usize = (ASKED[6].end - FIRST).div_ceil(4);
+static WHICH: [u32x4; ASKED_BLOCKS] = {
+    let mut which = [[0; 4]; ASKED_BLOCKS];
+    let mut i = 0;
+    while i < ASKED.len() {
+        let mut at = ASKED[i].start - FIRST;
+        while at < ASKED[i].end - FIRST { which[at/4][at%4] = !0; at += 1; }
+        i += 1;
+    }
+    unsafe { core::mem::transmute(which) }
 };
+#[inline(always)]
+fn asked(ge: &GeState) -> impl Iterator<Item = u32x4> + '_ {
+    ge.registers()[FIRST..][..4*ASKED_BLOCKS].as_chunks::<4>().0.iter().zip(&WHICH).map(|(&four, &which)| u32x4::from_array(four) & which)
+}
 impl Store {
-    pub const fn new() -> Self { Self { all: core::ptr::null_mut(), keys: [[0; 4]; COUNT], tally: Tally::NONE, checking: false } }
-    /// Names a state: `others` is what else decides, beside the registers and
-    /// the palette.
-    pub fn key(ge: &GeState, palette: Digest, others: u32) -> Digest {
-        let registers = ge.registers();
-        let sums = ASKED.into_iter().fold(palette, |sums, range| kept::digest_words(sums, &registers[range]));
-        let mut sums = kept::digest_words(sums, &[others; 4]);
-        // (No draw is named by the zeros of an empty place.)
-        sums[0] |= 1;
-        sums
+    pub const fn new() -> Self { Self { all: core::ptr::null_mut(), keys: [Key::NONE; COUNT], used: [0; COUNT], now: 0, tally: Tally::NONE, checking: false } }
+    /// Where one is of the same name and of the very same registers.
+    pub fn find(&mut self, key: &Key, ge: &GeState) -> Option<usize> {
+        self.now = self.now.wrapping_add(1);
+        let first = key.places();
+        let at = first + self.keys[first..first + WAYS].iter().position(|one| one == key)?;
+        let kept = unsafe { &(*self.all.add(at)).registers };
+        let other = kept.iter().zip(asked(ge)).fold(u32x4::splat(0), |other, (&kept, asked)| other | u32x4::from_array(kept) ^ asked);
+        if other.reduce_or() != 0 { return None }
+        self.used[at] = self.now;
+        Some(at)
     }
-    fn at(key: &Digest) -> usize {
-        let all = key[0].rotate_left(5) ^ key[1].rotate_left(11) ^ key[2].rotate_left(17) ^ key[3];
-        (all ^ all >> 16) as usize % COUNT
-    }
-    /// One of the same name and of the very same registers.
-    pub fn find(&mut self, key: &Digest, ge: &GeState) -> Option<&mut Prepared> {
-        let at = Self::at(key);
-        if self.keys[at] != *key { return None }
-        let one = unsafe { &mut *self.all.add(at) };
-        let (mut from, registers) = (0, ge.registers());
-        for range in ASKED {
-            let n = range.len();
-            if one.registers[from..from + n] != registers[range] { return None }
-            from += n;
-        }
-        Some(one)
+    /// The one `find` found there.
+    pub fn at(&mut self, at: usize) -> &mut Prepared {
+        assert!(at < COUNT && self.keys[at] != Key::NONE);
+        unsafe { &mut *self.all.add(at) }
     }
     pub fn keep(&mut self, one: Prepared) {
         if self.all.is_null() {
             self.all = unsafe { malloc(COUNT*core::mem::size_of::<Prepared>()) }.cast();
             if self.all.is_null() { return }
         }
-        let at = Self::at(&one.key);
+        // In place of its like, or else of the one not asked for the longest.
+        let first = one.key.places();
+        let places = first..first + WAYS;
+        let Some(at) = places.clone().find(|&at| self.keys[at] == one.key)
+            .or_else(|| places.max_by_key(|&at| if self.keys[at] == Key::NONE { u32::MAX } else { self.now.wrapping_sub(self.used[at]) })) else { return };
         if core::mem::take(&mut self.checking) && self.keys[at] == one.key { self.tally.checked(unsafe { (*self.all.add(at)).agrees(&one) }); }
-        self.keys[at] = one.key;
+        (self.keys[at], self.used[at]) = (one.key, self.now);
         unsafe { self.all.add(at).write(one); }
     }
-    pub fn clear(&mut self) { self.keys = [[0; 4]; COUNT]; }
+    pub fn clear(&mut self) { self.keys = [Key::NONE; COUNT]; }
 }
 impl Prepared {
-    pub fn new(key: Digest, ge: &GeState, want: Surface, deep: bool, fixed: Fixed, texture: Option<usize>, mixes: Option<(Mixes, bool, bool)>, raster: &Raster) -> Self {
-        let mut registers = [0; ASKED_WORDS];
-        for (to, from) in registers.iter_mut().zip(ASKED.into_iter().flatten()) { *to = ge.registers()[from]; }
+    pub fn new(key: Key, ge: &GeState, want: Surface, deep: bool, fixed: Fixed, texture: Option<usize>, mixes: Option<(Mixes, bool, bool)>, raster: &Raster) -> Self {
+        let mut registers = [[0; 4]; ASKED_BLOCKS];
+        for (to, from) in registers.iter_mut().zip(asked(ge)) { *to = from.to_array(); }
         let mut raster = *raster;
         raster.lent_no_more();
         Self { key, registers, want, deep, fixed, texture, mixes, raster }
@@ -141,3 +172,61 @@ impl Prepared {
     }
 }
 impl Drop for Store { fn drop(&mut self) { unsafe { free(self.all.cast()); } } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nativeres_core::command::Command;
+
+    fn state(words: &[u32]) -> GeState {
+        let mut ge = GeState::new();
+        for &word in words { ge.set_register(Command(word)); }
+        ge
+    }
+    fn keep(store: &mut Store, key: Key, ge: &GeState, cull: u32) {
+        let fixed = Fixed { scale: [1.0; 3], centre: [0.0; 3], off: [0.0; 2], uv_scale: [1.0; 2], uv_off: [0.0; 2], material: 0, fog: None,
+            lit: false, texgen: 0, source: 0, projective: false, which: [0; 2], cull };
+        let want = Surface { stride: 512, height: 272, ..Surface::NONE };
+        store.keep(Prepared::new(key, ge, want, false, fixed, None, None, &Raster::load(&want, core::ptr::null(), 272)));
+    }
+
+    #[test]
+    fn every_register_a_draw_asks_for_counts_and_no_other() {
+        let ge = state(&[]);
+        let key = Key::new(&ge, [1; 4], 0);
+        let mut store = Store::new();
+        keep(&mut store, key, &ge, 0);
+        for register in 0..0xf0usize {
+            let mut other = state(&[]);
+            // (Setting one of these is all they do.)
+            if register == 0x12 || ASKED[1..].iter().any(|range| range.contains(&register)) || (0x01..0x04).contains(&register) {
+                other.set_register(Command((register as u32) << 24 | (ge.registers()[register] ^ 0x10)));
+            } else { continue }
+            let counts = ASKED.iter().any(|range| range.contains(&register));
+            assert_eq!(Key::new(&other, [1; 4], 0) == key, !counts, "{register:#x}");
+            // Not even one of the same name is taken for it.
+            assert_eq!(store.find(&key, &other).is_none(), counts, "{register:#x}");
+        }
+        assert!(store.find(&key, &ge).is_some());
+        assert!(store.find(&Key::new(&ge, [2; 4], 0), &ge).is_none());
+        assert!(store.find(&Key::new(&ge, [1; 4], 1), &ge).is_none());
+    }
+
+    #[test]
+    fn the_one_not_asked_for_the_longest_makes_room() {
+        let ge = state(&[]);
+        let mut store = Store::new();
+        // Names that all have the same places.
+        let key = |n: u32| Key { palette: [n; 4], others: 0, sum: 1 };
+        for n in 0..WAYS as u32 { keep(&mut store, key(n), &ge, n); }
+        assert!(store.find(&key(0), &ge).is_some());
+        keep(&mut store, key(99), &ge, 99);
+        assert!(store.find(&key(1), &ge).is_none());
+        for n in [0, 2, 3, 99] {
+            let at = store.find(&key(n), &ge).unwrap();
+            assert_eq!(store.at(at).fixed.cull, n);
+        }
+        store.clear();
+        assert!((0..100).all(|n| store.find(&key(n), &ge).is_none()));
+    }
+}
