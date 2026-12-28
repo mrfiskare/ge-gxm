@@ -36,6 +36,7 @@ backend-renderer: Vulkan
 resolution-multiplier: 1
 disable-surface-sync: false
 async-pipeline-compilation: {pipelines}
+high-accuracy: true
 ...
 """
 
