@@ -40,7 +40,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
     "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush", "clamped doubled specular blend", "textured depth range", "mirrored depth texture self-aliasing", "self-sampled texture 8-row cache bands", "masked writes in framebuffer feedback",
     "batched triangles past 256 and state breaks", "batched per-triangle params and linear depth", "indexed u8 u16 strips fans and vertex reuse", "framebuffer feedback around batched draws", "arena wraparound under batching", "kept texture after a readback",
-    "own buffer sampled with no room left", "alpha behind opaque draws"};
+    "own buffer sampled with no room left", "alpha behind opaque draws", "own buffer read beside draws with depth"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -1315,6 +1315,26 @@ static void fixture(unsigned mode) {
         cmd(0x24,1); cmd(0xdc,0xff4002); cmd(0xdd,0); rect(0,0,480,272,10000,GREEN);
         cmd(0x24,0);
     }
+    if (mode==157) {
+        /* With depth: a draw reads the part of its own buffer that ends where
+         * the draw begins, the next one draws over what was read, and the
+         * last one reads that again. */
+        cmd(0x23, 1); cmd(0xde, 1); cmd(0xe7, 0); cmd(0x1e, 0);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4);
+        rect(32, 16, 96, 48, 10000, GREEN);
+        cmd(0xa0, 0); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0607);
+        cmd(0xc3, 3); cmd(0xc6, 0); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        for (unsigned i=0; i<2; ++i) {
+            cmd(0xcb, 0); cmd(0x1e, 1);
+            cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+            ram[cursor++] = 0; vertex(128*(1-i), 64*i, 10000, 0xffffffff);
+            ram[cursor++] = 64<<16 | 128; vertex(128*(1-i)+128, 64*i+64, 10000, 0xffffffff);
+            cmd(0x04, 6 << 16 | 2);
+            if (i) break;
+            cmd(0x1e, 0); cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4);
+            rect(32, 16, 64, 48, 10000, RED);
+        }
+    }
     if (mode==155) {
         /* 27 screen-wide buffers fill the memory for them at twice the PSP's
          * resolution. The last one is then sampled by a draw into itself,
@@ -2038,6 +2058,13 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==84 && x>=64 && x<320 && y>=64 && y<192) {
         unsigned tx=(x-64)*4/256, ty=(y-64)*4/128;
         return tex_colors[(tx>=2) + 2*(ty>=2)];
+    }
+    if (mode==157) {
+        /* Beside the first block what was read before it changed, below it
+         * what was read after. */
+        unsigned i = x%128, j = y%64;
+        if (y >= 128 || x >= (y < 64 ? 256u : 128u) || i < 32 || i >= 96 || j < 16 || j >= 48) return BLUE;
+        return x < 128 && i < 64 ? RED : GREEN;
     }
     if (mode==83) {
         unsigned i = x-200, j = y-100;

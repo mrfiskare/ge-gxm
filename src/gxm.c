@@ -2068,10 +2068,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         int rc = mesh_program(g, mesh, &mesh_vs);
         if (rc) return rc;
     }
-    if (surfaces_deep(&r->target)) {
-        static const float all[4] = {0, 0, 1024, 1024};
-        memcpy(g->covers, all, sizeof all);
-    } else covered(vertices, count, r, g->covers);
+    covered(vertices, count, r, g->covers);
     /* The scene follows the buffer the draw draws into. */
     if (!g->open || !same_buffer(&g->target, &r->target)
         || overlap(g->covers, g->taken) || g->target.depth != r->target.depth || g->target.depth_stride != r->target.depth_stride) {
