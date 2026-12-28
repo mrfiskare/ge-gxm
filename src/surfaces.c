@@ -131,22 +131,23 @@ static int add_depth(Surfaces *s, const GeSurface *want) {
     uint32_t height = want->height > 272 || want->stride < 480 ? want->height : 272;
     width = (width*s->scale + 31) & ~31u;
     height = (height*s->scale + 31) & ~31u;
-    uint32_t bytes = (width*height*5 + ALIGN-1) & ~(ALIGN-1u), at;
+    uint32_t bytes = (width*height*4 + ALIGN-1) & ~(ALIGN-1u), at;
     if (!place_surface(s, bytes, width, height, 1, &at)) return 1;
-    /* Not DF32M_S8: its mask bit would be loaded from whatever the memory
-     * holds, and a console then rejects every fragment. */
-    int rc = sceGxmDepthStencilSurfaceInit(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8,
-        SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, width, s->memory + at, s->memory + at + width*height*4);
+    /* Not DF32M: its mask bit would be loaded from whatever the memory holds,
+     * and a console then rejects every fragment. No stencil: the GE's is the
+     * colour's alpha, and GXM's would be moved with every scene for nothing. */
+    int rc = sceGxmDepthStencilSurfaceInit(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32,
+        SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, width, s->memory + at, NULL);
     if (rc) return rc;
-    sceGxmDepthStencilSurfaceSetBackgroundDepth(&free_one->surface, 1.0f);
-    sceGxmDepthStencilSurfaceSetBackgroundStencil(&free_one->surface, 0);
+    /* What a scene begins with that does not load it (begin). */
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(&free_one->surface, 0.0f);
     /* Depth has to survive a frame's being split into several scenes. */
-    sceGxmDepthStencilSurfaceSetForceLoadMode(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
     sceGxmDepthStencilSurfaceSetForceStoreMode(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
     free_one->address = want->depth; free_one->stride = want->depth_stride;
     free_one->width = width; free_one->height = height; free_one->rows = 0;
     free_one->at = at; free_one->bytes = bytes;
     free_one->fresh = 1;
+    memset(free_one->written, 0, sizeof free_one->written);
     free_one->wanted = ++s->clock;
     return 0;
 }

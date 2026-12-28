@@ -24,6 +24,9 @@ typedef struct {
     uint32_t rows;
     /* Nothing has been drawn into it: its memory holds anything. */
     int fresh;
+    /* All that was ever drawn into it lies in this part: left, top, right and
+     * bottom in PSP pixels. Elsewhere it holds the 0 it began with. */
+    float written[4];
     SceGxmDepthStencilSurface surface;
 } Depth;
 /* GXM's render targets say only how large a scene is, so buffers of one size

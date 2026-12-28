@@ -169,6 +169,13 @@ struct GeGxm {
     int open;
     /* The open scene has no depth buffer. */
     int bare;
+    /* The open scene's depth buffer, or NULL. */
+    Depth *deep;
+    /* What the draw at hand is sure to write depth to, in every pixel. */
+    float buried[4];
+    /* Draws of the open scene that tested depth, and that wrote it. */
+    uint32_t depth_tests, depth_writes;
+    int depth_loaded;
     /* The part of the buffer the open scene has drawn over, for draws that
      * sample another part of it, the part such draws have sampled, and the one
      * the draw under way covers. */
@@ -845,7 +852,9 @@ static int end_timed(GeGxm *g, const SceGxmNotification *notify) {
     GeGxmScene scene = {.width = g->target.width, .height = g->target.height, .address = g->target.address,
         .format = g->target.format, .draws = w->draws - f->draws, .submits = w->submits - f->submits,
         .meshes = w->meshes - f->meshes, .vertex_bytes = w->vertex_bytes - f->vertex_bytes,
-        .end_us = returned, .vertex_us = done, .pixel_us = now};
+        .end_us = returned, .vertex_us = done, .pixel_us = now,
+        .depth = g->bare ? GE_NO_DEPTH : g->target.depth, .depth_loaded = g->depth_loaded,
+        .depth_tests = g->depth_tests, .depth_writes = g->depth_writes};
     g->scene_from = *w;
     g->scenes(&scene);
     return 0;
@@ -1026,6 +1035,7 @@ static int quad_rows(GeGxm *g, unsigned vs, float x, float y0, float y1, float u
     if (!rc) rc = sceGxmDraw(g->ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g->arena, 6);
     return rc;
 }
+static int solid(const GeVertex *v, uint32_t count, const GeRaster *r, float part[4]);
 static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
     return quad_rows(g, vs, x, 0, y, u, 0, v);
 }
@@ -1035,6 +1045,9 @@ static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
 static const float nowhere[4] = {1e9f, 1e9f, -1e9f, -1e9f};
 static int overlap(const float a[4], const float b[4]) {
     return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+}
+static int inside(const float a[4], const float b[4]) {
+    return a[0] >= b[0] && a[1] >= b[1] && a[2] <= b[2] && a[3] <= b[3];
 }
 static SceGxmRenderTarget *render_target(GeGxm *g, uint32_t width, uint32_t height) {
     SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, width, height);
@@ -1057,13 +1070,22 @@ static int begin(GeGxm *g, const GeSurface *target) {
     }
     SceGxmRenderTarget *shape = render_target(g, w, h);
     if (!shape) return -26;
+    /* Loading depth only for this draw to replace it all is time lost. */
+    int load = depth && !depth->fresh && !inside(depth->written, g->buried);
+    if (depth) sceGxmDepthStencilSurfaceSetForceLoadMode(&depth->surface,
+        load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, depth ? &depth->surface : NULL);
     if (rc) return rc;
+    g->work.deep_scenes += !!depth;
+    g->work.depth_loads += load;
+    g->depth_loaded = load;
+    g->depth_tests = g->depth_writes = 0;
     g->open = 1;
     g->drawn = color;
     g->ring.uniforms = g->ring.draws = 0;
     ++g->work.scenes;
     g->bare = !depth;
+    g->deep = depth;
     memcpy(g->over, g->covers, sizeof g->over);
     memcpy(g->taken, nowhere, sizeof nowhere);
     g->scene_start = g->used;
@@ -1795,9 +1817,6 @@ static int solid(const GeVertex *v, uint32_t count, const GeRaster *r, float par
     }
     return part[0] < part[2] && part[1] < part[3];
 }
-static int inside(const float a[4], const float b[4]) {
-    return a[0] >= b[0] && a[1] >= b[1] && a[2] <= b[2] && a[3] <= b[3];
-}
 /* Keeps what is known of a buffer's alpha right through a draw. */
 static void follow_alpha(Color *c, const GeVertex *v, uint32_t count, const GeRaster *r) {
     float alpha = alpha_left(v, count, r), part[4];
@@ -2089,6 +2108,9 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         if (rc) return rc;
     }
     covered(vertices, count, r, g->covers);
+    /* (The two are the range of depths outside which a pixel is dropped.) */
+    if (!r->depth_write || r->depth_test || r->pixel[5][3] + r->pixel[6][3] > 0.5f || !solid(vertices, count, r, g->buried))
+        memcpy(g->buried, nowhere, sizeof nowhere);
     /* The scene follows the buffer the draw draws into. */
     if (!g->open || !same_buffer(&g->target, &r->target)
         || overlap(g->covers, g->taken) || g->target.depth != r->target.depth || g->target.depth_stride != r->target.depth_stride) {
@@ -2111,6 +2133,13 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     }
     if (r->shader == 5) return count > INDEX_COUNT ? -47 : recast(g, vertices, count, r);
     if (g->bare && (r->depth_test || r->depth_write)) return -27;
+    g->depth_tests += !!r->depth_test;
+    if (r->depth_write) {
+        const float part[4] = {r->scissor[0], r->scissor[1], r->scissor[2] + 1.0f, r->scissor[3] + 1.0f};
+        float *w = g->deep->written;
+        if (w[0] < w[2]) join(w, part); else memcpy(w, part, sizeof part);
+        ++g->depth_writes;
+    }
     uint32_t bytes = held_mesh ? 0 : mesh ? mesh->bytes : count * sizeof(*vertices);
     if (count > INDEX_COUNT || (indices && !mesh && index_count > INDEX_COUNT)) return -47;
     ++g->work.draws;

@@ -136,6 +136,9 @@ typedef struct {
      * allows, because GXM's rings were full, and because the arena was. The
      * rest was for a buffer's pixels or memory, or a texture's place. */
     uint32_t ahead_us, rings_us, arena_us;
+    /* Those of `scenes` that had a depth buffer, and of these the ones that
+     * began with what it held. The others drew over all of that at once. */
+    uint32_t deep_scenes, depth_loads;
 } GeGxmWork;
 /* (Complete once the frame has ended.) */
 void ge_gxm_work(const GeGxm *, GeGxmWork *);
@@ -146,6 +149,9 @@ void ge_gxm_set_clock(GeGxm *, uint32_t (*now)(void));
 typedef struct {
     uint32_t width, height, address, format, draws, submits, meshes, vertex_bytes;
     uint32_t end_us, vertex_us, pixel_us;
+    /* Its depth buffer, GE_NO_DEPTH for none, whether it began with what that
+     * held, and how many draws tested depth and wrote it. */
+    uint32_t depth, depth_loaded, depth_tests, depth_writes;
 } GeGxmScene;
 /* Calls this for every scene, NULL for none. For looking into a frame only: it
  * needs the clock, and the processor waits for each scene by itself, which
