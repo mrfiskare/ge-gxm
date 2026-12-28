@@ -1138,8 +1138,11 @@ static void covered(const GeVertex *v, uint32_t count, const GeRaster *r, float 
             if (at < low) low = at;
             if (at > high) high = at;
         }
-        part[j] = low - 1 > r->scissor[j] ? low - 1 : r->scissor[j];
-        part[j+2] = high + 1 < r->scissor[j+2] + 1.0f ? high + 1 : r->scissor[j+2] + 1.0f;
+        /* A mesh is placed by the GPU, which may round to the next pixel. */
+        low = r->mesh ? low - 1 : floorf(low);
+        high = r->mesh ? high + 1 : ceilf(high);
+        part[j] = low > r->scissor[j] ? low : r->scissor[j];
+        part[j+2] = high < r->scissor[j+2] + 1.0f ? high : r->scissor[j+2] + 1.0f;
     }
 }
 /* The part of a buffer a draw samples, in the same way. */

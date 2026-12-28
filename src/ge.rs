@@ -2837,8 +2837,15 @@ impl Visitor<'_> {
                 texture_dirty.set(true);
             }
             let reach = gesimd::reach(v.iter().map(|v| [v.x,v.y]));
+            // Past the last column and row it touches. Where it ends at a
+            // pixel's edge, the next one isn't its own; the backend places a
+            // mesh itself, which may round to there.
+            let past = |low: f32, high: f32| {
+                let high = if raster.mesh.is_null() { -ge_math::floor(-high) } else { ge_math::floor(high) + 1.0 };
+                high.max(ge_math::floor(low) + 1.0) as i32
+            };
             let reach = [(reach[0] as i32).max(left as i32),(reach[1] as i32).max(top as i32),
-                ((ge_math::floor(reach[2]) as i32).saturating_add(1)).min(right as i32+1),((ge_math::floor(reach[3]) as i32).saturating_add(1)).min(bottom as i32+1)];
+                past(reach[0],reach[2]).min(right as i32+1),past(reach[1],reach[3]).min(bottom as i32+1)];
             if reach[0]>=reach[2] || reach[1]>=reach[3] { return Ok(()) }
             // Past the buffer's last row or column the texture goes on with
             // whatever memory holds there, another buffer included.
