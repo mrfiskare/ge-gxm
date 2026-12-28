@@ -120,9 +120,16 @@ impl TextureCache {
         while first > 0 && lines < 64+OWED as u32 {
             first -= 1;
             let (address,len) = self.owed[first];
-            lines += (address%128+len).div_ceil(128);
+            // Lines read again later count once, there.
+            let again = self.owed[first+1..owing].iter().any(|&(at,other)| (at&!127) < address+len && address&!127 < at+other);
+            if !again { lines += (address%128+len).div_ceil(128); }
         }
         (first, lines.saturating_sub(64+OWED as u32))
+    }
+    /// Whether any of these bytes are among what the cache is behind with.
+    pub(crate) fn owes(&self, address: u32, bytes: u32) -> bool {
+        let at = Self::place(address);
+        self.owed[..self.owing].iter().any(|&(from,len)| from < at.saturating_add(bytes) && at < from.saturating_add(len))
     }
     /// Reads what the texture cache is behind with. To be called before the
     /// cache is used and before the memory behind it may change.

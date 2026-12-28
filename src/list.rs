@@ -21,6 +21,9 @@ pub(crate) struct List {
     depth: usize,
     /// A signal asked for a pause at the next FINISH.
     pause: bool,
+    /// `Walk::same` is what the registers hold: a list's own runs change them,
+    /// and between lists anything may.
+    known: bool,
 }
 
 pub(crate) enum Walked { Stalled, Finished, Paused, Budget, BadAddress(u32), Failed }
@@ -37,7 +40,6 @@ impl Window {
     fn has(&self, pc: u32) -> bool { pc.wrapping_sub(self.start) < self.count*4 }
 }
 impl Windows {
-    const fn new() -> Self { Self { two: [const { Window { words: [0;PAGE as usize], start: 0, count: 0 } };2], now: 0 } }
     fn forget(&mut self) { for window in &mut self.two { window.count = 0; } }
     /// The words read already from this one on, at most `most`.
     fn rest(&self, pc: u32, most: u32) -> &[u32] {
@@ -45,16 +47,18 @@ impl Windows {
         let from = pc.wrapping_sub(window.start)/4;
         &window.words[from as usize..(from + most.min(window.count - from)) as usize]
     }
+    /// The word there; `ahead` is how many follow until the list stalls, or 0.
     #[inline(always)]
-    fn word(&mut self, mem: &mut impl PspMemory, pc: u32) -> Option<u32> {
-        if !self.two[self.now].has(pc) { self.read(mem, pc)? }
+    fn word(&mut self, mem: &mut impl PspMemory, pc: u32, ahead: u32) -> Option<u32> {
+        if !self.two[self.now].has(pc) { self.read(mem, pc, ahead)? }
         let window = &self.two[self.now];
         Some(window.words[(pc.wrapping_sub(window.start)/4) as usize])
     }
     /// Four times as many words where the list just goes on: a list that is
-    /// called has a few, one that calls no others has thousands.
+    /// called has a few, one that calls no others has thousands. All of them
+    /// where it stalls soon: many games hand a list over in small pieces.
     #[inline(never)]
-    fn read(&mut self, mem: &mut impl PspMemory, pc: u32) -> Option<()> {
+    fn read(&mut self, mem: &mut impl PspMemory, pc: u32, ahead: u32) -> Option<()> {
         let window = &self.two[self.now];
         let on = window.count != 0 && pc == window.start.wrapping_add(window.count*4);
         let block = if !on { 16 } else if window.count <= 16 { 64 } else { PAGE };
@@ -64,7 +68,7 @@ impl Windows {
         }
         let window = &mut self.two[self.now];
         let short = 16 - (pc/4)%16;
-        let long = block - (pc/4)%block;
+        let long = if (1..=PAGE).contains(&ahead) { ahead.min(PAGE - (pc/4)%PAGE) } else { block - (pc/4)%block };
         window.start = pc;
         // The end of memory may come sooner than the block's.
         window.count = [long, short, 1].into_iter().find(|&n| mem.read_words(pc, &mut window.words[..n as usize]).is_some()).unwrap_or(0);
@@ -110,10 +114,20 @@ static NOTHING_NEW: [bool;256] = {
 /// and leave room in their lists that is zero.
 struct Same([u32;256]);
 impl Same {
-    fn of(registers: &[u32;256]) -> Self {
-        let mut same = Self(core::array::from_fn(|i| if NOTHING_NEW[i] { (i as u32) << 24 | registers[i] } else { !((i as u32) << 24) }));
-        same.0[op::NOP as usize] = 0;
-        same
+    fn become_of(&mut self, registers: &[u32;256]) {
+        /// A word's opcode, or another where none does nothing, and what the
+        /// register adds.
+        static PARTS: [[u32;256];2] = {
+            let mut parts = [[0;256];2];
+            let mut i = 0;
+            while i < 256 {
+                (parts[0][i], parts[1][i]) = if NOTHING_NEW[i] { ((i as u32) << 24, !0) } else { (!((i as u32) << 24), 0) };
+                i += 1;
+            }
+            parts
+        };
+        for (((same, register), opcode), mask) in self.0.iter_mut().zip(registers).zip(&PARTS[0]).zip(&PARTS[1]) { *same = opcode | register & mask; }
+        self.0[op::NOP as usize] = 0;
     }
     #[inline(always)]
     fn set(&mut self, command: Command) {
@@ -130,10 +144,17 @@ impl Same {
     }
 }
 
+/// What walking a list needs beside it, kept from one run to the next.
+pub(crate) struct Walk { same: Same, window: Windows }
+impl Walk {
+    pub(crate) const NEW: Self = Self { same: Same([0;256]),
+        window: Windows { two: [const { Window { words: [0;PAGE as usize], start: 0, count: 0 } };2], now: 0 } };
+}
+
 impl List {
     pub(crate) const EMPTY: Self = Self::new(0);
     pub(crate) const fn new(pc: u32) -> Self {
-        Self { pc, offset: 0, stack: [Return { address:0, offset:0, base:None };32], depth: 0, pause: false }
+        Self { pc, offset: 0, stack: [Return { address:0, offset:0, base:None };32], depth: 0, pause: false, known: false }
     }
 
     /// How deep plain calls are: the GE has room for two, and a signal's
@@ -157,24 +178,26 @@ impl List {
 
     /// Runs the list until it stalls (`stall` zero for never), ends, fails or
     /// has run `budget` commands.
-    pub(crate) fn walk(&mut self, ge: &mut GeState, mem: &mut impl PspMemory, visitor: &mut Visitor, stall: u32, budget: u32) -> Walked {
+    pub(crate) fn walk(&mut self, walk: &mut Walk, ge: &mut GeState, mem: &mut impl PspMemory, visitor: &mut Visitor, stall: u32, budget: u32) -> Walked {
         ge.offset = self.offset;
-        let result = self.run(ge, mem, visitor, physical(stall), budget);
+        let result = self.run(walk, ge, mem, visitor, physical(stall), budget);
         let result = if visitor.draw_waiting(ge, mem) != 0 { Walked::Failed } else { result };
         self.offset = ge.offset;
         result
     }
 
-    fn run(&mut self, ge: &mut GeState, mem: &mut impl PspMemory, visitor: &mut Visitor, stall: u32, budget: u32) -> Walked {
-        let mut window = Windows::new();
-        let mut same = Same::of(ge.registers());
+    fn run(&mut self, Walk { same, window }: &mut Walk, ge: &mut GeState, mem: &mut impl PspMemory, visitor: &mut Visitor, stall: u32, budget: u32) -> Walked {
+        // Whoever gave the list more may have written it anew.
+        window.forget();
+        if !self.known { same.become_of(ge.registers()); self.known = true; }
         let mut left = budget;
         while left != 0 {
             let mut pc = self.pc;
             if stall != 0 && pc == stall { return Walked::Stalled }
-            let Some(word) = window.word(mem, pc) else { return Walked::BadAddress(pc) };
+            let ahead = if stall > pc { (stall - pc)/4 } else { 0 };
+            let Some(word) = window.word(mem, pc, ahead) else { return Walked::BadAddress(pc) };
             let mut command = Command(word);
-            let most = if stall > pc { ((stall - pc)/4).min(left) } else { left };
+            let most = if ahead != 0 { ahead.min(left) } else { left };
             let words = window.rest(pc, most);
             // Most of a list's words set a register, and many of them do
             // nothing at all.
@@ -187,7 +210,9 @@ impl List {
                 command = Command(word);
                 let opcode = command.opcode();
                 match opcode {
-                    op::NOP | 0xff => continue,
+                    op::NOP => continue,
+                    // Some games fill the room they leave with these.
+                    0xff => { same.0[0xff] = word; continue }
                     // Where the next vertices lie, and more of the same mesh.
                     op::VERTEX_ADDRESS | op::INDEX_ADDRESS => {
                         ge.apply_address(command);
@@ -252,7 +277,7 @@ impl List {
                 }
                 op::RET => if let Some(back) = self.pop(ge) { next = back; same.set(base(ge)); },
                 op::END => {
-                    let before = window.word(mem, pc.wrapping_sub(4)).map_or(Command(0), Command);
+                    let before = window.word(mem, pc.wrapping_sub(4), 0).map_or(Command(0), Command);
                     match before.opcode() {
                         op::FINISH if self.pause => { self.pause = false; end = Some(Walked::Paused); }
                         op::FINISH => end = Some(Walked::Finished),
