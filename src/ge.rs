@@ -1808,8 +1808,8 @@ impl Visitor<'_> {
         // What a drawn buffer holds of the source goes back to memory first,
         // and what the transfer writes is memory's from then on.
         self.vram.clean(&self.host, src.at(0), (rows-1)*src.pitch + width)?;
-        if width != dst.pitch { self.vram.clean(&self.host, dst.at(0), (rows-1)*dst.pitch + width)?; }
-        if width == dst.pitch && room >= reach { self.vram.release(&self.host, dst.at(0), reach)?; }
+        if single != dst.pitch { self.vram.clean(&self.host, dst.at(0), reach)?; }
+        if single == dst.pitch && room >= reach { self.vram.release(&self.host, dst.at(0), reach)?; }
         else { for row in 0..rows { self.vram.release(&self.host, dst.at(row*dst.pitch), width)?; } }
         let mut scratch = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
         for row in 0..rows {
