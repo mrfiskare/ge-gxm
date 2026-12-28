@@ -40,7 +40,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
     "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush", "clamped doubled specular blend", "textured depth range", "mirrored depth texture self-aliasing", "self-sampled texture 8-row cache bands", "masked writes in framebuffer feedback",
     "batched triangles past 256 and state breaks", "batched per-triangle params and linear depth", "indexed u8 u16 strips fans and vertex reuse", "framebuffer feedback around batched draws", "arena wraparound under batching", "kept texture after a readback",
-    "own buffer sampled with no room left", "alpha behind opaque draws", "own buffer read beside draws with depth"};
+    "own buffer sampled with no room left", "alpha behind opaque draws", "own buffer read beside draws with depth", "depth cleared in part after another buffer"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -1335,6 +1335,17 @@ static void fixture(unsigned mode) {
             rect(32, 16, 64, 48, 10000, RED);
         }
     }
+    if (mode==158) {
+        /* Back from another buffer, the first draw clears the depth of the
+         * upper half alone: what the lower half held still counts. */
+        cmd(0x1e, 0); cmd(0x23, 1); cmd(0xde, 1); cmd(0xe7, 0);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4);
+        rect(0, 0, 240, 272, 30000, RED);
+        cmd(0x9c, 0x88000); cmd(0x23, 0); rect(0, 0, 64, 64, 0, RED);
+        cmd(0x9c, 0); cmd(0xd3, 0x401); rect(0, 0, 480, 136, 0, 0); cmd(0xd3, 0);
+        cmd(0x23, 1); cmd(0xde, 7);
+        rect(0, 0, 480, 272, 10000, GREEN);
+    }
     if (mode==155) {
         /* 27 screen-wide buffers fill the memory for them at twice the PSP's
          * resolution. The last one is then sampled by a draw into itself,
@@ -2059,6 +2070,8 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         unsigned tx=(x-64)*4/256, ty=(y-64)*4/128;
         return tex_colors[(tx>=2) + 2*(ty>=2)];
     }
+    /* (The rest of the lower half has the first clear's depth, 50000.) */
+    if (mode==158) return y < 136 ? GREEN : x < 240 ? RED : BLUE;
     if (mode==157) {
         /* Beside the first block what was read before it changed, below it
          * what was read after. */
