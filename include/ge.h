@@ -238,6 +238,13 @@ void ge_quick(Ge *, int quick);
  * were wrong, which should be none. */
 typedef struct { uint32_t asked, found, checked, wrong; } GeStoreTally;
 void ge_stores(const Ge *, GeStoreTally out[2]);
+/* Why meshes were not found, since ge_create: none of this name, one whose
+ * bytes have not been looked at yet, bytes that can't be read, other bytes than
+ * before; how many could not be kept, being read from too many places or from
+ * video memory; and how many were found, but not in the backend, or were partly
+ * outside for the first time. */
+typedef struct { uint32_t new_, waiting, unreadable, changed, nowhere, gone; } GeStoreMisses;
+void ge_store_misses(const Ge *, GeStoreMisses *out);
 /* Copy synchronized guest bytes through any VRAM mirror, wrapping within the
  * mirror. The output must not overlap memory returned by read. Call ge_sync
  * first so rendered pixels are visible; this function does not submit draws. */
