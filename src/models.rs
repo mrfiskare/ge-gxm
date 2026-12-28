@@ -23,6 +23,8 @@ pub(crate) struct Sources { at: [(u32, u32); Self::MOST], count: usize }
 impl Sources {
     const MOST: usize = 6;
     pub const NONE: Self = Self { at: [(0, 0); Self::MOST], count: 0 };
+    /// For a model whose key says what the bytes are, wherever they lie.
+    pub const NAMED: Self = Self { at: [(0, 0); Self::MOST], count: usize::MAX };
     /// The commands or the numbers of the next strip often lie between two:
     /// these few bytes are then taken for a part of it.
     const BETWEEN: u32 = 64;
@@ -38,6 +40,7 @@ impl Sources {
     /// Those in the game's own memory: video memory is also written by what is
     /// drawn, and a curve's tiles all come from one place that is no memory.
     pub fn get(&self) -> Option<&[(u32, u32)]> {
+        if self.count == usize::MAX { return Some(&[]) }
         self.at.get(..self.count).filter(|all| all.iter().all(|&(at, bytes)| at >= 0x0800_0000 && at.saturating_add(bytes) <= 0x0c00_0000))
     }
 }
@@ -121,12 +124,25 @@ const SPLITS: usize = 96;
 /// A frame of a large scene has several hundred, each with one of four places.
 const COUNT: usize = 1024;
 const WAYS: usize = 4;
+/// Why models were not found, or not kept (`ge_store_misses`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Misses {
+    /// None of this name; one whose bytes have not been looked at yet; bytes
+    /// that can't be read; other bytes than before.
+    pub new: u32, pub waiting: u32, pub unreadable: u32, pub changed: u32,
+    /// Not kept: from more places than there is room for, or from none that
+    /// can be looked at again.
+    pub nowhere: u32,
+    /// Found, but the backend had it no longer or not yet.
+    pub gone: u32,
+}
 /// None until there is one to keep, or without the memory.
 pub(crate) struct Models { all: *mut Model, splits: *mut Split,
     /// A part of each one's name, 0 for none.
-    short: [u16; COUNT], tick: u32, pub now: u32, pub tally: Tally }
+    short: [u16; COUNT], tick: u32, pub now: u32, pub tally: Tally, pub misses: Misses }
 impl Models {
-    pub const fn new() -> Self { Self { all: core::ptr::null_mut(), splits: core::ptr::null_mut(), short: [0; COUNT], tick: 0, now: 1, tally: Tally::NONE } }
+    pub const fn new() -> Self { Self { all: core::ptr::null_mut(), splits: core::ptr::null_mut(), short: [0; COUNT], tick: 0, now: 1, tally: Tally::NONE, misses: Misses { new: 0, waiting: 0, unreadable: 0, changed: 0, nowhere: 0, gone: 0 } } }
     /// Memory may hold something else from here on.
     pub fn changed(&mut self) { self.now = self.now.wrapping_add(1); }
     pub fn clear(&mut self) { self.short = [0; COUNT]; }
@@ -135,6 +151,12 @@ impl Models {
         let words = unsafe { core::slice::from_raw_parts(pieces.as_ptr().cast::<u32>(), 4*pieces.len()) };
         let [a, b, c, d] = kept::digest_words(kept::EMPTY, words);
         [a, b, c, d, format & 0xff_ffff | (pieces.len() as u32) << 24]
+    }
+    /// Names one that lies where other models take turns by what is there:
+    /// `contents` is a digest of its bytes and of how its PRIMs share them.
+    pub fn name(contents: Digest, pieces: usize, format: u32) -> [u32; 5] {
+        let [a, b, c, d] = contents;
+        [a, b, c, d, format & 0xff_ffff | (pieces as u32) << 24]
     }
     /// The first of its places, and what `short` says there.
     fn places(key: &[u32; 5]) -> (usize, u16) {
@@ -149,13 +171,22 @@ impl Models {
     /// all of these bytes now, `None` if they can't be read.
     pub fn find(&mut self, key: &[u32; 5], digest: impl FnOnce(&[(u32, u32)]) -> Option<Digest>) -> Option<Model> {
         self.tally.asked = self.tally.asked.wrapping_add(1);
-        let at = self.place(key)?;
+        let Some(at) = self.place(key) else { self.misses.new = self.misses.new.wrapping_add(1); return None };
         self.tick = self.tick.wrapping_add(1);
         let model = unsafe { &mut *self.all.add(at) };
         model.used = self.tick;
         if model.seen != self.now {
-            let was = model.bytes?;
-            if digest(model.sources.get()?)? != was { return None }
+            let misses = &mut self.misses;
+            let why = match (model.bytes, model.sources.get()) {
+                (None, _) => Some(&mut misses.waiting),
+                (_, None) => Some(&mut misses.nowhere),
+                (Some(was), Some(sources)) => match digest(sources) {
+                    None => Some(&mut misses.unreadable),
+                    Some(now) if now != was => Some(&mut misses.changed),
+                    Some(_) => None,
+                },
+            };
+            if let Some(count) = why { *count = count.wrapping_add(1); return None }
             model.seen = self.now;
             model.next = 0;
         }
@@ -173,7 +204,7 @@ impl Models {
     /// bytes, but may still be drawn several times until it does.
     pub fn keep(&mut self, key: [u32; 5], sources: Sources, digest: impl FnOnce(&[(u32, u32)]) -> Option<Digest>,
         bounds: Bounds, weights: Option<([f32; 8], [f32; 2])>, vertices: &[u8], triangles: &[u16], corners: u32, opaque: bool) {
-        let Some(from) = sources.get() else { return };
+        let Some(from) = sources.get() else { self.misses.nowhere = self.misses.nowhere.wrapping_add(1); return };
         if self.all.is_null() {
             self.all = unsafe { malloc(COUNT*core::mem::size_of::<Model>()) }.cast();
             if self.all.is_null() { return }
