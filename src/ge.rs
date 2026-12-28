@@ -12,6 +12,7 @@ mod room;
 mod gelight;
 mod gesimd;
 mod mesh;
+mod mesh_through;
 mod vram;
 mod texels;
 mod list;
@@ -1954,24 +1955,33 @@ impl Visitor<'_> {
         prof::count(Count::Prims, 1);
         self.flush_immediate(ge, mem)?;
         if self.waits(data, ge) { return Ok(0) }
+        let _why = prof::fallback(|| self.mesh_refusal(data, ge).unwrap_or(prof::Fallback::Unclassified));
         self.draw(data, ge, mem, None)
+    }
+
+    fn mesh_refusal(&self, data: u32, ge: &GeState) -> Option<prof::Fallback> {
+        use prof::Fallback::*;
+        let (prim, count, f) = (data >> 16 & 7, data & 65535, ge.vertex_format());
+        if !self.meshes { return Some(MeshesOff) }
+        if !matches!(prim, 3..=5) { return Some(if prim == 7 { Unclassified } else { Format }) }
+        if count < 3 { return Some(TooFew) }
+        if ge.is_clear_mode() { return Some(Clear) }
+        if self.scratch.waiting != 0 { return None }
+        // A flat triangle takes just its provoking vertex's colour.
+        if f.0 & 0x180 == 0 { return Some(Format) }
+        if f.morph_count() != 1 { return Some(Morph) }
+        if !f.is_through() && ge.used(0x50) == 0 && (ge.used(0x17) != 0 || f.has_color()) { return Some(Flat) }
+        if !check(Command((u32::from(op::VERTEX_TYPE) << 24) | f.0)) { return Some(Format) }
+        if u32::from(ge.scissor().2).min(ge.used(0x16) & 1023) >= ge.framebuffer_stride() { return Some(RowSpill) }
+        None
     }
 
     /// Whether a PRIM is one to draw as a mesh of the backend's, or already
     /// lies on the screen: it then waits for others that differ in nothing but
     /// their vertices.
     fn waits(&mut self, data: u32, ge: &GeState) -> bool {
-        let (prim, count, f) = (data >> 16 & 7, data & 65535, ge.vertex_format());
-        if !self.meshes || !matches!(prim, 3..=5) || count < 3 || ge.is_clear_mode() { return false }
-        let first = self.scratch.waiting == 0;
-        // All that follow the first one have its state.
-        if first {
-            // A flat triangle has one corner's colour, which a vertex program
-            // does not know.
-            if f.0 & 0x180 == 0 || f.morph_count() != 1 || !f.is_through() && ge.used(0x50) == 0 && (ge.used(0x17) != 0 || f.has_color())
-                || !check(Command((u32::from(op::VERTEX_TYPE) << 24) | f.0))
-                || u32::from(ge.scissor().2).min(ge.used(0x16) & 1023) >= ge.framebuffer_stride() { return false }
-        }
+        let (prim, count) = (data >> 16 & 7, data & 65535);
+        if self.mesh_refusal(data, ge).is_some() { return false }
         let piece = mesh::Piece { prim, count, vertices: ge.vertex_address, indices: ge.index_address };
         self.scratch.pieces[self.scratch.waiting] = piece;
         self.scratch.waiting += 1;
@@ -2034,11 +2044,16 @@ impl Visitor<'_> {
         // end of a buffer the list drew into, and one that may change what
         // it samples waits for no other; and the programs take plain numbers
         // only.
-        let alone = ge.is_texture_enabled() && frame_texture(ge, self.vram).is_some_and(|found| !apart(ge, &found))
-            || ge.used(0x1f) != 0 && !(float24(0xcd).is_finite() && float24(0xce).is_finite())
-            || self.within.is_some_and(|(_,column,_)| u32::from(right).min(ge.used(0x16) & 1023) + column >= ge.framebuffer_stride())
-            || !f.is_through() && (self.derived.unpacked.is_none() || gesimd::Viewport::of(scale, centre).is_none());
-        if alone || !self.scratch.packs() {
+        let sampled = ge.is_texture_enabled().then(|| frame_texture(ge, self.vram)).flatten();
+        use prof::Fallback;
+        let alone = if sampled.is_some_and(|found| !apart(ge, &found)) { Some(Fallback::FrameFeedback) }
+            else if ge.used(0x1f) != 0 && !(float24(0xcd).is_finite() && float24(0xce).is_finite()) { Some(Fallback::NonfiniteFog) }
+            else if self.within.is_some_and(|(_,column,_)| u32::from(right).min(ge.used(0x16) & 1023) + column >= ge.framebuffer_stride()) { Some(Fallback::RowSpill) }
+            else if !f.is_through() && (self.derived.unpacked.is_none() || gesimd::Viewport::of(scale, centre).is_none()) { Some(Fallback::NonfiniteTransform) }
+            else if !self.scratch.packs() { Some(Fallback::NoPacking) }
+            else { None };
+        if let Some(why) = alone {
+            let _why = prof::fallback(|| why);
             for i in 0..count { let piece = self.scratch.pieces[i]; self.draw_piece(&piece, ge, mem)?; }
             return Ok(())
         }
@@ -2121,6 +2136,8 @@ impl Visitor<'_> {
         ge: &mut GeState, mem: &mut impl PspMemory) -> Result<(), i32> {
         let f = ge.vertex_format();
         let (stride, index_size) = (ge.vertex_layout().size, index_bytes(f));
+        // Triangles already on the screen that sample a buffer drawn before.
+        let sampled = f.is_through() && self.within.is_none() && ge.is_texture_enabled() && frame_texture(ge, self.vram).is_some();
         // (The piece under way, and the triangle of it to go on from.)
         let (mut i, mut from) = start;
         while (i, from) < end {
@@ -2136,7 +2153,10 @@ impl Visitor<'_> {
                 if from >= piece.triangles() { (i, from) = (i + 1, 0); }
             }
             self.close(n, &mut packing, stride)?;
-            let around = if f.is_through() { None } else { self.judge(n, view, ge, stride as usize) };
+            let around = if f.is_through() {
+                if sampled { mesh_through::judge(&mut self.scratch, n, ge)?; }
+                None
+            } else { self.judge(n, view, ge, stride as usize) };
             // Only one that is read in one go.
             if !(all && (i, from) == end) { known = None; }
             else if let (Some((key, named)), Some((bounds, weights))) = (key.filter(|_| checking || known.is_none()), around) {
@@ -2152,7 +2172,7 @@ impl Visitor<'_> {
                 }
             }
             if let Some(model) = &known { self.split(n, model, &packing, stride as usize, index_size)?; }
-            self.emit(n, ge, mem, index_size, known.as_ref())?;
+            self.emit(n, ge, mem, index_size, known.as_ref(), view)?;
         }
         Ok(())
     }
@@ -2393,27 +2413,171 @@ impl Visitor<'_> {
         Ok(&triangles[..so_far])
     }
 
-    /// Draws parts the backend can't draw as one list of triangles, the way
-    /// every other draw goes.
-    fn draw_joined(&mut self, parts: core::ops::Range<usize>, ge: &mut GeState, mem: &mut impl PspMemory, index_size: u32) -> Result<(), i32> {
-        let triangles = self.triangles(parts, 0, index_size, |_| true)?;
+    /// Draws a packed triangle list the way every other draw goes, preserving
+    /// carried vertex state for later draws in the same `emit`.
+    fn draw_triangles(&mut self, triangles: &[u16], ge: &mut GeState, mem: &mut impl PspMemory) -> Result<(), i32> {
         let vertices = self.scratch.packed.room(Packing::ROOM).ok_or(-6)?;
         let words = |bytes: *const u8, n: usize| unsafe { slice::from_raw_parts(bytes.cast::<u32>(), n) };
         let mut view = patch::CurveMemory { inner: mem, vertices: words(vertices.as_ptr(), vertices.len()/4),
             indices: words(triangles.as_ptr().cast(), triangles.len().div_ceil(2)) };
         let f = ge.vertex_format().0;
+        let carried = *self.carried;
         ge.set_register(Command(u32::from(op::VERTEX_TYPE) << 24 | f & !0x1800 | 0x1000));
         (ge.vertex_address, ge.index_address) = (patch::VERTEX_BASE, patch::INDEX_BASE);
         let before = core::mem::replace(&mut self.tile, [(vertices.as_ptr(), vertices.len()), (triangles.as_ptr().cast(), 2*triangles.len())]);
         let drawn = self.draw(3 << 16 | triangles.len() as u32, ge, &mut view, None);
         self.tile = before;
         ge.set_register(Command(u32::from(op::VERTEX_TYPE) << 24 | f));
+        *self.carried = carried;
         drawn.map(|_| ())
+    }
+
+    /// Draws parts the backend can't draw as one list of triangles, the way
+    /// every other draw goes.
+    fn draw_joined(&mut self, parts: core::ops::Range<usize>, ge: &mut GeState, mem: &mut impl PspMemory, index_size: u32) -> Result<(), i32> {
+        let triangles = self.triangles(parts, 0, index_size, |_| true)?;
+        self.draw_triangles(triangles, ge, mem)
+    }
+
+    /// Splits unskinned transformed `Unsure` parts per triangle in exact
+    /// order: frustum-culled triangles are dropped, safe triangles go to the
+    /// GPU via `draw_whole`, and only remaining unsafe triangles stay on CPU.
+    fn emit_unsure(&mut self, parts: core::ops::Range<usize>, ge: &mut GeState, mem: &mut impl PspMemory, index_size: u32, view: &mesh::View) -> Result<(), i32> {
+        use mesh::CornerState;
+        use prof::Fallback;
+        let f = ge.vertex_format();
+        let layout = ge.vertex_layout();
+        let (stride, pos_off) = (layout.size as usize, layout.position_offset as usize);
+        let scissor = view.scissor();
+        let tall = view.tall();
+        let packed = self.scratch.packed.room(Packing::ROOM).ok_or(-6)?;
+        let indices: &[u8] = if index_size == 0 { &[] } else { self.scratch.packed_indices.room(Packing::INDICES as usize).ok_or(-6)? };
+        let tri_room = self.scratch.triangles.room(6 * Packing::TRIANGLES as usize).ok_or(-6)?;
+        let tri_buf = unsafe { slice::from_raw_parts_mut(tri_room.as_mut_ptr().cast::<u16>(), 3 * Packing::TRIANGLES as usize) };
+        let mut corners = [CornerState::NONE; 256];
+        let mut tri_len = 0usize;
+        let mut is_gpu = false;
+        let (mut gpu_first, mut gpu_last) = (u32::MAX, 0u32);
+        let mut gpu_at = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        let mut cpu_reason: Option<Fallback> = None;
+
+        macro_rules! flush_run {
+            (reset) => {
+                if tri_len > 0 {
+                    flush_run!();
+                    gpu_first = u32::MAX;
+                    gpu_last = 0;
+                    gpu_at = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                    cpu_reason = None;
+                    tri_len = 0;
+                }
+            };
+            () => {
+                if tri_len > 0 {
+                    if is_gpu {
+                        for k in &mut tri_buf[..tri_len] { *k -= gpu_first as u16; }
+                        let vertices = &packed[gpu_first as usize * stride .. gpu_last as usize * stride];
+                        self.draw_whole(&Whole { vertices, triangles: &tri_buf[..tri_len], at: gpu_at, model: None, run: None }, ge, mem)?;
+                    } else {
+                        let _why = prof::fallback(|| cpu_reason.unwrap_or(Fallback::Unclassified));
+                        self.draw_triangles(&tri_buf[..tri_len], ge, mem)?;
+                    }
+                }
+            };
+        }
+
+        for pi in parts {
+            let part = self.scratch.parts[pi];
+            if part.vertices as usize > corners.len() {
+                flush_run!(reset);
+                let _why = prof::fallback(|| view.checked(&part.bounds).err().unwrap_or(Fallback::Unclassified));
+                self.draw_piece(&part.piece, ge, mem)?;
+                continue;
+            }
+            let all_safe = {
+                let _judge = section(Section::Judge);
+                let (all_past, all_safe) = view.classify_vertices(
+                    f,
+                    unsafe { packed.as_ptr().add(part.first as usize * stride + pos_off) },
+                    stride,
+                    part.vertices as usize,
+                    &mut corners,
+                );
+                if all_past != 0 { continue; }
+                if all_safe {
+                    let mut p_at = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                    for c in &corners[..part.vertices as usize] {
+                        p_at = [p_at[0].min(c.box_xy[0]), p_at[1].min(c.box_xy[1]), p_at[2].max(c.box_xy[2]), p_at[3].max(c.box_xy[3])];
+                    }
+                    if p_at[0] >= scissor[2] || p_at[1] >= scissor[3] || p_at[2] <= scissor[0] || p_at[3] <= scissor[1] {
+                        continue;
+                    }
+                }
+                all_safe
+            };
+            let own = if index_size == 0 { &[] } else { &indices[part.indices as usize..] };
+            for ti in 0..part.triangles {
+                let c = mesh::Piece::corners(part.piece.prim, ti);
+                let local = if index_size == 0 { c } else { c.map(|k| named(own, index_size, k) - part.low) };
+                let [c0, c1, c2] = local.map(|li| corners[li as usize]);
+                if (c0.flags & c1.flags & c2.flags & 0x3f) != 0
+                    || ((c0.flags | c1.flags | c2.flags) & CornerState::W_NONPOS) != 0 {
+                    continue;
+                }
+                let tri_safe = all_safe || (c0.flags & c1.flags & c2.flags & CornerState::SAFE) != 0;
+                if tri_safe {
+                    let t_at = [
+                        c0.box_xy[0].min(c1.box_xy[0]).min(c2.box_xy[0]),
+                        c0.box_xy[1].min(c1.box_xy[1]).min(c2.box_xy[1]),
+                        c0.box_xy[2].max(c1.box_xy[2]).max(c2.box_xy[2]),
+                        c0.box_xy[3].max(c1.box_xy[3]).max(c2.box_xy[3]),
+                    ];
+                    if t_at[0] >= scissor[2] || t_at[1] >= scissor[3] || t_at[2] <= scissor[0] || t_at[3] <= scissor[1] {
+                        continue;
+                    }
+                    if t_at[3] - t_at[1] < tall {
+                        if tri_len > 0 && !is_gpu { flush_run!(reset); }
+                        is_gpu = true;
+                        for li in local {
+                            let v = part.first + li;
+                            gpu_first = gpu_first.min(v);
+                            gpu_last = gpu_last.max(v + 1);
+                            tri_buf[tri_len] = v as u16;
+                            tri_len += 1;
+                        }
+                        gpu_at = [gpu_at[0].min(t_at[0]), gpu_at[1].min(t_at[1]), gpu_at[2].max(t_at[2]), gpu_at[3].max(t_at[3])];
+                        continue;
+                    }
+                }
+                let r = if tri_safe {
+                    Fallback::Tall
+                } else if c0.flags & CornerState::SAFE == 0 {
+                    c0.reason
+                } else if c1.flags & CornerState::SAFE == 0 {
+                    c1.reason
+                } else {
+                    c2.reason
+                };
+                if tri_len > 0 && is_gpu { flush_run!(reset); }
+                is_gpu = false;
+                cpu_reason = match cpu_reason {
+                    None => Some(r),
+                    Some(prev) if prev != r => Some(Fallback::Mixed),
+                    same => same,
+                };
+                for li in local {
+                    tri_buf[tri_len] = (part.first + li) as u16;
+                    tri_len += 1;
+                }
+            }
+        }
+        flush_run!();
+        Ok(())
     }
 
     /// Draws the parts in their order, those the backend may draw together.
     /// `model` is what they are together.
-    fn emit(&mut self, n: usize, ge: &mut GeState, mem: &mut impl PspMemory, index_size: u32, model: Option<&models::Model>) -> Result<(), i32> {
+    fn emit(&mut self, n: usize, ge: &mut GeState, mem: &mut impl PspMemory, index_size: u32, model: Option<&models::Model>, view: &mesh::View) -> Result<(), i32> {
         use mesh::Verdict::{Inside, Outside, Unsure};
         let stride = ge.vertex_layout().size as usize;
         let mut from = 0;
@@ -2423,6 +2587,18 @@ impl Visitor<'_> {
                 Outside => { from += 1; continue }
                 Unsure => {
                     let run = self.scratch.parts[from..n].iter().take_while(|part| part.verdict == Unsure && part.vertices != 0).count();
+                    if run > 0 && !ge.vertex_format().is_through() && !ge.vertex_format().has_weights() {
+                        self.emit_unsure(from..from + run, ge, mem, index_size, view)?;
+                        from += run;
+                        continue
+                    }
+                    let _why = prof::fallback(|| {
+                        use prof::Fallback;
+                        let why = |p: &mesh::Part| if p.vertices == 0 { Fallback::Unpacked }
+                            else { view.checked(&p.bounds).err().unwrap_or(Fallback::Unclassified) };
+                        let reason = why(&part);
+                        if self.scratch.parts[from+1..from+run.max(1)].iter().any(|p| why(p) != reason) { Fallback::Mixed } else { reason }
+                    });
                     if run > 1 { self.draw_joined(from..from + run, ge, mem, index_size)?; } else { self.draw_piece(&part.piece, ge, mem)?; }
                     from += run.max(1);
                     continue
@@ -2448,7 +2624,7 @@ impl Visitor<'_> {
     }
 
     fn draw_whole(&mut self, whole: &Whole, ge: &GeState, mem: &mut impl PspMemory) -> Result<(), i32> {
-        if !self.draw_prepared(ge, whole)? { self.draw_rows(3, ge, mem, None, 0, Some(whole))?; }
+        if ge.vertex_format().is_through() || !self.draw_prepared(ge, whole)? { self.draw_rows(3, ge, mem, None, 0, Some(whole))?; }
         Ok(())
     }
 
@@ -2931,8 +3107,12 @@ impl Visitor<'_> {
             which: [texgen_which & 3, texgen_which >> 8 & 3], cull: if cull_enabled { 1 + cull_ccw as u32 } else { 0 } };
         if let Some(whole) = whole {
             let _in = section(Section::Describe);
-            mesh = fixed.describe(ge, f, &place, &derived.view_world, lighting, self.carried.for_mesh(self.generated_normals),
-                whole.vertices, &mut self.scratch.uniforms);
+            mesh = if through {
+                mesh_through::describe(ge, whole.vertices, [tw, th], shift, &mut self.scratch.uniforms)
+            } else {
+                fixed.describe(ge, f, &place, &derived.view_world, lighting, self.carried.for_mesh(self.generated_normals),
+                    whole.vertices, &mut self.scratch.uniforms)
+            };
             whole.name(&mut mesh);
             raster.mesh = &mesh;
         }
@@ -8049,6 +8229,85 @@ mod tests {
         let fan_ref = run_case(&mut rig, 3, 6, vtype_base | (2 << 11), Some(0x6200));
         assert_eq!(fan_non_idx, fan_ref);
         assert_eq!(fan_idx, fan_ref);
+    }
+
+    #[test]
+    fn unsure_part_splits_gpu_cpu_gpu_and_culls() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Call { mesh: bool, tris: u32 }
+        struct Ctx { rig: Rig, calls: Vec<Call> }
+        extern "C" fn rd2(u: *mut c_void, a: u32, n: u32) -> *const u8 {
+            let c = unsafe { &*(u as *const Ctx) };
+            let off = (a & 0x00ff_ffff) as usize;
+            if a >> 24 == 8 && off + n as usize <= c.rig.ram.len() { unsafe { c.rig.ram.as_ptr().add(off) } } else { core::ptr::null() }
+        }
+        extern "C" fn dr2(u: *mut c_void, _v: *const Vertex, n: u32, ix: *const u16, ix_n: u32, r: *const Raster) -> i32 {
+            let c = unsafe { &mut *(u as *mut Ctx) };
+            let r = unsafe { &*r };
+            let tris = (if ix.is_null() { n } else { ix_n }) / 3;
+            c.calls.push(Call { mesh: !r.mesh.is_null(), tris });
+            0
+        }
+        let run = |clip: u32, prim: u32, verts: &[[f32; 6]]| -> Vec<Call> {
+            let mut ctx = Ctx { rig: Rig::new(), calls: Vec::new() };
+            ctx.rig.ram.resize(0x8000, 0);
+            let mut ge = Ge::new();
+            unsafe { ge_quick(&mut ge, 3); }
+            let f24 = |v: f32| v.to_bits() >> 8;
+            let tex = 0x5000u32;
+            ctx.rig.ram[tex as usize..tex as usize + 64].fill(0xff);
+            let vaddr = 0x4000u32;
+            for (i, v) in verts.iter().enumerate() {
+                let off = vaddr as usize + i * 24;
+                let bytes: [u8; 24] = unsafe { core::mem::transmute(*v) };
+                ctx.rig.ram[off..off + 24].copy_from_slice(&bytes);
+            }
+            let mut list: Vec<u32> = vec![
+                0x9c00_0000, 0x9d08_0000 | 512, 0xd200_0003,
+                0xd400_0000, 0xd500_0000 | (271 << 10) | 479,
+                0x1500_0000, 0x1600_0000 | (271 << 10) | 479,
+                0x1c00_0000 | clip,
+                0x5000_0001,
+                0x1e00_0001, 0xa000_0000 | tex, 0xa800_0000 | ((BASE >> 8) & 0xf_0000) | 4,
+                0xb800_0202, 0xc300_0003, 0xc700_0101, 0xc900_0103, 0xcb00_0000,
+                0x4200_0000 | f24(240.0), 0x4300_0000 | f24(-136.0), 0x4400_0000 | f24(-32767.5),
+                0x4500_0000 | f24(2048.0), 0x4600_0000 | f24(2048.0), 0x4700_0000 | f24(32767.5),
+                0x4c00_0000 | (1808 * 16), 0x4d00_0000 | (1912 * 16),
+                0xd600_0000, 0xd700_ffff,
+                0x3a00_0000, // world = identity
+            ];
+            for &v in &[1.0f32,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0, 0.0,0.0,0.0] { list.push(0x3b00_0000 | f24(v)); }
+            list.push(0x3c00_0000); // view = identity
+            for &v in &[1.0f32,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0, 0.0,0.0,0.0] { list.push(0x3d00_0000 | f24(v)); }
+            list.push(0x3e00_0000); // proj: w = -z, z_clip = -z - 2
+            for &v in &[1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,-1.0,-1.0, 0.0,0.0,-2.0,0.0] { list.push(0x3f00_0000 | f24(v)); }
+            list.push(0x1200_0000 | 0x0000_019f); // transformed TEX_32F | COL_8888 | POS_32F (24B)
+            list.push(0x1000_0000 | ((BASE >> 8) & 0xf_0000));
+            list.push(0x0100_0000 | vaddr);
+            list.push(0x0400_0000 | (prim << 16) | verts.len() as u32);
+            list.push(0x0f00_0000);
+            list.push(0x0c00_0000);
+            ctx.rig.words(0x1000, &list);
+            assert_eq!(unsafe { ge_start(&mut ge, BASE + 0x1000) }, 0);
+            let rc = unsafe { ge_run(&mut ge, 0, 10000, Some(rd2), Some(dr2), (&mut ctx as *mut Ctx).cast()) };
+            assert_eq!(rc, 0);
+            ctx.calls
+        };
+        let v = |x: f32, y: f32, z: f32| [0.5f32, 0.5, f32::from_bits(0xffff_ffff), x, y, z];
+        // Triangle list (12 verts = 4 tris): safe, near-cut, safe, frustum-culled (x > w).
+        let list_verts = [
+            v(-1.0, -1.0, -10.0), v(1.0, -1.0, -10.0), v(0.0, 1.0, -10.0),   // safe -> GPU
+            v(-0.2, -0.2, -10.0), v(0.2, -0.2, -10.0), v(0.0, 0.2, -1.0),    // near-cut -> CPU
+            v(-2.0, -1.0, -10.0), v(0.0, -1.0, -10.0), v(-1.0, 1.0, -10.0),  // safe -> GPU
+            v(50.0, 0.0, -10.0), v(60.0, 0.0, -10.0), v(55.0, 10.0, -10.0),  // frustum-culled
+        ];
+        let calls = run(1, 3, &list_verts);
+        assert_eq!(calls, vec![Call { mesh: true, tris: 1 }, Call { mesh: false, tris: 1 }, Call { mesh: true, tris: 1 }]);
+
+        // Strip with clip=0 and last vertex behind camera (w = -5): tri 0 safe -> GPU, tri 1 culled by W_NONPOS.
+        let strip_verts = [v(-1.0, -1.0, -10.0), v(1.0, -1.0, -10.0), v(0.0, 1.0, -10.0), v(0.0, 0.0, 5.0)];
+        let calls_nc = run(0, 4, &strip_verts);
+        assert_eq!(calls_nc, vec![Call { mesh: true, tris: 1 }]);
     }
 }
 

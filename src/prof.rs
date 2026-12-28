@@ -32,6 +32,18 @@ pub(crate) const COUNTS: usize = 27;
 #[cfg(feature = "profile")]
 pub(crate) const KINDS: usize = 16;
 
+/// First mesh admission failure, in order within each gate. Mixed means
+/// that a single CPU call batches parts with different failures.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+#[repr(u8)]
+pub(crate) enum Fallback {
+    Unclassified, MeshesOff, TooFew, Clear, Format, Morph, Flat, RowSpill,
+    FrameFeedback, NonfiniteFog, NonfiniteTransform, NoPacking,
+    Unpacked, NumericBounds, ClipW, NearPlane, FarPlane, SideClipPlane,
+    Screen, Tall, Depth, Mixed, Count,
+}
+
 #[cfg(not(feature = "profile"))]
 mod with {
     use super::*;
@@ -40,6 +52,7 @@ mod with {
     #[inline(always)] pub(crate) fn count(_: Count, _: u32) {}
     pub(crate) struct Kind;
     #[inline(always)] pub(crate) fn kind(_: impl FnOnce() -> u32, _: u32) -> Kind { Kind }
+    #[inline(always)] pub(crate) fn fallback(_: impl FnOnce() -> Fallback) -> Kind { Kind }
 }
 
 #[cfg(feature = "profile")]
@@ -66,10 +79,12 @@ mod with {
         times: [u32; SECTIONS], counts: [u32; COUNTS],
         /// What tells a kind apart, plus one, its draws, vertices, calls of the backend and time.
         kinds: [[u32; 5]; KINDS],
+        reasons: [[u32; 3]; Fallback::Count as usize], reason: Fallback,
         places: Seen<2048>, contents: Seen<2048>, lists: Seen<4096>, words: Seen<4096>, states: Seen<512>,
     }
     static mut STATE: State = State { clock: None, now: Section::Outside, since: 0, frame: 2, times: [0; SECTIONS], counts: [0; COUNTS],
         kinds: [[0; 5]; KINDS],
+        reasons: [[0; 3]; Fallback::Count as usize], reason: Fallback::Unclassified,
         places: Seen([[0; 2]; 2048]), contents: Seen([[0; 2]; 2048]), lists: Seen([[0; 2]; 4096]), words: Seen([[0; 2]; 4096]), states: Seen([[0; 2]; 512]) };
     /// One thread runs the front end at a time.
     #[inline(always)] fn state() -> &'static mut State { unsafe { &mut *addr_of_mut!(STATE) } }
@@ -88,7 +103,12 @@ mod with {
     #[inline(always)] pub(crate) fn count(what: Count, n: u32) { let c = &mut state().counts[what as usize]; *c = c.wrapping_add(n); }
 
     /// While it lives, what `Section::Vertices` takes is a draw of this kind's.
-    pub(crate) struct Kind { slot: usize, time: u32, calls: u32 }
+    pub(crate) struct Why(Fallback);
+    impl Drop for Why { fn drop(&mut self) { state().reason = self.0; } }
+    pub(crate) fn fallback(why: impl FnOnce() -> Fallback) -> Why {
+        Why(core::mem::replace(&mut state().reason, why()))
+    }
+    pub(crate) struct Kind { slot: usize, time: u32, calls: u32, reason: Option<Fallback>, vertices: u32 }
     pub(crate) fn kind(key: impl FnOnce() -> u32, vertices: u32) -> Kind {
         let (s, key) = (state(), key().wrapping_add(1));
         let slot = s.kinds.iter().position(|k| k[0] == key || k[0] == 0).unwrap_or(KINDS - 1);
@@ -97,7 +117,9 @@ mod with {
         k[1] += 1;
         k[2] += vertices;
         change(s, s.now);
-        Kind { slot, time: s.times[Section::Vertices as usize], calls: s.counts[Count::Backend as usize] }
+        let bits = key - 1;
+        let reason = ((3..=5).contains(&(bits >> 12 & 7)) && bits & (1 << 15) == 0 && bits & (1 << 17) != 0).then_some(s.reason);
+        Kind { slot, time: s.times[Section::Vertices as usize], calls: s.counts[Count::Backend as usize], reason, vertices }
     }
     impl Drop for Kind {
         fn drop(&mut self) {
@@ -105,7 +127,14 @@ mod with {
             change(s, s.now);
             let k = &mut s.kinds[self.slot];
             k[3] = k[3].wrapping_add(s.counts[Count::Backend as usize].wrapping_sub(self.calls));
-            k[4] = k[4].wrapping_add(s.times[Section::Vertices as usize].wrapping_sub(self.time));
+            let ticks = s.times[Section::Vertices as usize].wrapping_sub(self.time);
+            k[4] = k[4].wrapping_add(ticks);
+            if let Some(reason) = self.reason {
+                let [draws, vertices, time] = &mut s.reasons[reason as usize];
+                *draws = draws.wrapping_add(1);
+                *vertices = vertices.wrapping_add(self.vertices);
+                *time = time.wrapping_add(ticks);
+            }
         }
     }
 
@@ -160,6 +189,12 @@ mod with {
         let s = state();
         for (i, n) in s.kinds.iter().flatten().enumerate() { *out.add(i) = *n; }
         s.kinds = [[0; 5]; KINDS];
+    }
+    #[no_mangle]
+    pub unsafe extern "C" fn ge_profile_fallbacks(out: *mut u32) {
+        let s = state();
+        for (i, n) in s.reasons.iter().flatten().enumerate() { *out.add(i) = *n; }
+        s.reasons = [[0; 3]; Fallback::Count as usize];
     }
 }
 pub(crate) use with::*;

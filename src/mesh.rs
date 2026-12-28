@@ -10,7 +10,7 @@
 
 use core::simd::{cmp::{SimdPartialOrd, SimdOrd}, num::{SimdInt, SimdUint, SimdFloat}, Select, f32x4, i16x4, u16x8, u8x8, Mask};
 use nativeres_core::{ge_state::GeState, vertex::{VertexFormat, VertexLayout}};
-use crate::{gelight::Lights, gesimd, Vertex, DEPTHS};
+use crate::{gelight::Lights, gesimd, prof::Fallback, Vertex, DEPTHS};
 
 /// What a backend draws a mesh from, as `GeMesh` in the C interface.
 #[repr(C)]
@@ -251,12 +251,15 @@ impl View {
         Self { seen, sizes: columns.map(|c| c.abs()), columns, scale, centre, off, near, depth, scissor, tall }
     }
     pub fn verdict(&self, b: &Bounds) -> Verdict {
+        self.checked(b).unwrap_or(Verdict::Unsure)
+    }
+    pub(crate) fn checked(&self, b: &Bounds) -> Result<Verdict, Fallback> {
         // How far the GE's arithmetic, with 16 bits, may be from this.
         let mut size = self.sizes[3];
         for k in 0..3 { size += self.sizes[k]*f32x4::splat(b.low[k].abs().max(b.high[k].abs())); }
         let [ex, ey, ez, ew] = (size*f32x4::splat(1.0/8192.0)).to_array();
         // (Numbers this large leave a float on the way.)
-        if !size.simd_lt(f32x4::splat(1e18)).all() { return Verdict::Unsure }
+        if !size.simd_lt(f32x4::splat(1e18)).all() { return Err(Fallback::NumericBounds) }
         // The box's corners four at a time, those with the least z and those
         // with the most.
         let splat = f32x4::splat;
@@ -268,17 +271,22 @@ impl View {
         });
         let [xs, ys, zs, ws] = flat;
         let mut past = 63u32;
-        let mut cut = false;
+        let (mut clip_w, mut near, mut far, mut side) = (false, false, false, false);
         for half in 0..2 {
             let (x, y, z, w) = (xs[half], ys[half], zs[half], ws[half]);
             for (plane, (over, e)) in [(x - w, ex), (-x - w, ex), (y - w, ey), (-y - w, ey), (z - w, ez), (-z - w, ez)].into_iter().enumerate() {
                 if !over.simd_gt(splat(e + ew)).all() { past &= !(1 << plane); }
-                if plane < 5 && self.seen >> plane & 1 != 0 { cut |= over.simd_gt(splat(-e - ew)).any(); }
+                if plane < 4 && self.seen >> plane & 1 != 0 { side |= over.simd_gt(splat(-e - ew)).any(); }
+                if plane == 4 && self.seen >> plane & 1 != 0 { far |= over.simd_gt(splat(-e - ew)).any(); }
             }
-            cut |= !w.simd_gt(splat(2.0*ew + 1e-12)).all() || self.near && !(z + w).simd_gt(splat(ez + ew)).all();
+            clip_w |= !w.simd_gt(splat(2.0*ew + 1e-12)).all();
+            near |= self.near && !(z + w).simd_gt(splat(ez + ew)).all();
         }
-        if past != 0 { return Verdict::Outside }
-        if cut { return Verdict::Unsure }
+        if past != 0 { return Ok(Verdict::Outside) }
+        if clip_w { return Err(Fallback::ClipW) }
+        if near { return Err(Fallback::NearPlane) }
+        if far { return Err(Fallback::FarPlane) }
+        if side { return Err(Fallback::SideClipPlane) }
         let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
         let over = ws.map(|w| splat(1.0)/w);
         for (k, (c, e)) in [(xs, ex), (ys, ey), (zs, ez)].into_iter().enumerate() {
@@ -290,13 +298,156 @@ impl View {
                 high[k] = high[k].max((at + spare).reduce_max());
             }
         }
-        if !(low[0] > 2.0 && low[1] > 2.0 && high[0] < 4093.0 && high[1] < 4093.0) || !(high[1] - low[1] < self.tall)
-            || !(low[2] > self.depth[0] && high[2] < self.depth[1]) { return Verdict::Unsure }
+        if !(low[0] > 2.0 && low[1] > 2.0 && high[0] < 4093.0 && high[1] < 4093.0) { return Err(Fallback::Screen) }
+        if !(high[1] - low[1] < self.tall) { return Err(Fallback::Tall) }
+        if !(low[2] > self.depth[0] && high[2] < self.depth[1]) { return Err(Fallback::Depth) }
         let at = [low[0] - self.off[0] - 1.0, low[1] - self.off[1] - 1.0, high[0] - self.off[0] + 1.0, high[1] - self.off[1] + 1.0];
         let [left, top, right, bottom] = self.scissor;
-        if at[0] >= right || at[1] >= bottom || at[2] <= left || at[3] <= top { return Verdict::Outside }
-        Verdict::Inside(at)
+        if at[0] >= right || at[1] >= bottom || at[2] <= left || at[3] <= top { return Ok(Verdict::Outside) }
+        Ok(Verdict::Inside(at))
     }
+    pub(crate) fn scissor(&self) -> [f32; 4] { self.scissor }
+    pub(crate) fn tall(&self) -> f32 { self.tall }
+    /// Classifies `n` untransformed, unskinned vertices for per-triangle
+    /// frustum culling and GPU admission. `at` points to vertex 0's position
+    /// field with 16 readable bytes from each position (as `Packing::ROOM`
+    /// guarantees). Returns `(all_past_mask, all_safe)`.
+    pub(crate) fn classify_vertices(&self, f: VertexFormat, at: *const u8, stride: usize, n: usize, out: &mut [CornerState]) -> (u8, bool) {
+        debug_assert!(n <= out.len() && !f.is_through() && !f.has_weights());
+        let splat = f32x4::splat;
+        let rows: [[f32; 4]; 4] = core::array::from_fn(|r| {
+            [self.columns[0].to_array()[r], self.columns[1].to_array()[r], self.columns[2].to_array()[r], self.columns[3].to_array()[r]]
+        });
+        let srows: [[f32; 4]; 4] = core::array::from_fn(|r| {
+            [self.sizes[0].to_array()[r], self.sizes[1].to_array()[r], self.sizes[2].to_array()[r], self.sizes[3].to_array()[r]]
+        });
+        let pos_kind = f.0 >> 7 & 3;
+        let scale = f.position_scale();
+        let mut all_past = 0x3fu8;
+        let mut all_safe = true;
+        let mut from = 0;
+        while from < n {
+            let count = (n - from).min(4);
+            let mut px = [0.0f32; 4];
+            let mut py = [0.0f32; 4];
+            let mut pz = [0.0f32; 4];
+            for lane in 0..4 {
+                let idx = from + lane.min(count - 1);
+                let ptr = unsafe { at.add(idx * stride) };
+                match pos_kind {
+                    3 => {
+                        let v = unsafe { ptr.cast::<f32x4>().read_unaligned() }.to_array();
+                        (px[lane], py[lane], pz[lane]) = (v[0], v[1], v[2]);
+                    }
+                    2 => {
+                        let v = unsafe { ptr.cast::<i16x4>().read_unaligned() }.to_array();
+                        (px[lane], py[lane], pz[lane]) = (f32::from(v[0]) * scale, f32::from(v[1]) * scale, f32::from(v[2]) * scale);
+                    }
+                    _ => {
+                        let q = ptr.cast::<i8>();
+                        unsafe {
+                            px[lane] = f32::from(*q) * scale;
+                            py[lane] = f32::from(*q.add(1)) * scale;
+                            pz[lane] = f32::from(*q.add(2)) * scale;
+                        }
+                    }
+                }
+            }
+            let (vx, vy, vz) = (f32x4::from_array(px), f32x4::from_array(py), f32x4::from_array(pz));
+            let (ax, ay, az) = (vx.abs(), vy.abs(), vz.abs());
+            let clip: [f32x4; 4] = core::array::from_fn(|r| {
+                let m = rows[r];
+                splat(m[0]) * vx + splat(m[1]) * vy + splat(m[2]) * vz + splat(m[3])
+            });
+            let sz: [f32x4; 4] = core::array::from_fn(|r| {
+                let s = srows[r];
+                splat(s[0]) * ax + splat(s[1]) * ay + splat(s[2]) * az + splat(s[3])
+            });
+            let err = sz.map(|s| s * splat(1.0 / 8192.0));
+            let ew = err[3];
+            let finite = sz[0].simd_lt(splat(1e18)) & sz[1].simd_lt(splat(1e18))
+                & sz[2].simd_lt(splat(1e18)) & sz[3].simd_lt(splat(1e18));
+            let mut past = [0u8; 4];
+            let mut side = Mask::<i32, 4>::splat(false);
+            let mut far = Mask::<i32, 4>::splat(false);
+            let planes = [
+                (clip[0] - clip[3], err[0]),
+                (-clip[0] - clip[3], err[0]),
+                (clip[1] - clip[3], err[1]),
+                (-clip[1] - clip[3], err[1]),
+                (clip[2] - clip[3], err[2]),
+                (-clip[2] - clip[3], err[2]),
+            ];
+            for (plane, (over, e)) in planes.into_iter().enumerate() {
+                let out_m = (finite & over.simd_gt(e + ew)).to_array();
+                let bit = 1u8 << plane;
+                for i in 0..count { if out_m[i] { past[i] |= bit; } }
+                if plane < 4 && self.seen >> plane & 1 != 0 { side |= over.simd_gt(-e - ew); }
+                if plane == 4 && self.seen >> plane & 1 != 0 { far |= over.simd_gt(-e - ew); }
+            }
+            let w_nonpos = (finite & Mask::splat(!self.near) & clip[3].simd_lt(splat(-2.0) * ew)).to_array();
+            let clip_w = !clip[3].simd_gt(splat(2.0) * ew + splat(1e-12));
+            let near_bad = if self.near { !(clip[2] + clip[3]).simd_gt(err[2] + ew) } else { Mask::splat(false) };
+            let over_w = splat(1.0) / clip[3];
+            let mut lo = [f32x4::splat(0.0); 3];
+            let mut hi = [f32x4::splat(0.0); 3];
+            for k in 0..3 {
+                let ndc = clip[k] * over_w;
+                let spare = (err[k] + ndc.abs() * ew) * over_w * splat(self.scale[k].abs() * 2.0);
+                let pos = ndc * splat(self.scale[k]) + splat(self.centre[k]);
+                lo[k] = pos - spare;
+                hi[k] = pos + spare;
+            }
+            let screen_ok = lo[0].simd_gt(splat(2.0)) & lo[1].simd_gt(splat(2.0))
+                & hi[0].simd_lt(splat(4093.0)) & hi[1].simd_lt(splat(4093.0));
+            let depth_ok = lo[2].simd_gt(splat(self.depth[0])) & hi[2].simd_lt(splat(self.depth[1]));
+            let safe = finite & !clip_w & !near_bad & !far & !side & screen_ok & depth_ok;
+            let (fin_a, cw_a, nb_a, far_a, side_a, scr_a, safe_a) = (
+                finite.to_array(), clip_w.to_array(), near_bad.to_array(),
+                far.to_array(), side.to_array(), screen_ok.to_array(), safe.to_array(),
+            );
+            let (lo0, lo1, hi0, hi1) = (lo[0].to_array(), lo[1].to_array(), hi[0].to_array(), hi[1].to_array());
+            for i in 0..count {
+                let mut flags = past[i];
+                if w_nonpos[i] { flags |= CornerState::W_NONPOS; }
+                let (reason, box_xy) = if safe_a[i] {
+                    flags |= CornerState::SAFE;
+                    (Fallback::Unclassified, [lo0[i] - self.off[0] - 1.0, lo1[i] - self.off[1] - 1.0, hi0[i] - self.off[0] + 1.0, hi1[i] - self.off[1] + 1.0])
+                } else {
+                    let r = if !fin_a[i] { Fallback::NumericBounds }
+                        else if cw_a[i] { Fallback::ClipW }
+                        else if nb_a[i] { Fallback::NearPlane }
+                        else if far_a[i] { Fallback::FarPlane }
+                        else if side_a[i] { Fallback::SideClipPlane }
+                        else if !scr_a[i] { Fallback::Screen }
+                        else { Fallback::Depth };
+                    (r, [0.0; 4])
+                };
+                out[from + i] = CornerState { flags, reason, box_xy };
+                all_past &= past[i];
+                all_safe &= safe_a[i];
+            }
+            from += 4;
+        }
+        (all_past, all_safe)
+    }
+}
+
+/// Per-vertex frustum and GPU-admission state for `View::classify_vertices`.
+#[derive(Clone, Copy)]
+pub(crate) struct CornerState {
+    /// Bits 0..6: definitely past clip plane 0..6 (with GE error margin).
+    /// Bit 6 (`W_NONPOS`): `!near` and definitely `w <= 0` (with margin).
+    /// Bit 7 (`SAFE`): safe for GPU mesh (finite, `w > 2*ew`, not near/seen-clipped, inside screen & depth).
+    pub flags: u8,
+    pub reason: Fallback,
+    /// Conservative screen box `[lo_x, lo_y, hi_x, hi_y]` shifted by `-off` and expanded by `+-1.0`.
+    pub box_xy: [f32; 4],
+}
+impl CornerState {
+    pub const NONE: Self = Self { flags: 0, reason: Fallback::Unclassified, box_xy: [0.0; 4] };
+    pub const W_NONPOS: u8 = 0x40;
+    pub const SAFE: u8 = 0x80;
 }
 
 /// How many vectors the programs without lights or a generated coordinate
@@ -398,4 +549,101 @@ pub fn corners(at: [f32; 4]) -> [Vertex; 2] {
 pub fn depths(minz: u32, maxz: u32, clip: bool) -> [f32; 2] {
     [if minz == 0 { if clip { f32::MIN } else { 0.0 } } else { minz as f32 },
      if maxz >= 65535 { if clip { f32::MAX } else { DEPTHS } } else { maxz as f32 }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_view(near: bool, depth: [f32; 2]) -> View {
+        let mut m = [0.0f32; 16];
+        m[0] = 1.0; m[5] = 1.0; m[10] = 1.0; m[15] = 1.0;
+        View::of(&m, [240.0, -136.0, -32767.5], [2048.0, 2048.0, 32767.5], [1808.0, 1912.0], near, depth, [0.0, 0.0, 480.0, 272.0], f32::MAX)
+    }
+
+    #[test]
+    fn classify_vertices_f32_i16_i8_and_edge_cases() {
+        // Projection with w = -z so z = -10 gives w = 10, z = +10 gives w = -10.
+        let m = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, -1.0, -1.0,
+            0.0, 0.0, -2.0, 0.0,
+        ];
+        let v_clip = View::of(&m, [240.0, -136.0, -32767.5], [2048.0, 2048.0, 32767.5], [1808.0, 1912.0], true, [0.0, 65536.0], [0.0, 0.0, 480.0, 272.0], f32::MAX);
+        let v_noclip = View::of(&m, [240.0, -136.0, -32767.5], [2048.0, 2048.0, 32767.5], [1808.0, 1912.0], false, [0.0, 65536.0], [0.0, 0.0, 480.0, 272.0], f32::MAX);
+
+        // f32 positions: safe, w<=0 (behind camera), near-cut (z+w <= 0), safe far inside, NaN, Inf
+        let f_pos: [[f32; 4]; 6] = [
+            [0.0, 0.0, -10.0, 0.0],
+            [0.0, 0.0, 10.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 0.0, -1000.0, 0.0],
+            [f32::NAN, 0.0, -10.0, 0.0],
+            [f32::INFINITY, 0.0, -10.0, 0.0],
+        ];
+        let mut bytes = Vec::with_capacity(f_pos.len() * 16 + 64);
+        for p in &f_pos { for c in p { bytes.extend_from_slice(&c.to_le_bytes()); } }
+        bytes.resize(bytes.len() + 64, 0);
+        let f32_fmt = VertexFormat(3 << 7);
+        let mut out = [CornerState::NONE; 6];
+        let (all_past, all_safe) = v_clip.classify_vertices(f32_fmt, bytes.as_ptr(), 16, 6, &mut out);
+        assert_eq!(all_past, 0);
+        assert!(!all_safe);
+        assert_ne!(out[0].flags & CornerState::SAFE, 0);
+        assert_eq!(out[1].flags & CornerState::SAFE, 0);
+        assert_eq!(out[1].flags & CornerState::W_NONPOS, 0);
+        assert_eq!(out[1].reason, Fallback::ClipW);
+        assert_eq!(out[2].flags & CornerState::SAFE, 0);
+        assert_eq!(out[2].reason, Fallback::NearPlane);
+        assert_ne!(out[3].flags & CornerState::SAFE, 0);
+        for idx in [4, 5] {
+            assert_eq!(out[idx].flags, 0);
+            assert_eq!(out[idx].reason, Fallback::NumericBounds);
+        }
+
+        // With near = false, behind-camera vertex gets W_NONPOS.
+        let mut out_nc = [CornerState::NONE; 6];
+        v_noclip.classify_vertices(f32_fmt, bytes.as_ptr(), 16, 6, &mut out_nc);
+        assert_ne!(out_nc[1].flags & CornerState::W_NONPOS, 0);
+        assert_eq!(out_nc[1].flags & CornerState::SAFE, 0);
+
+        // Far-plane, screen, and depth checks with identity matrix.
+        let v_far = test_view(true, [0.0, 65536.0]);
+        let v_depth = test_view(true, [20000.0, 40000.0]);
+        let edge_pos: [[f32; 4]; 4] = [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [100.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -0.9, 0.0],
+        ];
+        let mut ebytes = Vec::with_capacity(edge_pos.len() * 16 + 64);
+        for p in &edge_pos { for c in p { ebytes.extend_from_slice(&c.to_le_bytes()); } }
+        ebytes.resize(ebytes.len() + 64, 0);
+        let mut eout = [CornerState::NONE; 4];
+        v_far.classify_vertices(f32_fmt, ebytes.as_ptr(), 16, 4, &mut eout);
+        assert_ne!(eout[0].flags & CornerState::SAFE, 0);
+        assert_eq!(eout[1].reason, Fallback::FarPlane);
+        assert_eq!(eout[2].reason, Fallback::Screen);
+        let mut dout = [CornerState::NONE; 4];
+        v_depth.classify_vertices(f32_fmt, ebytes.as_ptr(), 16, 4, &mut dout);
+        assert_ne!(dout[0].flags & CornerState::SAFE, 0);
+        assert_eq!(dout[3].reason, Fallback::Depth);
+
+        // i16 and i8 formats (position scale 1/32768 and 1/128).
+        let mut i16_buf = [0u8; 8 + 64];
+        for (k, val) in [0i16, 0, -16384, 0].into_iter().enumerate() {
+            i16_buf[2*k..2*k+2].copy_from_slice(&val.to_le_bytes());
+        }
+        let mut iout = [CornerState::NONE; 1];
+        let (_, safe16) = v_far.classify_vertices(VertexFormat(2 << 7), i16_buf.as_ptr(), 8, 1, &mut iout);
+        assert!(safe16);
+        assert_ne!(iout[0].flags & CornerState::SAFE, 0);
+
+        let mut i8_buf = [0u8; 4 + 64];
+        i8_buf[2] = (-64i8) as u8;
+        let (_, safe8) = v_far.classify_vertices(VertexFormat(1 << 7), i8_buf.as_ptr(), 4, 1, &mut iout);
+        assert!(safe8);
+        assert_ne!(iout[0].flags & CornerState::SAFE, 0);
+    }
 }

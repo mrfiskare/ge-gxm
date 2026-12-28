@@ -30,7 +30,9 @@ typedef struct {
 /* Triangles whose vertices the backend's GPU moves, lights and textures
  * itself, with shaders/mesh.cg: `bytes` of them as the game has them, `stride`
  * apart, with each part at its offset (GE_NOWHERE for one the format has not).
- * `format` is the GE's VERTEX_TYPE. `lights`, `bones` and `texgen` say which
+ * `format` is the GE's VERTEX_TYPE. In through mode the position fields here
+ * are unsigned shorts (the front end checks that signed X/Y are nonnegative).
+ * `lights`, `bones` and `texgen` say which
  * variant of the program, which reads `vectors` of `uniforms`. `cull` leaves
  * out the triangles that run clockwise on the screen if 1, the others if 2. */
 #define GE_NOWHERE 0xffffffffu
@@ -287,6 +289,16 @@ void ge_profile_take(uint32_t out[GE_PROFILE]);
  * address that is no multiple of 4. The last entry takes all that find none. */
 #define GE_PROFILE_KINDS 16
 void ge_profile_kinds(uint32_t out[5 * GE_PROFILE_KINDS]);
+/* Exclusive CPU fallback reasons for transformed textured triangle draws,
+ * with the same draw, vertex and vertex-clock units as ge_profile_kinds.
+ * Rows count CPU draw calls after joining, with mixed for one call joining
+ * several reasons. This takes and resets the table. Row order is:
+ * unclassified, meshes off, too few vertices, clear, format, morph, flat,
+ * row spill, feedback, fog, transform, packing unavailable, unpacked part,
+ * numeric bounds, clip W, near plane, far plane, side clip plane, screen, tall,
+ * depth, mixed. */
+#define GE_PROFILE_FALLBACKS 22
+void ge_profile_fallbacks(uint32_t out[3 * GE_PROFILE_FALLBACKS]);
 /* Fills 32768 words with the GE's reciprocals, for a backend that divides
  * texture coordinates the way it does (ge.rs). */
 void ge_reciprocals(uint32_t *table);
