@@ -284,8 +284,7 @@ impl Textures {
             let entry = self.kept.entry(i);
             let (sources, count) = (entry.sources.0, entry.sources.1);
             let sources = &sources[..count];
-            let in_vram = sources.iter().any(|s| s.0 < 0x0800_0000);
-            let fresh = entry.seen.0 == now.0 && (!in_vram || entry.seen.1 == now.1 && !sources.iter().any(|&(at,len)| vram.newer(at,len)));
+            let fresh = entry.seen.0 == now.0 && !changed(sources, entry.seen.1, vram);
             if !fresh {
                 // Every entry with this key was read from the same places.
                 if bytes.is_none() { bytes = Some(Self::digest_of(sources, &mut self.ranges, vram, host)); }
@@ -328,8 +327,7 @@ impl Textures {
         let now = (self.kept.now, vram.written());
         let entry = *self.kept.entry(i);
         let sources = &entry.sources.0[..entry.sources.1];
-        let in_vram = sources.iter().any(|s| s.0 < 0x0800_0000);
-        if entry.seen.0 != now.0 || in_vram && (entry.seen.1 != now.1 || sources.iter().any(|&(at,len)| vram.newer(at,len))) {
+        if entry.seen.0 != now.0 || changed(sources, entry.seen.1, vram) {
             if Self::digest_of(sources, &mut self.ranges, vram, host) != Some(entry.bytes) { return false }
             self.kept.entry(i).seen = now;
         }
@@ -369,7 +367,7 @@ impl Textures {
         let mut sums = kept::EMPTY;
         prof::count(Count::Looked, 1);
         for &(address,len) in sources {
-            sums = kept::joined(sums, ranges.digest(TextureCache::place(address), len, || {
+            sums = kept::joined(sums, ranges.digest(TextureCache::place(address), len, Some(vram), || {
                 prof::count(Count::LookedBytes, len);
                 (host.read)(host.user,TextureCache::place(address),len)
             })?);
@@ -1102,6 +1100,12 @@ fn apart(ge: &GeState, &(_, buffer, row, column, w, h): &(usize,Surface,u32,u32,
         .all(|(at, pitch)| { let at = at & (vram::VRAM-1); at >= end || at + rows*pitch <= first })
 }
 
+/// Whether video memory may hold something else in these places than when
+/// `Vram::written` was `then`.
+fn changed(sources: &[(u32,u32)], then: u32, vram: &Vram) -> bool {
+    sources.iter().any(|&(at,len)| at < 0x0800_0000 && (vram.written_since(at,len,then) || vram.newer(at,len)))
+}
+
 /// Whether these vertices sample past what a buffer `held` texels wide and
 /// high has of a texture of this `size`.
 fn past_buffer<'a>(v: impl Iterator<Item=&'a Vertex> + Clone, size: (u32,u32), held: (u32,u32), wrap: u32) -> bool {
@@ -1755,8 +1759,8 @@ impl Visitor<'_> {
     fn transfer(&mut self, mode: u32, ge: &GeState) -> Result<(), i32> {
         self.textures.last = None;
         // Only what it writes changes: video memory, or else anything.
-        if physical((ge.used(0xb4) & !15) | (ge.used(0xb5) & 0xff0000) << 8) < 0x0800_0000 { self.vram.note_written(); }
-        else { self.textures.kept.changed(); self.scratch.models.changed(); self.textures.ranges.changed(); }
+        let in_vram = physical((ge.used(0xb4) & !15) | (ge.used(0xb5) & 0xff0000) << 8) < 0x0800_0000;
+        if !in_vram { self.textures.kept.changed(); self.scratch.models.changed(); self.textures.ranges.changed(); }
         let bpp = 2 << (mode & 1);
         let size = ge.used(0xee);
         let cols = (size & 1023) + 1;
@@ -1788,6 +1792,8 @@ impl Visitor<'_> {
         };
         let (src, dst) = (side(0xb2, 0xb3, 0xeb)?, side(0xb4, 0xb5, 0xec)?);
         let write = self.write.ok_or(-2)?;
+        // (Rows that overlap their source are written in blocks of 16 bytes.)
+        if in_vram { self.vram.note_written(dst.offset & !15, (rows-1)*dst.pitch + width + 32); }
         // One that starts in a plain mirror may run on into the next.
         let shuffled = |s: &Side| s.wrap && {
             let first = (s.shown & 0x60_0000) + s.offset;
@@ -2237,7 +2243,7 @@ impl Visitor<'_> {
     /// The digest of bytes in plain memory, `None` if some can't be read.
     fn digest_of(sources: &[(u32,u32)], ranges: &mut kept::Ranges, host: &Host) -> Option<kept::Digest> {
         sources.iter().try_fold(kept::EMPTY, |sums, &(at, bytes)| {
-            let one = ranges.digest(at, bytes, || (host.read)(host.user, at, bytes))?;
+            let one = ranges.digest(at, bytes, None, || (host.read)(host.user, at, bytes))?;
             Some(kept::joined(kept::digest_words(sums, &[at, bytes]), one))
         })
     }

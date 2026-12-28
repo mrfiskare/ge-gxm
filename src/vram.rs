@@ -288,8 +288,10 @@ pub(crate) struct Vram {
     /// How often the backend was asked for room: each time it may have given
     /// up the depth behind another buffer.
     reserves: u32,
-    /// Counts the times what guest memory holds here changed.
+    /// Counts the times what guest memory holds here changed, and what it was
+    /// the last time for each `Self::PIECE`.
     written: u32,
+    pieces: [u32;(VRAM/Vram::PIECE) as usize],
     /// Counts the times a buffer took blocks, from guest memory or another.
     claims: u32,
     /// What `sampled` answered, by its arguments, with the epoch and the
@@ -386,7 +388,7 @@ impl Vram {
     /// # Safety
     /// `at` is room for one. (None has anything to drop.)
     pub(crate) unsafe fn write_new(at: *mut Self) {
-        write_new!(at, Vram { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], tall: [Surface::NONE;4], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0, claims: 0, answers: [const { core::cell::Cell::new((([!0;4],0,0),None)) };16], texels: TextureCache::new() });
+        write_new!(at, Vram { sunk: [0;(VRAM/Layout::RUN) as usize], deep: [Deep::NONE;DEEP], owner: [0;BLOCKS], held: [Held::NONE;MAX], tall: [Surface::NONE;4], clock: 0, epoch: 1, translation: 0x400, reserves: 0, written: 0, pieces: [0;(VRAM/Vram::PIECE) as usize], claims: 0, answers: [const { core::cell::Cell::new((([!0;4],0,0),None)) };16], texels: TextureCache::new() });
     }
     #[cfg(test)]
     pub(crate) fn new() -> Self {
@@ -395,7 +397,24 @@ impl Vram {
     }
 
     pub(crate) fn written(&self) -> u32 { self.written }
-    pub(crate) fn note_written(&mut self) { self.written = self.written.wrapping_add(1); }
+    /// The layouts shuffle memory within pieces of this size.
+    const PIECE: u32 = 0x1_0000;
+    /// The pieces these bytes touch, from an offset into video memory and
+    /// around its end.
+    fn pieces(offset: u32, bytes: u32) -> impl Iterator<Item=usize> {
+        let first = offset/Self::PIECE;
+        let count = if bytes == 0 { 0 } else { ((offset + bytes.min(VRAM) - 1)/Self::PIECE - first + 1).min(VRAM/Self::PIECE) };
+        (first..first + count).map(|piece| (piece%(VRAM/Self::PIECE)) as usize)
+    }
+    /// Guest memory changes from this offset on.
+    pub(crate) fn note_written(&mut self, offset: u32, bytes: u32) {
+        self.written = self.written.wrapping_add(1);
+        for piece in Self::pieces(offset, bytes) { self.pieces[piece] = self.written; }
+    }
+    /// Whether it may have changed at this address since `written` was `then`.
+    pub(crate) fn written_since(&self, address: u32, bytes: u32, then: u32) -> bool {
+        then != self.written && Self::pieces(address & (VRAM-1), bytes).any(|piece| self.pieces[piece].wrapping_sub(then) as i32 > 0)
+    }
     pub(crate) fn translate(&mut self, translation: u32) -> Result<(),i32> {
         if !matches!(translation, 0 | 0x200 | 0x400 | 0x800 | 0x1000) { return Err(-1) }
         self.translation = translation;
@@ -622,9 +641,7 @@ impl Vram {
                 None => (offset%pitch/2, offset/pitch),
             }
         };
-        // The layouts shuffle memory within pieces of this size.
-        const PIECE: u32 = 0x1_0000;
-        let (first, last) = (base & !(PIECE-1), (base + pitch*height).next_multiple_of(PIECE));
+        let (first, last) = (base & !(Self::PIECE-1), (base + pitch*height).next_multiple_of(Self::PIECE));
         let all = if last > VRAM { 0..self.sunk.len() } else { (first/Layout::RUN) as usize..(last/Layout::RUN) as usize };
         const PART: usize = 16;
         let mut furthest = None;
@@ -689,7 +706,7 @@ impl Vram {
             }
             run += count;
         }
-        self.note_written();
+        self.note_written(first, last - first);
         self.lose(0, 1 << index);
         Ok(())
     }
@@ -929,6 +946,7 @@ impl Vram {
             let code = (buffers.store)(host.user, &s, top, rows, &mut pixels, &mut across);
             if code < 0 { return Err(code) }
             if pixels.is_null() || across < s.stride { return Err(-25) }
+            let written = (inside(block).0, inside(last).1);
             while block <= last {
                 if self.owner[block] != mine { block += 1; continue }
                 let (from, to) = inside(block);
@@ -952,7 +970,7 @@ impl Vram {
                 self.owner[block] &= !NEWER;
                 block += 1;
             }
-            self.note_written();
+            self.note_written(base + written.0, written.1 - written.0);
             // Still this buffer's, but no longer newer.
             self.held[index].known[0] = Known::NONE;
         }
@@ -1480,6 +1498,23 @@ mod tests {
 
     /// The steps of a glow lie beside and below one another in the same rows,
     /// each a buffer with an address of its own.
+    #[test]
+    fn what_was_written_is_known_by_its_place() {
+        let mut vram = Box::new(Vram::new());
+        let then = vram.written();
+        vram.note_written(0x1_0000, 0x1_0000);
+        assert!(vram.written_since(0x0401_0000, 1, then) && vram.written_since(0x0400_fff0, 17, then));
+        assert!(!vram.written_since(0x0400_0000, 0x1_0000, then) && !vram.written_since(0x0402_0000, 0x1000, then));
+        // In every mirror, and once around the end.
+        assert!(vram.written_since(0x0461_0000, 16, then) && vram.written_since(0x041f_fff0, 0x1_0020, then));
+        let then = vram.written();
+        assert!(!vram.written_since(0x0401_0000, 1, then));
+        vram.note_written(VRAM - 16, 32);
+        assert!(vram.written_since(0x0400_0000, 4, then) && vram.written_since(0x041f_0000, 4, then) && !vram.written_since(0x0401_0000, 4, then));
+        let then = vram.written();
+        vram.note_written(0x12345, 3*VRAM);
+        assert!((0..VRAM/Vram::PIECE).all(|piece| vram.written_since(0x0400_0000 + piece*Vram::PIECE, 1, then)));
+    }
     #[test]
     fn windows_of_a_buffer_are_drawn_into_it() {
         let mut screen = Screen::new();

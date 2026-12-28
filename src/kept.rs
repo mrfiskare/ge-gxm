@@ -8,6 +8,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use core::simd::{cmp::{SimdPartialEq, SimdPartialOrd}, simd_swizzle, u16x8, u32x4, u64x2, Select};
 use super::{free, malloc};
+use crate::vram::Vram;
 
 /// Four sums, each of which soon depends on every word before. No step loses
 /// anything, so bytes that differ in one word never have the same digest.
@@ -85,32 +86,40 @@ pub(crate) fn digest_words(sums: Digest, words: &[u32]) -> Digest {
 }
 /// A digest of several others.
 pub(crate) fn joined(sums: Digest, one: Digest) -> Digest { digest_words(sums, &one) }
-/// The digests of ranges of plain memory, for as long as it can't have changed:
+/// The digests of ranges of memory, for as long as it can't have changed:
 /// what several textures or models are read from is looked at once.
 pub(crate) struct Ranges {
-    known: [(u32, u32, u32, Digest); Self::COUNT],
+    /// Address, length, `now`, `Vram::written` and the digest, two for each
+    /// hash with the one used last in front: the levels of a texture are asked
+    /// for in turns.
+    known: [[(u32, u32, u32, u32, Digest); 2]; Self::COUNT],
     /// Counts the times memory may have changed.
     now: u32,
 }
 impl Ranges {
-    const COUNT: usize = 256;
-    pub const NONE: Self = Self { known: [(0, 0, 0, EMPTY); Self::COUNT], now: 1 };
+    const COUNT: usize = 128;
+    pub const NONE: Self = Self { known: [[(0, 0, 0, 0, EMPTY); 2]; Self::COUNT], now: 1 };
     pub fn changed(&mut self) {
         self.now = self.now.wrapping_add(1);
         // Once around, what is old would seem new.
         if self.now == 0 { *self = Self::NONE; }
     }
-    /// Of `len` bytes at `address`, which `read` finds.
-    pub fn digest(&mut self, address: u32, len: u32, read: impl FnOnce() -> *const u8) -> Option<Digest> {
+    /// Of `len` bytes at `address`, which `read` finds. Those in video memory
+    /// are only remembered with `vram`, where guest memory has them.
+    pub fn digest(&mut self, address: u32, len: u32, vram: Option<&Vram>, read: impl FnOnce() -> *const u8) -> Option<Digest> {
         let hash = (address.rotate_left(16) ^ address ^ len.rotate_left(9)).wrapping_mul(0x9e37_79b1);
-        let known = &mut self.known[(hash >> 24) as usize % Self::COUNT];
+        let known = &mut self.known[(hash >> 25) as usize % Self::COUNT];
         let plain = address & 0x3fff_ffff >= 0x0800_0000;
-        if plain && (known.0, known.1, known.2) == (address, len, self.now) { return Some(known.3) }
+        let now = self.now;
+        let holds = |known: &(u32, u32, u32, u32, Digest)| (known.0, known.1, known.2) == (address, len, now)
+            && (plain || vram.is_some_and(|vram| !vram.written_since(address, len, known.3)));
+        if holds(&known[0]) { return Some(known[0].4) }
+        known.swap(0, 1);
+        if holds(&known[0]) { return Some(known[0].4) }
         let bytes = read();
         if bytes.is_null() { return None }
         let sums = digest(EMPTY, unsafe { core::slice::from_raw_parts(bytes, len as usize) });
-        // The backend draws into video memory all the time.
-        if plain { *known = (address, len, self.now, sums); }
+        if plain || vram.is_some() { known[0] = (address, len, now, vram.map_or(0, Vram::written), sums); }
         Some(sums)
     }
 }
