@@ -283,15 +283,20 @@ static int arena_wait_fence(GeGxm *g, uint32_t fence) {
     return rc;
 }
 
-/* Waits until at most this many of the ended scenes are still drawing. */
-static int wait_earlier(GeGxm *g, unsigned drawing) {
+/* Waits until at most this many of the ended scenes are still drawing. The time
+ * goes to `why` as well. */
+static int wait_earlier(GeGxm *g, unsigned drawing, uint32_t *why) {
     if (g->seg_count <= drawing) return 0;
     uint32_t seq = g->segments[g->seg_count-1-drawing].seq;
     if (fence_done(*g->completion, seq)) return arena_wait_fence(g, seq);
     uint32_t from = g->clock ? g->clock() : 0;
     int rc = arena_wait_fence(g, seq);
     ++g->work.waits;
-    if (g->clock) g->work.wait_us += g->clock() - from;
+    if (g->clock) {
+        uint32_t took = g->clock() - from;
+        g->work.wait_us += took;
+        *why += took;
+    }
     return rc;
 }
 
@@ -365,7 +370,7 @@ static inline int arena_alloc(GeGxm *g, uint32_t size, uint32_t align, uint32_t 
             }
         }
         if (g->seg_count == 0) return 1;
-        int rc = arena_wait_fence(g, g->segments[0].seq);
+        int rc = wait_earlier(g, g->seg_count - 1, &g->work.arena_us);
         if (rc) return rc;
     }
 }
@@ -858,7 +863,7 @@ static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     if (frc) return frc;
     /* Some earlier scenes may still be drawing while this one is recorded, so
      * that the GPU always has the next one (ge_gxm_set_ahead). */
-    int wr = wait_earlier(g, g->ahead - 1);
+    int wr = wait_earlier(g, g->ahead - 1, &g->work.ahead_us);
     if (wr) return wr;
     g->open = 0;
     uint32_t seq = ++g->sequence;
@@ -2085,7 +2090,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         int rc = 0;
         while (!rc && g->seg_count && (uniform + g->ring.before_uniforms > g->ring.most_uniforms
             || draws + g->ring.before_draws > g->ring.most_draws))
-            rc = wait_earlier(g, g->seg_count - 1);
+            rc = wait_earlier(g, g->seg_count - 1, &g->work.rings_us);
         if (!rc && (uniform > g->ring.most_uniforms || draws > g->ring.most_draws)) rc = begin(g, &r->target);
         if (rc) return rc;
     }

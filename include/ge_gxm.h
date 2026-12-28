@@ -132,6 +132,10 @@ typedef struct {
     /* Those of `meshes` that lay in the GPU's memory already, and the bytes of
      * vertices and indices put there to stay; vertex_bytes is without them. */
     uint32_t meshes_held, mesh_bytes;
+    /* Of wait_us: because the GPU was further behind than ge_gxm_set_ahead
+     * allows, because GXM's rings were full, and because the arena was. The
+     * rest was for a buffer's pixels or memory, or a texture's place. */
+    uint32_t ahead_us, rings_us, arena_us;
 } GeGxmWork;
 /* (Complete once the frame has ended.) */
 void ge_gxm_work(const GeGxm *, GeGxmWork *);
