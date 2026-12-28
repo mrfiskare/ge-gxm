@@ -2676,8 +2676,7 @@ impl Visitor<'_> {
         prof::registers(ge);
         if !seen { return Ok(true) }
         let describing = section(Section::Describe);
-        let place = gesimd::Place::of(&derived.combined, one.fixed.scale, one.fixed.centre, one.fixed.off);
-        let mut mesh = one.fixed.describe(ge, f, &place, &derived.view_world, lights, self.carried.for_mesh(self.generated_normals),
+        let mut mesh = one.fixed.describe(ge, f, derived, [0.0; 2], lights, self.carried.for_mesh(self.generated_normals),
             whole.vertices, &mut self.scratch.uniforms);
         whole.name(&mut mesh);
         drop(describing);
@@ -3102,7 +3101,7 @@ impl Visitor<'_> {
         // The source's alpha, and what it leaves, of what is there.
         let normal_blend = blend && blend_mode == 0x32;
         let mut mesh;
-        let fixed = prepared::Fixed { scale: vp_scale, centre: vp_center, off: vp_off, uv_scale, uv_off, material: mat_color,
+        let fixed = prepared::Fixed {
             fog: fog.then_some((fog_end, fog_slope)), lit: lit_enabled, texgen, source: texgen_src, projective,
             which: [texgen_which & 3, texgen_which >> 8 & 3], cull: if cull_enabled { 1 + cull_ccw as u32 } else { 0 } };
         if let Some(whole) = whole {
@@ -3110,7 +3109,7 @@ impl Visitor<'_> {
             mesh = if through {
                 mesh_through::describe(ge, whole.vertices, [tw, th], shift, &mut self.scratch.uniforms)
             } else {
-                fixed.describe(ge, f, &place, &derived.view_world, lighting, self.carried.for_mesh(self.generated_normals),
+                fixed.describe(ge, f, derived, shift, lighting, self.carried.for_mesh(self.generated_normals),
                     whole.vertices, &mut self.scratch.uniforms)
             };
             whole.name(&mut mesh);

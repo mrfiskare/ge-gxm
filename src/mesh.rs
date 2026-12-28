@@ -226,6 +226,11 @@ pub enum Verdict {
 /// Where a draw's positions fall.
 pub struct View {
     columns: [f32x4; 4], sizes: [f32x4; 4],
+    /// How far past the four planes at the sides a place is, by columns, and
+    /// then past the far and the near one, and behind w = 0.
+    planes: [[f32x4; 4]; 2],
+    /// Which of these cut: all bits or none.
+    cuts: [Mask<i32, 4>; 2],
     scale: [f32; 3], centre: [f32; 3], off: [f32; 2],
     near: bool, depth: [f32; 2], scissor: [f32; 4],
     /// The planes (`Corner::outside`) with pixels of the draw past them: the
@@ -248,7 +253,10 @@ impl View {
         });
         // Nothing hides what is past the far plane.
         let seen = seen | 16;
-        Self { seen, sizes: columns.map(|c| c.abs()), columns, scale, centre, off, near, depth, scissor, tall }
+        let planes = [columns.map(|c| { let [x, y, _, w] = c.to_array(); f32x4::from_array([x - w, -x - w, y - w, -y - w]) }),
+            columns.map(|c| { let [_, _, z, w] = c.to_array(); f32x4::from_array([z - w, -z - w, -w, 0.0]) })];
+        let cuts = [Mask::from_array([0, 1, 2, 3].map(|plane| seen >> plane & 1 != 0)), Mask::from_array([true, near, true, false])];
+        Self { seen, sizes: columns.map(|c| c.abs()), columns, planes, cuts, scale, centre, off, near, depth, scissor, tall }
     }
     pub fn verdict(&self, b: &Bounds) -> Verdict {
         self.checked(b).unwrap_or(Verdict::Unsure)
@@ -260,9 +268,25 @@ impl View {
         let [ex, ey, ez, ew] = (size*f32x4::splat(1.0/8192.0)).to_array();
         // (Numbers this large leave a float on the way.)
         if !size.simd_lt(f32x4::splat(1e18)).all() { return Err(Fallback::NumericBounds) }
+        // The furthest and the least far past each plane that a corner is.
+        let splat = f32x4::splat;
+        let middle: [f32; 3] = core::array::from_fn(|k| (b.low[k] + b.high[k])*0.5);
+        let half: [f32; 3] = core::array::from_fn(|k| (b.high[k] - b.low[k])*0.5);
+        let past = self.planes.map(|p| {
+            let at = p[0]*splat(middle[0]) + p[1]*splat(middle[1]) + p[2]*splat(middle[2]) + p[3];
+            let around = p[0].abs()*splat(half[0]) + p[1].abs()*splat(half[1]) + p[2].abs()*splat(half[2]);
+            [at - around, at + around]
+        });
+        let sides = f32x4::from_array([ex + ew, ex + ew, ey + ew, ey + ew]);
+        let ends = f32x4::from_array([ez + ew, ez + ew, 2.0*ew + 1e-12, f32::MAX]);
+        if (past[0][0].simd_gt(sides) | past[1][0].simd_gt(ends) & Mask::from_array([true, true, false, false])).any() { return Ok(Verdict::Outside) }
+        let cut = [!past[0][1].simd_lt(-sides) & self.cuts[0], !past[1][1].simd_lt(-ends) & self.cuts[1]];
+        if (cut[0] | cut[1]).any() {
+            let [far, near, w, _] = cut[1].to_array();
+            return Err(if w { Fallback::ClipW } else if near { Fallback::NearPlane } else if far { Fallback::FarPlane } else { Fallback::SideClipPlane })
+        }
         // The box's corners four at a time, those with the least z and those
         // with the most.
-        let splat = f32x4::splat;
         let flat: [[f32x4; 2]; 4] = core::array::from_fn(|row| {
             let at = |k: usize| self.columns[k].to_array()[row];
             let (x, y, z) = ([at(0)*b.low[0], at(0)*b.high[0]], [at(1)*b.low[1], at(1)*b.high[1]], [at(2)*b.low[2], at(2)*b.high[2]]);
@@ -270,23 +294,6 @@ impl View {
             [face + splat(z[0]), face + splat(z[1])]
         });
         let [xs, ys, zs, ws] = flat;
-        let mut past = 63u32;
-        let (mut clip_w, mut near, mut far, mut side) = (false, false, false, false);
-        for half in 0..2 {
-            let (x, y, z, w) = (xs[half], ys[half], zs[half], ws[half]);
-            for (plane, (over, e)) in [(x - w, ex), (-x - w, ex), (y - w, ey), (-y - w, ey), (z - w, ez), (-z - w, ez)].into_iter().enumerate() {
-                if !over.simd_gt(splat(e + ew)).all() { past &= !(1 << plane); }
-                if plane < 4 && self.seen >> plane & 1 != 0 { side |= over.simd_gt(splat(-e - ew)).any(); }
-                if plane == 4 && self.seen >> plane & 1 != 0 { far |= over.simd_gt(splat(-e - ew)).any(); }
-            }
-            clip_w |= !w.simd_gt(splat(2.0*ew + 1e-12)).all();
-            near |= self.near && !(z + w).simd_gt(splat(ez + ew)).all();
-        }
-        if past != 0 { return Ok(Verdict::Outside) }
-        if clip_w { return Err(Fallback::ClipW) }
-        if near { return Err(Fallback::NearPlane) }
-        if far { return Err(Fallback::FarPlane) }
-        if side { return Err(Fallback::SideClipPlane) }
         let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
         let over = ws.map(|w| splat(1.0)/w);
         for (k, (c, e)) in [(xs, ex), (ys, ey), (zs, ez)].into_iter().enumerate() {
@@ -645,5 +652,48 @@ mod tests {
         let (_, safe8) = v_far.classify_vertices(VertexFormat(1 << 7), i8_buf.as_ptr(), 4, 1, &mut iout);
         assert!(safe8);
         assert_ne!(iout[0].flags & CornerState::SAFE, 0);
+    }
+
+    #[test]
+    fn a_verdict_holds_for_every_corner() {
+        let mut seed = 1u32;
+        let mut random = |most: f32| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; (seed as f32/u32::MAX as f32*2.0 - 1.0)*most };
+        let (mut inside, mut outside, mut unsure) = (0, 0, 0);
+        for _ in 0..200_000 {
+            let mut m = [0.0f32; 16];
+            for (i, m) in m.iter_mut().enumerate() { *m = random(if i >= 12 { 6.0 } else { 1.0 }); }
+            m[15] += 5.0;
+            let near = random(1.0) > 0.0;
+            let view = View::of(&m, [240.0, -136.0, -32767.5], [2048.0, 2048.0, 32767.5], [1808.0, 1912.0], near, depths(0, 65535, true), [0.0, 0.0, 480.0, 272.0], f32::MAX);
+            let low = [0; 3].map(|_| random(4.0));
+            let b = Bounds { low, high: low.map(|v| v + random(1.0).abs()) };
+            let corners: [[f64; 4]; 8] = core::array::from_fn(|i| {
+                let v = [0, 1, 2].map(|k| f64::from(if i >> k & 1 != 0 { b.high[k] } else { b.low[k] }));
+                core::array::from_fn(|r| f64::from(m[r])*v[0] + f64::from(m[4 + r])*v[1] + f64::from(m[8 + r])*v[2] + f64::from(m[12 + r]))
+            });
+            let past = |plane: usize, [x, y, z, w]: [f64; 4]| [x, -x, y, -y, z, -z][plane] > w;
+            match view.checked(&b) {
+                Ok(Verdict::Outside) => {
+                    outside += 1;
+                    let missed = |c: &[f64; 4]| { let at = [240.0*c[0]/c[3] + 240.0, 136.0 - 136.0*c[1]/c[3]]; c[3] > 0.0 && (at[0] <= 0.0 || at[0] >= 480.0 || at[1] <= 0.0 || at[1] >= 272.0) };
+                    assert!((0..6).any(|plane| corners.iter().all(|&c| past(plane, c))) || corners.iter().all(missed), "{corners:?}");
+                }
+                Ok(Verdict::Inside(at)) => {
+                    inside += 1;
+                    for c in corners {
+                        assert!(c[3] > 0.0 && !past(4, c) && !(near && past(5, c)), "{c:?}");
+                        let (x, y) = (240.0*c[0]/c[3] + 240.0, 136.0 - 136.0*c[1]/c[3]);
+                        assert!(x > f64::from(at[0]) && x < f64::from(at[2]) && y > f64::from(at[1]) && y < f64::from(at[3]), "{x} {y} {at:?}");
+                    }
+                }
+                _ => {
+                    unsure += 1;
+                    // Not where all of it is plainly in sight.
+                    let plainly = corners.iter().all(|c| c[3] > 0.1 && c[..3].iter().all(|v| v.abs() < c[3]*0.99));
+                    assert!(!plainly, "{corners:?}");
+                }
+            }
+        }
+        assert!(inside > 2_000 && outside > 20_000 && unsure > 2_000, "{inside} {outside} {unsure}");
     }
 }

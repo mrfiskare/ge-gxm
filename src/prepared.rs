@@ -5,26 +5,31 @@
 //! and what it reaches is each draw's own.
 // SPDX-License-Identifier: GPL-3.0-or-later
 use core::simd::{num::SimdUint, u32x4};
-use nativeres_core::{ge_state::GeState, vertex::VertexFormat};
-use crate::{gelight::Lights, gesimd, kept::Digest, malloc, free, mesh, Raster, Surface, tally::Tally};
+use nativeres_core::{ge_state::{float24, GeState}, vertex::VertexFormat};
+use crate::{gelight::Lights, Derived, gesimd, kept::Digest, malloc, free, mesh, Raster, Surface, UsedBits, tally::Tally};
 
 /// What the registers say of a mesh's uniforms.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Fixed {
-    pub scale: [f32; 3], pub centre: [f32; 3], pub off: [f32; 2],
-    pub uv_scale: [f32; 2], pub uv_off: [f32; 2], pub material: u32,
     /// The fog's end and slope.
     pub fog: Option<(f32, f32)>,
     pub lit: bool, pub texgen: u32, pub source: u32, pub projective: bool, pub which: [u32; 2], pub cull: u32,
 }
 impl Fixed {
+    /// `shift`: what is taken off x and y beside the screen's offset, in pixels.
     /// `carried`: the coordinates and the normal of a format without, and what
     /// a normal of zeros counts as.
-    pub fn describe(&self, ge: &GeState, f: VertexFormat, place: &gesimd::Place, view_world: &[f32; 16], lights: Option<&Lights>,
+    pub fn describe(&self, ge: &GeState, f: VertexFormat, derived: &Derived, shift: [f32; 2], lights: Option<&Lights>,
         carried: ([f32; 2], [f32; 3], f32), vertices: &[u8], out: &mut mesh::Uniforms) -> mesh::Mesh {
+        // What games change from one draw to the next as a matter of course, and
+        // nothing else depends on.
+        let three = |first: u8| [0, 1, 2].map(|i| float24(ge.used(first + i)));
+        let two = |first: u8| [0, 1].map(|i| float24(ge.used(first + i)));
+        let off = [ge.used(0x4c) as f32 + shift[0]*16.0, ge.used(0x4d) as f32 - shift[1]*16.0];
+        let place = &gesimd::Place::of(&derived.combined, three(0x42), three(0x45), off);
         mesh::Mesh { vertices: vertices.as_ptr(), bytes: vertices.len() as u32, ..mesh::describe(ge, f, ge.vertex_layout(), &mesh::Setup {
-            place, uv_scale: self.uv_scale, uv_off: self.uv_off, material: self.material,
-            fog: self.fog.map(|(end, slope)| (view_world, end, slope)), lights, lit: self.lit,
+            place, uv_scale: two(0x48), uv_off: two(0x4a), material: ge.material_color(),
+            fog: self.fog.map(|(end, slope)| (&derived.view_world, end, slope)), lights, lit: self.lit,
             texgen: self.texgen, source: self.source, projective: self.projective, which: self.which,
             texcoord: carried.0, normal: carried.1, zero_normal: carried.2, cull: self.cull }, out) }
     }
@@ -86,7 +91,7 @@ impl Key {
     fn places(&self) -> usize { (self.sum >> 16) as usize % (COUNT/WAYS)*WAYS }
 }
 
-const COUNT: usize = 128;
+const COUNT: usize = 256;
 /// How many places each may be at.
 const WAYS: usize = 4;
 /// None until there is one to keep, or without the memory.
@@ -96,24 +101,32 @@ pub(crate) struct Store { all: *mut Prepared, keys: [Key; COUNT],
     /// Whether the next one to be kept is there already, and to be compared.
     pub checking: bool }
 /// The registers a draw may ask for: not where its vertices are, nor what a
-/// matrix's or a palette's loading leaves behind.
-const ASKED: [core::ops::Range<usize>; 7] = [0x12..0x13, 0x15..0x2a, 0x2c..0x3a, 0x42..0xb0, 0xb8..0xc4, 0xc5..0xcb, 0xcd..0xea];
-/// From the first of them on, four at a time.
-const FIRST: usize = ASKED[0].start;
-const ASKED_BLOCKS: usize = (ASKED[6].end - FIRST).div_ceil(4);
+/// matrix's or a palette's loading leaves behind, nor the viewport, the
+/// material and the lights, which only its uniforms have: these are described
+/// for each draw.
+const ASKED: [core::ops::Range<usize>; 8] = [0x12..0x13, 0x15..0x2a, 0x2c..0x3a, 0x4e..0x54, 0x9b..0xb0, 0xb8..0xc4, 0xc5..0xcb, 0xcd..0xea];
+/// They are looked at four at a time, in two runs with none of the lights
+/// between them.
+const RUNS: [core::ops::Range<usize>; 2] = [0x12..0x56, 0x9a..0xea];
+const ASKED_BLOCKS: usize = (RUNS[0].end - RUNS[0].start)/4 + (RUNS[1].end - RUNS[1].start)/4;
 static WHICH: [u32x4; ASKED_BLOCKS] = {
     let mut which = [[0; 4]; ASKED_BLOCKS];
     let mut i = 0;
     while i < ASKED.len() {
-        let mut at = ASKED[i].start - FIRST;
-        while at < ASKED[i].end - FIRST { which[at/4][at%4] = !0; at += 1; }
+        let mut at = ASKED[i].start;
+        while at < ASKED[i].end {
+            let word = if at < RUNS[0].end { at - RUNS[0].start } else { at - RUNS[1].start + RUNS[0].end - RUNS[0].start };
+            which[word/4][word%4] = !0;
+            at += 1;
+        }
         i += 1;
     }
     unsafe { core::mem::transmute(which) }
 };
 #[inline(always)]
 fn asked(ge: &GeState) -> impl Iterator<Item = u32x4> + '_ {
-    ge.registers()[FIRST..][..4*ASKED_BLOCKS].as_chunks::<4>().0.iter().zip(&WHICH).map(|(&four, &which)| u32x4::from_array(four) & which)
+    let [first, second] = RUNS.map(|run| ge.registers()[run].as_chunks::<4>().0);
+    first.iter().chain(second).zip(&WHICH).map(|(&four, &which)| u32x4::from_array(four) & which)
 }
 impl Store {
     pub const fn new() -> Self { Self { all: core::ptr::null_mut(), keys: [Key::NONE; COUNT], used: [0; COUNT], now: 0, tally: Tally::NONE, checking: false } }
@@ -184,8 +197,7 @@ mod tests {
         ge
     }
     fn keep(store: &mut Store, key: Key, ge: &GeState, cull: u32) {
-        let fixed = Fixed { scale: [1.0; 3], centre: [0.0; 3], off: [0.0; 2], uv_scale: [1.0; 2], uv_off: [0.0; 2], material: 0, fog: None,
-            lit: false, texgen: 0, source: 0, projective: false, which: [0; 2], cull };
+        let fixed = Fixed { fog: None, lit: false, texgen: 0, source: 0, projective: false, which: [0; 2], cull };
         let want = Surface { stride: 512, height: 272, ..Surface::NONE };
         store.keep(Prepared::new(key, ge, want, false, fixed, None, None, &Raster::load(&want, core::ptr::null(), 272)));
     }
@@ -199,7 +211,7 @@ mod tests {
         for register in 0..0xf0usize {
             let mut other = state(&[]);
             // (Setting one of these is all they do.)
-            if register == 0x12 || ASKED[1..].iter().any(|range| range.contains(&register)) || (0x01..0x04).contains(&register) {
+            if register == 0x12 || ASKED[1..].iter().any(|range| range.contains(&register)) || [0x01..0x04, 0x42..0x4e, 0x54..0x59, 0x5b..0x9b].iter().any(|range| range.contains(&register)) {
                 other.set_register(Command((register as u32) << 24 | (ge.registers()[register] ^ 0x10)));
             } else { continue }
             let counts = ASKED.iter().any(|range| range.contains(&register));
