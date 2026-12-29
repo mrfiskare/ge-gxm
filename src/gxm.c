@@ -1346,20 +1346,6 @@ int ge_gxm_depth(GeGxm *g, uint32_t address, uint32_t stride, const uint32_t **v
     return end_copy(g, w, h, rc);
 }
 
-/* Gives up the quick programs once there is room for no more. A game goes
- * through more of them than one frame has, and draws that found no room would
- * have the longer program from then on. Between frames: nothing refers to them
- * once the GPU is done. */
-static int quick_forget(GeGxm *g) {
-    int rc = end(g);
-    if (rc) return rc;
-    for (unsigned i = 0; i < g->quick_count; ++i) {
-        if (g->fs[QUICK + i]) sceGxmShaderPatcherReleaseFragmentProgram(g->patch, g->fs[QUICK + i]);
-        g->fs[QUICK + i] = NULL;
-    }
-    g->quick_count = 0;
-    return 0;
-}
 int ge_gxm_begin(GeGxm *g, unsigned s) {
     if (!g || (s != 1 && s != 2)) return -1;
     int rc = 0;
@@ -1377,7 +1363,6 @@ int ge_gxm_begin(GeGxm *g, unsigned s) {
         if (g->open) rc = end(g);
         if (g->completion) arena_release(g, *g->completion);
     }
-    if (!rc && g->quick_count == QUICK_COUNT) rc = quick_forget(g);
     g->scale = g->surfaces.scale = s;
     if (g->kept.room) ge_room_frame(g->kept.room);
     if (g->meshes.room) ge_room_frame(g->meshes.room);
@@ -2071,6 +2056,20 @@ static int recast(GeGxm *g, const GeVertex *vertices, uint32_t count, const GeRa
     return sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g->arena, count);
 }
 
+/* Gives up the quick programs once there is room for no more. A game goes
+ * through more of them than one frame has, and draws that found no room would
+ * have the longer program from then on. Nothing refers to them once the GPU is
+ * done, for which this waits. */
+static int quick_forget(GeGxm *g) {
+    int rc = end(g);
+    if (rc) return rc;
+    for (unsigned i = 0; i < g->quick_count; ++i) {
+        if (g->fs[QUICK + i]) sceGxmShaderPatcherReleaseFragmentProgram(g->patch, g->fs[QUICK + i]);
+        g->fs[QUICK + i] = NULL;
+    }
+    g->quick_count = 0;
+    return 0;
+}
 static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
     Submission *s = p;
     GeGxm *g = s->g;
@@ -2105,6 +2104,11 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
          * a draw reads of the buffer it draws into. */
         if (!g->quick || r->shader != 3 || !index_count || !(indices || held_mesh) || (r->source.address && same_buffer(&r->source, &r->target))) return -5;
         int rc = mesh_program(g, mesh, &mesh_vs);
+        if (rc) return rc;
+    }
+    /* This draw may need a new one. */
+    if (g->quick_count == QUICK_COUNT) {
+        int rc = quick_forget(g);
         if (rc) return rc;
     }
     covered(vertices, count, r, g->covers);
