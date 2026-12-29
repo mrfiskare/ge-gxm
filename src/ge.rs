@@ -1089,9 +1089,14 @@ fn frame_texture(ge: &GeState, vram: &Vram) -> Option<(usize,Surface,u32,u32,u32
 
 /// Whether a draw surely reads nothing but the buffer `frame_texture` found
 /// for its texture, wherever its coordinates are, and changes none of it.
-fn apart(ge: &GeState, &(_, buffer, row, column, w, h): &(usize,Surface,u32,u32,u32,u32)) -> bool {
+fn apart(ge: &GeState, found: &(usize,Surface,u32,u32,u32,u32)) -> bool {
+    let &(_, _, _, _, w, h) = found;
     let size = ge.used(0xb8);
-    if (w,h) != (1<<(size&15).min(9), 1<<(size>>8).min(9)) { return false }
+    (w,h) == (1<<(size&15).min(9), 1<<(size>>8).min(9)) && elsewhere(ge, found)
+}
+/// Whether a draw changes nothing of the part of a buffer `frame_texture`
+/// found.
+fn elsewhere(ge: &GeState, &(_, buffer, row, column, w, h): &(usize,Surface,u32,u32,u32,u32)) -> bool {
     let bytes = |format: u32| if format == 3 { 4 } else { 2 };
     let (bpp, pitch) = (bytes(buffer.format), buffer.stride*bytes(buffer.format));
     let first = (buffer.address & (vram::VRAM-1)) + row*pitch + column*bpp;
@@ -2056,7 +2061,7 @@ impl Visitor<'_> {
         // only.
         let sampled = ge.is_texture_enabled().then(|| frame_texture(ge, self.vram)).flatten();
         use prof::Fallback;
-        let alone = if sampled.is_some_and(|found| !apart(ge, &found)) { Some(Fallback::FrameFeedback) }
+        let alone = if sampled.is_some_and(|found| !apart(ge, &found) && !(elsewhere(ge, &found) && self.stays_within(count, ge, (found.4, found.5)))) { Some(Fallback::FrameFeedback) }
             else if ge.used(0x1f) != 0 && !(float24(0xcd).is_finite() && float24(0xce).is_finite()) { Some(Fallback::NonfiniteFog) }
             else if self.within.is_some_and(|(_,column,_)| u32::from(right).min(ge.used(0x16) & 1023) + column >= ge.framebuffer_stride()) { Some(Fallback::RowSpill) }
             else if !f.is_through() && (self.derived.unpacked.is_none() || gesimd::Viewport::of(scale, centre).is_none()) { Some(Fallback::NonfiniteTransform) }
@@ -2138,6 +2143,29 @@ impl Visitor<'_> {
             sums = kept::digest_words(sums, &how[..2*some.len()]);
         }
         bytes(at, end, sums)
+    }
+    /// Whether PRIMs on the screen, their coordinates texels in 16 bits, sample
+    /// nothing past the first `held` texels across and down that a buffer has
+    /// of it: a texture is often declared larger than the buffer it is.
+    fn stays_within(&self, count: usize, ge: &GeState, held: (u32, u32)) -> bool {
+        let (f, layout) = (ge.vertex_format(), ge.vertex_layout());
+        if !f.is_through() || f.0 & 3 != 2 || index_bytes(f) != 0 || f.morph_count() != 1 { return false }
+        let Some(at) = layout.texcoord_offset else { return false };
+        let (stride, at) = (layout.size as usize, at as usize);
+        let size = ge.used(0xb8);
+        // (Clamped or repeated, one that is whole in a direction has it all.)
+        let most = |held: u32, size: u32| if held < 1 << (size & 15) { held } else { u32::MAX };
+        let held = (most(held.0, size), most(held.1, size >> 8));
+        self.scratch.pieces[..count].iter().all(|piece| {
+            let p = self.look(physical(piece.vertices), piece.count*layout.size);
+            if p.is_null() { return false }
+            let vertices = unsafe { slice::from_raw_parts(p, piece.count as usize*stride) };
+            let most = vertices.chunks_exact(stride).fold([0; 2], |most: [u16; 2], v| {
+                let of = |k: usize| u16::from_le_bytes([v[at + k], v[at + k + 1]]);
+                [most[0].max(of(0)), most[1].max(of(2))]
+            });
+            u32::from(most[0]) <= held.0 && u32::from(most[1]) <= held.1
+        })
     }
     /// Reads the PRIMs from one triangle up to another and draws them. `known`
     /// is what they are all together, and `key` its name and whether that says
@@ -6013,6 +6041,53 @@ mod tests {
             for (a, b) in one.iter().flatten().flatten().zip(named.iter().flatten().flatten()) { assert!((a - b).abs() <= 1.0/16.0, "{a} {b}"); }
             // A batch takes 192, and the next starts with two of them again.
             assert!(once <= 2*(squares as usize+1) + 2*(squares as usize/95 + 1), "{once}");
+        }
+    }
+    /// A texture declared larger than the drawn buffer it is: triangles on the
+    /// screen go to the backend as they are if they sample only what the
+    /// buffer holds.
+    #[test]
+    fn a_mesh_samples_a_buffer_smaller_than_its_texture() {
+        type Seen = (Rig, Vec<(u32, bool)>);
+        extern "C" fn capture(p: *mut c_void, _: *const Vertex, _: u32, _: *const u16, _: u32, r: *const Raster) -> i32 {
+            let r = unsafe { &*r };
+            if r.clear == 0 { unsafe { (*p.cast::<Seen>()).1.push((r.source.address, !r.mesh.is_null())); } }
+            0
+        }
+        extern "C" fn reserve(_: *mut c_void, _: *const Surface) -> i32 { 0 }
+        extern "C" fn store(_: *mut c_void, _: *const Surface, _: u32, _: u32, _: *mut *const u32, _: *mut u32) -> i32 { 0 }
+        extern "C" fn forget(_: *mut c_void, _: *const Surface) {}
+        extern "C" fn memory(p: *mut c_void, address: u32, n: u32) -> *const u8 {
+            if (0x0400_0000..0x0420_0000).contains(&address) {
+                static ZERO: [u8; 65536] = [0; 65536];
+                return if n as usize <= ZERO.len() { ZERO.as_ptr() } else { core::ptr::null() };
+            }
+            write(unsafe { &raw mut (*p.cast::<Seen>()).0 }.cast(), address, n)
+        }
+        const BUFFERS: Buffers = Buffers { reserve, store, forget, depth: None, texture: None, aside: None, forget_depth: None, recasts: 0, mesh_held: None, mesh_keep: None };
+        // The buffer has 32 rows, its texture 64. The last reads one more.
+        for (u, v, mesh) in [(64u32, 32u32, true), (64, 33, false), (65, 32, true), (0x8000, 32, true)] {
+            let mut rig = Rig::new();
+            rig.words(0, &[
+                0x1008_0000, 0x1200_0000 | 0x80_0100, 0xd300_0101,
+                0x9c00_0000, 0x9d00_0040, 0xd200_0003, 0x1600_0000 | 31<<10 | 63, 0xd500_0000 | 31<<10 | 63,
+                0x0100_1000, 0x0406_0002, 0xd300_0000,
+                0x9c08_0000, 0x9d00_0040, 0x1600_0000 | 63<<10 | 63, 0xd500_0000 | 63<<10 | 63,
+                0x1200_0000 | 0x80_0102, 0x1e00_0001, 0xa000_0000, 0xa804_0040, 0xb800_0606, 0xc300_0003,
+                0xc600_0101, 0xc700_0101, 0xc900_0003, 0x5500_0000 | 0xff_ffff, 0x5800_00ff,
+                0x0100_1020, 0x0403_0003, 0x0f00_0000, 0x0c00_0000,
+            ]);
+            rig.words(0x1000, &[0, 64<<16, 32]);
+            // (Five halves each: u, v, x, y, z.)
+            let corners = [[0, 0, 0, 0, 0], [u, 0, 64, 0, 0], [0, v, 0, 64, 0]].concat();
+            rig.words(0x1020, &corners.chunks(2).map(|c| c[0] | c.get(1).unwrap_or(&0) << 16).collect::<Vec<u32>>());
+            let mut seen: Seen = (rig, Vec::new());
+            let mut ge = Ge::new();
+            unsafe { ge_quick(&mut ge, 3); }
+            assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+            assert_eq!(unsafe { ge_run_buffers(&mut ge, 0, 1000, Some(memory), None, &BUFFERS, Some(capture), (&raw mut seen).cast()) }, 0);
+            let sampled: Vec<bool> = seen.1.iter().filter(|&&(source, mesh)| source == 0x0400_0000 || mesh).map(|&(_, mesh)| mesh).collect();
+            assert_eq!(sampled, if mesh { vec![true] } else { vec![] }, "{u} {v} {:x?}", seen.1);
         }
     }
     /// Models that a game copies one after another to the same place in video
