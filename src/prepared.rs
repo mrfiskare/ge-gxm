@@ -199,7 +199,7 @@ mod tests {
     fn keep(store: &mut Store, key: Key, ge: &GeState, cull: u32) {
         let fixed = Fixed { fog: None, lit: false, texgen: 0, source: 0, projective: false, which: [0; 2], cull };
         let want = Surface { stride: 512, height: 272, ..Surface::NONE };
-        store.keep(Prepared::new(key, ge, want, false, fixed, None, None, &Raster::load(&want, core::ptr::null(), 272)));
+        store.keep(Prepared::new(key, ge, want, false, fixed, None, None, &Raster::load(&want, core::ptr::null(), want.stride, 272)));
     }
 
     #[test]

@@ -2136,7 +2136,11 @@ static int render(Ge *ge, unsigned mode, unsigned scale, unsigned repeats, const
         /* Case 154 is about what one frame leaves for the next. */
         if (mode != 154 || !i) gpu_reset(ge);
         rc = ge_start(ge, RAM);
+        /* Case 131's buffer grows after its first draw, which goes to memory
+         * and stays there: the draw that samples the new rows needs no other. */
+        gpu_shows = mode == 131;
         if (!rc) rc = gpu_render(ge, scale, guest, guest_write, NULL, NULL, actual, stride);
+        gpu_shows = 0;
         if (!rc && mode == 7 && memcmp((const uint8_t *)ram + TRANSFER, (const uint8_t *)ram + 0x818, 24)) rc = -8;
     }
     unsigned elapsed = (unsigned)(sceKernelGetProcessTimeWide() - start);

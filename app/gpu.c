@@ -189,6 +189,7 @@ unsigned gpu_meshes_held(void) {
     ge_gxm_work(backend, &work);
     return work.meshes_held;
 }
+int gpu_shows;
 int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, GpuJob *job, const uint32_t **pixels, uint32_t *stride) {
     void (*progress)(const char *, uint32_t, int) = job ? job->progress : NULL;
     if (progress) progress("begin", 0, 0);
@@ -217,6 +218,7 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, G
         else if (rc == 1 || ++spent == 16) break;
     }
     step("run", rc);
+    if (!rc && gpu_shows) rc = step("show", ge_gxm_show(backend, ge, 0x04000000, 512, 3, read, write, user));
     if (progress) progress("end-scene", 0, rc);
     int ended = step("end", ge_gxm_end(backend));
     if (!ended && quick) ended = step("quick program", ge_gxm_quick_error(backend));

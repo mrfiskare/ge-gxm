@@ -313,6 +313,10 @@ impl Surface {
     fn bpp(&self) -> u32 { if self.format==3 {4} else {2} }
     fn offset(&self) -> u32 { self.address & (VRAM-1) }
     fn pitch(&self) -> u32 { self.stride*self.bpp() }
+    /// Whether any byte of video memory is in both.
+    pub(crate) fn shares(&self, other: &Surface) -> bool {
+        self.offset() < other.offset() + other.pitch()*other.height && other.offset() < self.offset() + self.pitch()*self.height
+    }
     fn same(&self, other: &Surface) -> bool {
         self.address==other.address && self.stride==other.stride && self.format==other.format
     }
@@ -1278,8 +1282,14 @@ impl Vram {
         let Some(draw) = host.draw else { return Err(-25) };
         let (bpp, pitch, base) = (s.bpp(), s.pitch(), s.offset());
         let rows = bottom-top;
-        // The rows as a texture of their own.
-        let count = (s.stride*rows) as usize;
+        // Only the columns that are asked for, as wide as GXM takes a texture.
+        let (mut left, mut right) = (s.stride, 0);
+        Self::parts(s, missing, top, bottom, |r| { (left, right) = (left.min(r[0]), right.max(r[2])); Ok(()) })?;
+        left &= !7;
+        if left >= right { return Ok(()) }
+        let width = (right-left).next_multiple_of(8);
+        // They are a texture of their own.
+        let count = (width*rows) as usize;
         let texels = unsafe { crate::malloc(count*4).cast::<u32>() };
         if texels.is_null() { return Err(-6) }
         let result = (|| {
@@ -1291,15 +1301,17 @@ impl Vram {
             // Only what is drawn below has to be there.
             unsafe { texels.write_bytes(0, count); }
             let texels = unsafe { slice::from_raw_parts_mut(texels, count) };
-            for block in Self::blocks(at, bytes) {
-                if missing[block/32]>>(block%32)&1 == 0 { continue }
-                let from = ((block as u32*BLOCK).max(at)-at)/bpp*bpp;
-                let to = ((block as u32+1)*BLOCK).saturating_sub(at).min(bytes);
-                if from >= to { continue }
-                decode_run(s.format, &guest[from as usize..to as usize], &mut texels[(from/bpp) as usize..(to/bpp) as usize]);
-            }
-            let raster = Raster::load(s, texels.as_ptr().cast(), rows);
-            let mut batch = Batch::new(draw, host.user, &raster, |x, y| (x as f32/s.stride as f32, (y-top) as f32/rows as f32));
+            Self::parts(s, missing, top, bottom, |r| {
+                for y in r[1]-top..r[3]-top {
+                    let (from, to) = (y*pitch + r[0]*bpp, (y*pitch + r[2]*bpp).min(bytes));
+                    if from >= to { break }
+                    let into = (y*width + r[0]-left) as usize;
+                    decode_run(s.format, &guest[from as usize..to as usize], &mut texels[into..into + ((to-from)/bpp) as usize]);
+                }
+                Ok(())
+            })?;
+            let raster = Raster::load(s, texels.as_ptr().cast(), width, rows);
+            let mut batch = Batch::new(draw, host.user, &raster, |x, y| ((x-left) as f32/width as f32, (y-top) as f32/rows as f32));
             Self::parts(s, missing, top, bottom, |r| batch.rect(r))?;
             batch.send()
         })();
@@ -1315,11 +1327,11 @@ mod tests {
 
     /// A backend that draws untextured and loaded rectangles one pixel at a
     /// time, which is all these lists hold.
-    struct Screen { ram: Vec<u8>, vram: Vec<u8>, held: Vec<(Surface, Vec<u32>)>, room: usize, stores: usize, recasts: usize, turns: u32, out: Vec<u32>, depth: std::collections::HashMap<u32,Vec<u32>>,
+    struct Screen { ram: Vec<u8>, vram: Vec<u8>, held: Vec<(Surface, Vec<u32>)>, room: usize, stores: usize, recasts: usize, turns: u32, loaded: std::collections::HashMap<u32,u32>, out: Vec<u32>, depth: std::collections::HashMap<u32,Vec<u32>>,
         /// The depth buffers with a surface behind them, and how many fit.
         deep: Vec<u32>, deep_room: usize }
     impl Screen {
-        fn new() -> Self { Self { ram: vec![0;65536], vram: vec![0;VRAM as usize], held: vec![], room: 99, stores: 0, recasts: 0, turns: 0, out: vec![], depth: Default::default(), deep: vec![], deep_room: 99 } }
+        fn new() -> Self { Self { ram: vec![0;65536], vram: vec![0;VRAM as usize], held: vec![], room: 99, stores: 0, recasts: 0, turns: 0, loaded: Default::default(), out: vec![], depth: Default::default(), deep: vec![], deep_room: 99 } }
         fn at(&mut self, s: &Surface) -> &mut (Surface, Vec<u32>) { self.held.iter_mut().find(|h| h.0.same(s)).unwrap() }
         fn user(&mut self) -> *mut c_void { (self as *mut Self).cast() }
         fn half(&self, at: usize) -> u16 { u16::from_le_bytes([self.vram[at], self.vram[at+1]]) }
@@ -1389,6 +1401,10 @@ mod tests {
             return 0
         }
         let source = (r.source.address != 0).then(|| s.at(&r.source).1.clone());
+        // (Of memory's own bytes, all four channels are new.)
+        if source.is_none() && !r.texture.is_null() && r.frame_read != 0 && r.write == [1.0; 4] {
+            *s.loaded.entry(r.target.address).or_default() += v.chunks_exact(6).map(|q| ((q[4].x-q[0].x)*(q[4].y-q[0].y)) as u32).sum::<u32>();
+        }
         let depth_pass = |existing: u32, incoming: u32| match r.depth_func {
             0 => false,
             1 => true,
@@ -1717,6 +1733,27 @@ mod tests {
             .buffer(0x100000, 512, 3).texture([0,0,64,64], 0x0401_0000, 1024, 0, 0x606), &mut screen);
         // 0xf808 is red 8, green 0, blue 31 and 0x8010 red 16, green 0, blue 16.
         assert_eq!((screen.word(0x100000), screen.word(0x100004)), (0xffff_0042, 0xff84_0084));
+    }
+    /// A texture that declares more of a buffer than is sampled takes only what
+    /// is sampled from memory, and the rest once a draw comes to it.
+    #[test]
+    fn only_what_is_sampled_comes_from_memory() {
+        let (mut screen, ge) = (Screen::new(), ge_create());
+        for (i, b) in screen.vram.iter_mut().enumerate() { *b = (i*7 + i/512) as u8; }
+        let before = screen.vram.clone();
+        let memory = |x: usize, y: usize| { let at = 0x20000 + (y*512+x)*4; u32::from_le_bytes(before[at..at+4].try_into().unwrap()) };
+        List::new().buffer(0x20000, 512, 3).rect([0,0,8,8], 0xff123456)
+            .buffer(0x100000, 512, 3).texture([0,0,40,20], 0x0402_0000, 512, 3, 0x808).run(&mut screen, ge);
+        let first = screen.loaded[&0x0402_0000];
+        assert!((40*20-64..=96*24).contains(&first), "{first}");
+        List::new().buffer(0x100000, 512, 3).texture([0,0,200,100], 0x0402_0000, 512, 3, 0x808).run(&mut screen, ge);
+        assert!((200*100-64..=256*112).contains(&screen.loaded[&0x0402_0000]));
+        unsafe { assert_eq!(ge_sync(ge, 0x0410_0000, 512*4*100, 0, Some(read), Some(write), &CALLS, screen.user()), 0); }
+        for y in 0..100 { for x in 0..200 {
+            let want = if x < 8 && y < 8 { 0x123456 } else { memory(x, y) & 0xffffff };
+            assert_eq!(screen.word(0x100000 + (y*512+x)*4) & 0xffffff, want, "{x} {y}");
+        } }
+        unsafe { ge_destroy(ge); }
     }
     /// A buffer used on as another format, or read as one, strip by strip,
     /// goes back to memory once and not for each strip.

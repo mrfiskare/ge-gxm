@@ -27,6 +27,9 @@ typedef struct {
 /* `job` is null for a list that draws one frame of its own, whose pixels are
  * returned. What a recorded frame drew is left to gpu_sync. */
 int gpu_render(Ge *, unsigned scale, GeRead, GeWrite, void *, GpuJob *job, const uint32_t **pixels, uint32_t *stride);
+/* Whether the picture is one the display shows, with the rows that only memory
+ * has (ge_gxm_show), or what the buffer itself has. */
+extern int gpu_shows;
 /* Before the CPU reads or writes video memory. */
 int gpu_sync(Ge *, uint32_t address, uint32_t bytes, int writing, GeRead, GeWrite, void *);
 /* Forgets every buffer and all state. */

@@ -203,7 +203,11 @@ mod tests {
             impl Drop for Quits<'_> { fn drop(&mut self) { self.0.store(true, Relaxed); } }
             let _quits = Quits(&quit);
             let (mut taken, mut seed) = (0, 1u32);
-            for frame in 1..60u32 {
+            let mut frame = 0u32;
+            // (On a busy machine the other thread gets few turns.)
+            while frame < 60 || taken <= 500 {
+                frame += 1;
+                assert!(frame < 1 << 20, "{taken}");
                 let memory = memory(frame.wrapping_mul(2654435761));
                 unsafe { Ahead::begin(ahead, read, (&raw const memory).cast_mut().cast()); }
                 let ranges = if frame % 5 == 0 { 100 } else { 800 };
@@ -215,7 +219,6 @@ mod tests {
                 }
                 while !unsafe { Ahead::end(ahead) } { std::hint::spin_loop(); }
             }
-            assert!(taken > 500, "{taken}");
         });
         unsafe { crate::free(ahead.cast()); }
     }

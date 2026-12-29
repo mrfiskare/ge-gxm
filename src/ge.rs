@@ -89,8 +89,7 @@ impl Raster {
 impl Raster {
     /// Draws these texels over rows of a buffer as they are: every channel
     /// written, nothing tested or mixed.
-    fn load(target: &Surface, texels: *const u8, rows: u32) -> Self {
-        let (width, height) = (target.stride, rows);
+    fn load(target: &Surface, texels: *const u8, width: u32, height: u32) -> Self {
         let mut pixel = [[0.0;4];33];
         pixel[0] = [width as f32, height as f32, 6.0, 0.0];
         pixel[1] = [3.0, 1.0, 1.0, 0.0];
@@ -112,7 +111,7 @@ impl Raster {
     /// in a format or a stride of its own. The texture coordinates are the
     /// target's own pixels.
     fn recast(target: &Surface, source: &Surface) -> Self {
-        Self { shader: 5, source: *source, frame_read: 0, ..Self::load(target, core::ptr::null(), target.height) }
+        Self { shader: 5, source: *source, frame_read: 0, ..Self::load(target, core::ptr::null(), target.stride, target.height) }
     }
     /// Draws 16-bit GE depth values packed in the low two bytes of each texel
     /// into the target's depth buffer without touching colour.
@@ -746,6 +745,20 @@ impl Whole<'_> {
         (mesh.serial, mesh.bytes) = (model.serial, model.size);
         if self.triangles.is_empty() { (mesh.vertices, mesh.first) = (core::ptr::null(), self.run.map_or(0, |run| run.0)); }
     }
+    /// The part these can sample of a buffer that has `held` for a texture that
+    /// goes on with its last texels past its edges, if they name texels.
+    fn sampled(&self, ge: &GeState, held: vram::Rect) -> Option<vram::Rect> {
+        let (f, layout) = (ge.vertex_format(), ge.vertex_layout());
+        if self.model.is_some() || !f.is_through() || f.0 & 3 != 2 || f.morph_count() != 1 || ge.used(0xc7) & 0x101 != 0x101 { return None }
+        let at = layout.texcoord_offset? as usize;
+        let (low, high) = self.vertices.chunks_exact(layout.size as usize).fold(([u16::MAX; 2], [0; 2]), |(low, high), v| {
+            let of = [0, 2].map(|k| u16::from_le_bytes([v[at + k], v[at + k + 1]]));
+            ([low[0].min(of[0]), low[1].min(of[1])], [high[0].max(of[0]), high[1].max(of[1])])
+        });
+        let part = |k: usize| ((held[k] + u32::from(low[k]).saturating_sub(2)).min(held[k+2] - 1), (held[k] + u32::from(high[k]) + 3).min(held[k+2]));
+        let ((left, right), (top, bottom)) = (part(0), part(1));
+        Some([left, top, right, bottom])
+    }
     fn opaque_colors(&self, ge: &GeState) -> bool {
         match self.model { Some(model) => model.opaque, None => mesh::Mesh::opaque_colors(ge.vertex_format(), ge.vertex_layout(), self.vertices) }
     }
@@ -1177,19 +1190,29 @@ fn past_buffer<'a>(v: impl Iterator<Item=&'a Vertex> + Clone, size: (u32,u32), h
     past(size.0,held.0,wrap&1!=0,|v| v.u/v.q) || past(size.1,held.1,wrap&0x100!=0,|v| v.v/v.q)
 }
 
+/// The part of a buffer these vertices can sample, of which a texture of this
+/// `size`, which repeats or not by `wrap`, is what is `held`.
+fn sampled_part<'a>(v: impl Iterator<Item=&'a Vertex> + Clone, size: (u32,u32), held: vram::Rect, wrap: u32) -> vram::Rect {
+    if !v.clone().all(|v| v.q > 0.0) { return held }
+    let part = |size: u32, from: u32, to: u32, clamped: bool, of: fn(&Vertex)->f32| {
+        let (low,high) = v.clone().map(of).fold((f32::MAX,f32::MIN),|(l,h),t| (l.min(t),h.max(t)));
+        let (mut low,mut high) = (low*size as f32 - 2.0, high*size as f32 + 2.0);
+        if !(low <= high) { return (from, to) }
+        // Past an edge it goes on with the texel there, or repeats.
+        if clamped { (low, high) = (low.clamp(0.0, size as f32 - 1.0), high.clamp(0.0, size as f32)); }
+        else if !(low >= 0.0 && high <= size as f32) { return (from, to) }
+        ((from + low as u32).min(to), (from + high as u32 + 1).min(to))
+    };
+    let (left,right) = part(size.0, held[0], held[2], wrap&1!=0, |v| v.u/v.q);
+    let (top,bottom) = part(size.1, held[1], held[3], wrap&0x100!=0, |v| v.v/v.q);
+    [left, top, right, bottom]
+}
+
 /// Whether the texels these vertices sample, of a texture of this `size` that
 /// is `held` of a buffer, all lie beside the part of it they `cover`.
-fn beside<'a>(v: impl Iterator<Item=&'a Vertex> + Clone, size: (u32,u32), held: vram::Rect, cover: &[i32;4]) -> bool {
-    let part = |size: u32, from: u32, to: u32, of: fn(&Vertex)->f32| {
-        let (low,high) = v.clone().map(of).fold((f32::MAX,f32::MIN),|(l,h),t| (l.min(t),h.max(t)));
-        let (low,high) = (low*size as f32 - 2.0, high*size as f32 + 2.0);
-        // Past an edge it may repeat.
-        if !(low >= 0.0 && high <= size as f32) { return (from as i32, to as i32) }
-        (from as i32 + low as i32, (from as i32 + high as i32 + 1).min(to as i32))
-    };
+fn beside<'a>(v: impl Iterator<Item=&'a Vertex> + Clone, size: (u32,u32), held: vram::Rect, wrap: u32, cover: &[i32;4]) -> bool {
     if !v.clone().all(|v| v.q > 0.0) { return false }
-    let (left,right) = part(size.0, held[0], held[2], |v| v.u/v.q);
-    let (top,bottom) = part(size.1, held[1], held[3], |v| v.v/v.q);
+    let [left, top, right, bottom] = sampled_part(v, size, held, wrap).map(|v| v as i32);
     right <= cover[0] || left >= cover[2] || bottom <= cover[1] || top >= cover[3]
 }
 
@@ -3124,11 +3147,27 @@ impl Visitor<'_> {
             }
         }
         let frame_source = if textured { frame_texture(ge, self.vram) } else { None };
-        if let Some((source,_,row,column,w,h)) = frame_source {
-            { let _in = section(Section::Memory); self.vram.claim(&self.host, source, [column,row,column+w,row+h], false)?; }
+        // Memory's bytes come into a buffer that is sampled only as far as the
+        // vertices reach, once they are known: a texture often declares far
+        // more, and games keep other things there. Not where the draw itself
+        // may change the rest before it is read.
+        let mut piecemeal = false;
+        if let Some((source,surface,row,column,w,h)) = frame_source {
+            // A small part of the target may be copied aside and stay there
+            // for the next draws, so all of it has to be right.
+            let bpp = if surface.format == 3 { 4 } else { 2 };
+            let large = w*h*bpp > 8192;
+            piecemeal = whole.is_none() && large && (source == into || !surface.shares(&target));
+            if !piecemeal {
+                let _in = section(Section::Memory);
+                let all = [column, row, column+w, row+h];
+                let part = whole.filter(|_| large).and_then(|whole| whole.sampled(ge, all)).unwrap_or(all);
+                self.vram.claim(&self.host, source, part, false)?;
+            }
             self.vram.touch(source);
         }
         let own = frame_source.is_some_and(|(source,..)| source == into);
+        let source = frame_source.map_or(0, |(source,..)| source);
         let frame_source = frame_source.map(|(_,buffer,row,column,w,h)| (buffer,row,column,w,h));
         let declared = {
             let size = ge.used(0xb8);
@@ -3290,8 +3329,12 @@ impl Visitor<'_> {
                             (w,h,1,core::ptr::null());
                         raster.texture_serial=0;
                         (raster.texture_kept,raster.palette)=(0,core::ptr::null());
+                        if piecemeal {
+                            let _in = section(Section::Memory);
+                            vram.claim(&host, source, sampled_part(v.iter(), (tw,th), [column,row,column+w,row+h], tex_wrap_reg), false)?;
+                        }
                         raster.apart = own as u32;
-                        if own && !beside(v.iter(), (tw,th), [column,row,column+w,row+h], &reach) {
+                        if own && !beside(v.iter(), (tw,th), [column,row,column+w,row+h], tex_wrap_reg, &reach) {
                             raster.apart = 0;
                             let _in = section(Section::Aside);
                             vram.reserve_aside(&host, into)?;
