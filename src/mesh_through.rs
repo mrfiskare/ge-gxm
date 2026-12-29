@@ -14,10 +14,7 @@ pub(super) fn judge(s: &mut Scratch, n: usize, ge: &GeState) -> Result<(), i32> 
     // colour, weights, fog or texgen to reproduce in through mode.
     let size = ge.used(0xb8);
     if f.0 & !0x1800 != 0x800102 || size & 15 > 9 || size >> 8 > 9
-        || ge.used(0xc7) & 0x101 != 0x101 || ge.used(0xc6) & 0x107 != 0x101
-        // The two-sided blended feedback replay was not repeatable, even on
-        // the baseline. Leave that class on the CPU until it can be verified.
-        || ge.is_blend_enabled() && ge.used(0x1d) == 0 {
+        || ge.used(0xc7) & 0x101 != 0x101 || ge.used(0xc6) & 0x107 != 0x101 {
         return Ok(())
     }
     let layout = ge.vertex_layout();

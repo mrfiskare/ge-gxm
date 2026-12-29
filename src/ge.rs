@@ -2244,7 +2244,7 @@ impl Visitor<'_> {
         let f = ge.vertex_format();
         let (stride, index_size) = (ge.vertex_layout().size, index_bytes(f));
         // Triangles already on the screen that sample a buffer drawn before.
-        let sampled = f.is_through() && self.within.is_none() && ge.is_texture_enabled() && frame_texture(ge, self.vram).is_some();
+        let sampled = f.is_through() && ge.is_texture_enabled() && frame_texture(ge, self.vram).is_some();
         // (The piece under way, and the triangle of it to go on from.)
         let (mut i, mut from) = start;
         while (i, from) < end {
