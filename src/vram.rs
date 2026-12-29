@@ -116,7 +116,9 @@ pub struct Buffers {
 
 /// The callbacks one submission came with.
 #[derive(Clone,Copy)]
-pub(crate) struct Host { pub read: Read, pub write: Option<Write>, pub draw: Option<Draw>, pub buffers: Option<Buffers>, pub user: *mut c_void }
+pub(crate) struct Host { pub read: Read, pub write: Option<Write>, pub draw: Option<Draw>, pub buffers: Option<Buffers>, pub user: *mut c_void,
+    /// What `read` and `write` take, the backend's calls `user`.
+    pub guest: *mut c_void }
 
 /// A part of a buffer, in its pixels: left, top, and one past the right and
 /// the bottom.
@@ -673,7 +675,7 @@ impl Vram {
             let from = run as u32*Layout::RUN;
             let out = match host.write {
                 Some(write) if held != 0 => {
-                    let out = write(host.user, 0x0400_0000 + from, count as u32*Layout::RUN);
+                    let out = write(host.guest, 0x0400_0000 + from, count as u32*Layout::RUN);
                     if out.is_null() { return Err(-3) }
                     out
                 }
@@ -886,7 +888,7 @@ impl Vram {
                     let at = layout.stored(off & (VRAM-1));
                     let run = (at/Layout::RUN) as usize;
                     if missing[run/32]>>(run%32)&1 != 0 {
-                        let guest = (host.read)(host.user, 0x0400_0000 + at, Layout::RUN);
+                        let guest = (host.read)(host.guest, 0x0400_0000 + at, Layout::RUN);
                         if guest.is_null() { return Err(-3) }
                         let src = unsafe { slice::from_raw_parts(guest, Layout::RUN as usize) };
                         for b in (0..Layout::RUN).step_by(2) {
@@ -950,7 +952,7 @@ impl Vram {
             while block <= last {
                 if self.owner[block] != mine { block += 1; continue }
                 let (from, to) = inside(block);
-                let out = write(host.user, 0x0400_0000 + base + from, to-from);
+                let out = write(host.guest, 0x0400_0000 + base + from, to-from);
                 if out.is_null() { return Err(-3) }
                 let out = unsafe { slice::from_raw_parts_mut(out, (to-from) as usize) };
                 let (mut y, mut x) = (from/pitch-top, from%pitch/bpp);
@@ -986,7 +988,7 @@ impl Vram {
         self.texels.lines.iter().zip(&self.texels.cache).all(|(&line,held)| {
             if line == NO_LINE || line >= to || line+128 <= from { return true }
             let (low,high) = (line.max(from),(line+128).min(to));
-            let bytes = (host.read)(host.user,low,high-low);
+            let bytes = (host.read)(host.guest,low,high-low);
             !bytes.is_null() && unsafe { slice::from_raw_parts(bytes,(high-low) as usize) }.iter().zip((low-line) as usize..)
                 .all(|(&byte,at)| held.valid>>at&1 == 0 || held.bytes[at] == byte)
         })
@@ -1283,7 +1285,7 @@ impl Vram {
         let result = (|| {
             let at = base + top*pitch;
             let bytes = (rows*pitch).min(VRAM-at);
-            let guest = (host.read)(host.user, 0x0400_0000+at, bytes);
+            let guest = (host.read)(host.guest, 0x0400_0000+at, bytes);
             if guest.is_null() { return Err(-3) }
             let guest = unsafe { slice::from_raw_parts(guest, bytes as usize) };
             // Only what is drawn below has to be there.
@@ -1739,7 +1741,7 @@ mod tests {
     #[test]
     fn a_texture_is_a_buffers_as_soon_as_one_has_drawn_it() {
         let (mut screen, mut vram) = (Screen::new(), Vram::new());
-        let host = Host { read, write: Some(write), draw: Some(draw), buffers: Some(CALLS), user: screen.user() };
+        let host = Host { read, write: Some(write), draw: Some(draw), buffers: Some(CALLS), user: screen.user(), guest: screen.user() };
         let look = |vram: &Vram| [0, 1].map(|_| vram.sampled(0x0402_0000, 512, 3, 64, 64));
         assert_eq!(look(&vram), [None; 2]);
         let want = Surface { address: 0x0402_0000, stride: 512, format: 3, width: 480, height: 272, ..Surface::NONE };

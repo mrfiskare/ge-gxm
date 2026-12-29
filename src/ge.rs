@@ -6,6 +6,7 @@
 mod copy;
 mod geclip;
 mod kept;
+mod later;
 mod prepared;
 mod models;
 mod room;
@@ -22,6 +23,7 @@ mod tally;
 use core::{ffi::c_void, slice};
 use vram::{Host, Vram, Buffers};
 use texels::TextureCache;
+use later::Later;
 use list::{List, Walk, Walked};
 use prof::{section, Section, Count};
 use nativeres_core::{texture,patch,line,near_cut,ge_math,frame,transform::ClipVertex,vertex::VertexBytes};
@@ -369,7 +371,7 @@ impl Textures {
         for &(address,len) in sources {
             sums = kept::joined(sums, ranges.digest(TextureCache::place(address), len, Some(vram), || {
                 prof::count(Count::LookedBytes, len);
-                (host.read)(host.user,TextureCache::place(address),len)
+                (host.read)(host.guest,TextureCache::place(address),len)
             })?);
         }
         Some(sums)
@@ -521,7 +523,7 @@ impl Textures {
                 None => (at,(len-done).min(end-at)),
             };
             if part==0 { return Err(-3); }
-            let src=(host.read)(host.user,at,part);
+            let src=(host.read)(host.guest,at,part);
             if src.is_null() { return Err(-3); }
             let original=unsafe{slice::from_raw_parts(src,part as usize)};
             vram.texels.read(at,original,&mut raw[done as usize..(done+part) as usize]);
@@ -1196,7 +1198,7 @@ fn in_tile(tile: &[(*const u8, usize); 2], address: u32, bytes: u32) -> Option<*
     })
 }
 
-struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, host: Host, vram: &'a mut Vram, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
+struct Visitor<'a> { draw: Draw, read: Read, write: Option<Write>, user: *mut c_void, guest: *mut c_void, host: Host, vram: &'a mut Vram, fault: u32, error: i32, stage: core::cell::Cell<u32>, textures: &'a mut Textures,
     kept: &'a mut Kept, carried: &'a mut Carried,
     scratch: &'a mut Scratch, derived: &'a mut Derived,
     /// Whether the normals drawn now are a patch's own.
@@ -1821,6 +1823,8 @@ impl Visitor<'_> {
         if single != dst.pitch { self.vram.clean(&self.host, dst.at(0), reach)?; }
         if single == dst.pitch && room >= reach { self.vram.release(&self.host, dst.at(0), reach)?; }
         else { for row in 0..rows { self.vram.release(&self.host, dst.at(row*dst.pitch), width)?; } }
+        // Once something reads it, if anything does.
+        if rows == 1 && !src.wrap && room >= width && unsafe { &mut *self.guest.cast::<Later>() }.copy(src.at(0), dst.at(0), width) { return Ok(()) }
         let mut scratch = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
         for row in 0..rows {
             let (srow, drow) = (row*src.pitch, row*dst.pitch);
@@ -1834,7 +1838,7 @@ impl Visitor<'_> {
                 if from < to+width && to < from+width {
                     let (sa, se) = (from & !15, (from+width+15) & !15);
                     let (da, de) = (to & !15, (to+width+15) & !15);
-                    if !(self.read)(self.user, sa, se-sa).is_null() && !write(self.user, da, de-da).is_null() {
+                    if !(self.read)(self.guest, sa, se-sa).is_null() && !write(self.guest, da, de-da).is_null() {
                         self.overlapping_row(from, to, width)?;
                         continue;
                     }
@@ -1844,12 +1848,12 @@ impl Visitor<'_> {
             let (mut done, mut most) = (0, scratch.len() as u32/single*single);
             while done < width {
                 let n = (width - done).min(src.room(srow + done)).min(dst.room(drow + done)).min(most);
-                let s = (self.read)(self.user, src.at(srow + done), n);
+                let s = (self.read)(self.guest, src.at(srow + done), n);
                 // The host may still have each row for itself.
                 if s.is_null() && n > single { most = single; continue }
                 if s.is_null() { return Err(-3); }
                 unsafe { core::ptr::copy_nonoverlapping(s, scratch.as_mut_ptr().cast(), n as usize); }
-                let d = write(self.user, dst.at(drow + done), n);
+                let d = write(self.guest, dst.at(drow + done), n);
                 if d.is_null() && n > single { most = single; continue }
                 if d.is_null() { return Err(-3); }
                 unsafe { core::ptr::copy_nonoverlapping(scratch.as_ptr().cast(), d, n as usize); }
@@ -1875,7 +1879,7 @@ impl Visitor<'_> {
                 let (at, room) = run(src, self.vram, row*src.pitch + done);
                 let n = room.min(width-done);
                 self.vram.clean(&self.host, at, n)?;
-                let s = (self.read)(self.user, at, n);
+                let s = (self.read)(self.guest, at, n);
                 if s.is_null() { return Err(-3); }
                 unsafe { core::ptr::copy_nonoverlapping(s, line.as_mut_ptr().add(done as usize), n as usize); }
                 done += n;
@@ -1885,7 +1889,7 @@ impl Visitor<'_> {
                 let (at, room) = run(dst, self.vram, row*dst.pitch + done);
                 let n = room.min(width-done);
                 self.vram.release(&self.host, at, n)?;
-                let d = write(self.user, at, n);
+                let d = write(self.guest, at, n);
                 if d.is_null() { return Err(-3); }
                 unsafe { core::ptr::copy_nonoverlapping(line.as_ptr().add(done as usize), d, n as usize); }
                 done += n;
@@ -1912,7 +1916,7 @@ impl Visitor<'_> {
         struct Slot { block: u32, used: bool, written: u16, data: [u8; 16] }
         let flush = |slot: &Slot| -> Result<(), i32> {
             if !slot.used || slot.written == 0 { return Ok(()); }
-            let p = write(self.user, slot.block<<4, 16);
+            let p = write(self.guest, slot.block<<4, 16);
             if p.is_null() { return Err(-3); }
             for k in 0..16 {
                 if slot.written & (1<<k) != 0 { unsafe { p.add(k).write(slot.data[k]); } }
@@ -1932,7 +1936,7 @@ impl Visitor<'_> {
                 if slot.used && slot.block == block && slot.written != 0 {
                     held[i as usize] = slot.data;
                 } else {
-                    let p = (self.read)(self.user, block<<4, 16);
+                    let p = (self.read)(self.guest, block<<4, 16);
                     if p.is_null() { return Err(-3); }
                     unsafe { core::ptr::copy_nonoverlapping(p, held[i as usize].as_mut_ptr(), 16); }
                 }
@@ -2116,7 +2120,7 @@ impl Visitor<'_> {
         let (mut sums, mut at, mut end) = (kept::EMPTY, first, first);
         let mut bytes = |at: u32, end: u32, sums: kept::Digest| -> Result<Option<kept::Digest>, i32> {
             self.vram.clean(&self.host, at, end - at)?;
-            let p = (self.read)(self.user, at, end - at);
+            let p = (self.read)(self.guest, at, end - at);
             if p.is_null() { return Ok(None) }
             Ok(Some(kept::digest(sums, unsafe { slice::from_raw_parts(p, (end - at) as usize) })))
         };
@@ -2243,7 +2247,7 @@ impl Visitor<'_> {
     /// The digest of bytes in plain memory, `None` if some can't be read.
     fn digest_of(sources: &[(u32,u32)], ranges: &mut kept::Ranges, host: &Host) -> Option<kept::Digest> {
         sources.iter().try_fold(kept::EMPTY, |sums, &(at, bytes)| {
-            let one = ranges.digest(at, bytes, None, || (host.read)(host.user, at, bytes))?;
+            let one = ranges.digest(at, bytes, None, || (host.read)(host.guest, at, bytes))?;
             Some(kept::joined(kept::digest_words(sums, &[at, bytes]), one))
         })
     }
@@ -2265,7 +2269,7 @@ impl Visitor<'_> {
 
     /// Guest memory, or the tile of a curve that is being drawn.
     fn look(&self, address: u32, bytes: u32) -> *const u8 {
-        in_tile(&self.tile, address, bytes).unwrap_or_else(|| (self.read)(self.user, address, bytes))
+        in_tile(&self.tile, address, bytes).unwrap_or_else(|| (self.read)(self.guest, address, bytes))
     }
 
     /// Reads a part's indices and notes its vertices, which `close` reads with
@@ -3445,7 +3449,7 @@ impl Visitor<'_> {
         // reads next, a texture, in the same place.
         let v_layout = ge.vertex_layout();
         let v_stride = v_layout.size as usize;
-        let (read, user, tile) = (self.read, self.user, self.tile);
+        let (read, user, tile) = (self.read, self.guest, self.tile);
         let bulk = |held: &mut Held, address: u32, total: usize| -> Result<Option<&[u8]>, i32> {
             let phys = physical(address);
             if total == 0 || (phys as usize).checked_add(total).is_none_or(|e| e > 0x1000_0000) { return Ok(None) }
@@ -5408,7 +5412,7 @@ pub unsafe extern "C" fn ge_show(ge: *mut Ge, address: u32, stride: u32, format:
     let (Some(ge), Some(read), Some(draw)) = (ge.as_mut(), read, draw) else { return -1 };
     let address = physical(address);
     if address & 0x3f80_0000 != 0x0400_0000 || !(1..=1024).contains(&stride) || format > 3 { return -1 }
-    let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
+    let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user, guest: user };
     ge.vram.show(&host, 0x0400_0000 | address & (vram::VRAM-1), stride, format).err().unwrap_or(0)
 }
 
@@ -5417,7 +5421,7 @@ pub unsafe extern "C" fn ge_show(ge: *mut Ge, address: u32, stride: u32, format:
 #[no_mangle]
 pub unsafe extern "C" fn ge_sync(ge: *mut Ge, address: u32, bytes: u32, writing: i32, read: Option<Read>, write: Option<Write>, buffers: *const Buffers, user: *mut c_void) -> i32 {
     let (Some(ge), Some(read)) = (ge.as_mut(), read) else { return -1 };
-    let host = Host { read, write, draw: None, buffers: buffers.as_ref().copied(), user };
+    let host = Host { read, write, draw: None, buffers: buffers.as_ref().copied(), user, guest: user };
     let address = physical(address);
     let done = if writing != 0 { ge.vram.release(&host, address, bytes) } else { ge.vram.clean(&host, address, bytes) };
     done.err().unwrap_or(0)
@@ -5431,14 +5435,18 @@ pub unsafe extern "C" fn ge_run_buffers(ge: *mut Ge, stall: u32, budget: u32, re
     // The caller may have written anything since the last call.
     ge.textures.last = None;
     if ge.textures.kept.memory == 0 { ge.textures.kept.changed(); ge.scratch.models.changed(); ge.textures.ranges.changed(); }
-    let mut memory = Memory { read, user };
-    let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user };
-    let mut visitor = Visitor { draw, read, write, user, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, tile: NO_TILE, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, stores: ge.stores, names: ge.names, reach: f32::MAX, within: None, texture_dirty: true };
+    let mut later = Later::new(read, write, user);
+    let guest = later.user();
+    let (read, write): (Read, Option<Write>) = (later::read, write.is_some().then_some(later::write));
+    let mut memory = Memory { read, user: guest };
+    let host = Host { read, write, draw: Some(draw), buffers: buffers.as_ref().copied(), user, guest };
+    let mut visitor = Visitor { draw, read, write, user, guest, host, vram: &mut ge.vram, fault: 0, error: 0, stage: core::cell::Cell::new(0), textures: &mut ge.textures, kept: &mut ge.kept, carried: &mut ge.carried, scratch: &mut ge.scratch, derived: &mut ge.derived, generated_normals: false, tile: NO_TILE, on_screen: ge.on_screen, quick: ge.quick, meshes: ge.quick && ge.meshes, stores: ge.stores, names: ge.names, reach: f32::MAX, within: None, texture_dirty: true };
     let walking = section(Section::Walk);
     let result = ge.list.walk(&mut ge.walk, &mut ge.state, &mut memory, &mut visitor, stall, budget);
     drop(walking);
     // Once this returns, the game may change its memory.
     visitor.vram.texels.settle(&visitor.host);
+    if !unsafe { &mut *guest.cast::<Later>() }.finish() && visitor.error == 0 { visitor.error = -3; }
     ge.on_screen = visitor.on_screen;
     if visitor.error != 0 { ge.active = false; ge.fault = visitor.fault; ge.stage=visitor.stage.get(); return visitor.error; }
     match result {
@@ -5724,7 +5732,7 @@ mod tests {
         let mut memory = Sampler::new(0);
         for byte in &mut memory.ram { *byte = next(256) as u8; }
         let user = (&raw mut memory).cast();
-        let host = Host { read: Sampler::read, write: None, draw: None, buffers: None, user };
+        let host = Host { read: Sampler::read, write: None, draw: None, buffers: None, user, guest: user };
         // Textures side by side, none over another.
         let mut places = vec![];
         let mut at = BASE;
@@ -7117,7 +7125,7 @@ mod tests {
         assert_eq!(state.texture_address(), address);
         let mut textures = Textures::new();
         let mut vram = Vram::new();
-        let host = Host { read, write: None, draw: None, buffers: None, user: (&mut rig as *mut Rig).cast() };
+        let host = Host { read, write: None, draw: None, buffers: None, user: (&mut rig as *mut Rig).cast(), guest: (&mut rig as *mut Rig).cast() };
         let (w,h,_,p) = textures.decode(&state, &mut vram, &host, true).unwrap();
         assert_eq!((w,h), (8,4));
         let image = unsafe { slice::from_raw_parts(p.cast::<u32>(), 32) };
@@ -7704,7 +7712,7 @@ mod tests {
         textures.palette[0] = 0xff00_00ff;
         textures.palette[7] = 0xff12_3456;
         let mut vram = Vram::new();
-        let host = Host { read: read_ram, write: None, draw: None, buffers: None, user: (&mut ram as *mut Vec<u8>).cast() };
+        let host = Host { read: read_ram, write: None, draw: None, buffers: None, user: (&mut ram as *mut Vec<u8>).cast(), guest: (&mut ram as *mut Vec<u8>).cast() };
         let (w, h, levels, ptr) = textures.decode(&ge, &mut vram, &host, true).expect("decode");
         assert_eq!((w, h, levels), (512, 256, 1));
         let last = unsafe { ptr.cast::<u32>().add(255 * 512 + 511).read() };
