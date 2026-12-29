@@ -87,6 +87,8 @@ struct GeGxm {
          * and what the front end waits for. */
         int thread, more, done;
         uint32_t asleep, waiting, wanted, quit;
+        /* The thread makes the draws under way, not the walk. */
+        int beside;
     } queue;
     SceGxmShaderPatcher *patch;
     SceGxmShaderPatcherId ids[QUICK_IDS+QUICK_PROGRAMS];
@@ -290,6 +292,15 @@ static int arena_wait_fence(GeGxm *g, uint32_t fence) {
     return rc;
 }
 
+static void note_wait(GeGxm *g, uint32_t from, uint32_t *why) {
+    ++g->work.waits;
+    if (!g->clock) return;
+    uint32_t took = g->clock() - from;
+    g->work.wait_us += took;
+    if (why) *why += took;
+    if (!g->queue.beside) g->work.walk_wait_us += took;
+}
+
 /* Waits until at most this many of the ended scenes are still drawing. The time
  * goes to `why` as well. */
 static int wait_earlier(GeGxm *g, unsigned drawing, uint32_t *why) {
@@ -298,12 +309,7 @@ static int wait_earlier(GeGxm *g, unsigned drawing, uint32_t *why) {
     if (fence_done(*g->completion, seq)) return arena_wait_fence(g, seq);
     uint32_t from = g->clock ? g->clock() : 0;
     int rc = arena_wait_fence(g, seq);
-    ++g->work.waits;
-    if (g->clock) {
-        uint32_t took = g->clock() - from;
-        g->work.wait_us += took;
-        *why += took;
-    }
+    note_wait(g, from, why);
     return rc;
 }
 
@@ -430,8 +436,7 @@ static int keep(GeGxm *g, const GeRaster *r, Texture **out) {
                 int rc = g->open && used == g->sequence + 1 ? split(g) : 0;
                 uint32_t from = g->clock ? g->clock() : 0;
                 if (!rc) rc = arena_wait_fence(g, used);
-                ++g->work.waits;
-                if (g->clock) g->work.wait_us += g->clock() - from;
+                note_wait(g, from, NULL);
                 if (rc) return rc;
             }
         }
@@ -931,10 +936,7 @@ static int end(GeGxm *g) {
         *g->completion = g->sequence;
         recycle(g);
     }
-    if (waits) {
-        ++g->work.waits;
-        if (g->clock) g->work.wait_us += g->clock() - from;
-    }
+    if (waits) note_wait(g, from, NULL);
     return rc;
 }
 
@@ -1074,7 +1076,9 @@ static int begin(GeGxm *g, const GeSurface *target) {
     int load = depth && !depth->fresh && !inside(depth->written, g->buried);
     if (depth) sceGxmDepthStencilSurfaceSetForceLoadMode(&depth->surface,
         load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+    uint32_t from = g->clock ? g->clock() : 0;
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, depth ? &depth->surface : NULL);
+    if (g->clock) g->work.begin_us += g->clock() - from;
     if (rc) return rc;
     g->work.deep_scenes += !!depth;
     g->work.depth_loads += load;
@@ -2778,7 +2782,12 @@ static int draw_thread(unsigned bytes, void *argument) {
     (void)bytes;
     for (;;) {
         uint32_t told = __atomic_load_n(&g->queue.told, __ATOMIC_SEQ_CST);
-        if (told != g->queue.made) { make_draws(g, told); continue; }
+        if (told != g->queue.made) {
+            /* (Nobody else is in the backend until `made` gets there.) */
+            g->queue.beside = 1;
+            make_draws(g, told);
+            continue;
+        }
         if (__atomic_load_n(&g->queue.quit, __ATOMIC_SEQ_CST)) return 0;
         __atomic_store_n(&g->queue.asleep, 1, __ATOMIC_SEQ_CST);
         if ((__atomic_load_n(&g->queue.told, __ATOMIC_SEQ_CST) != g->queue.made || __atomic_load_n(&g->queue.quit, __ATOMIC_SEQ_CST))
@@ -2809,6 +2818,7 @@ static void draws_made(GeGxm *g, uint32_t until) {
  * until the frame ends. */
 static int drain(GeGxm *g) {
     if (__atomic_load_n(&g->queue.made, __ATOMIC_ACQUIRE) != g->queue.put) draws_made(g, g->queue.put);
+    g->queue.beside = 0;
     return __atomic_load_n(&g->queue.error, __ATOMIC_ACQUIRE);
 }
 /* The place of a mesh that has a name, where its bytes are put if they are not

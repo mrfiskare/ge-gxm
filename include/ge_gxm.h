@@ -139,6 +139,10 @@ typedef struct {
     /* Those of `scenes` that had a depth buffer, and of these the ones that
      * began with what it held. The others drew over all of that at once. */
     uint32_t deep_scenes, depth_loads;
+    /* Of wait_us: what the walk itself waited, not the thread of
+     * ge_gxm_set_thread beside it. And the time sceGxmBeginScene took, on
+     * either: it waits by itself where a render target has too many scenes. */
+    uint32_t walk_wait_us, begin_us;
 } GeGxmWork;
 /* (Complete once the frame has ended.) */
 void ge_gxm_work(const GeGxm *, GeGxmWork *);
