@@ -141,7 +141,7 @@ impl TextureCache {
             let (address,len) = self.owed[i];
             let from = if skip == 0 { 0 } else { (skip*128-address%128).min(len) };
             skip = 0;
-            let bytes = (host.read)(host.user,address+from,len-from);
+            let bytes = (host.read)(host.guest,address+from,len-from);
             if bytes.is_null() || from == len { continue }
             let mut out = [0;128];
             for part in unsafe { slice::from_raw_parts(bytes,(len-from) as usize) }.chunks(128).enumerate() {
@@ -156,7 +156,7 @@ impl TextureCache {
         if len < (LINES+1)*128 { return false }
         let last = (address+len-1)&!127;
         let first = last-(LINES-1)*128;
-        let bytes = (host.read)(host.user,first,address+len-first);
+        let bytes = (host.read)(host.guest,first,address+len-first);
         if bytes.is_null() { return false }
         let bytes = unsafe { slice::from_raw_parts(bytes,(address+len-first) as usize) };
         // What follows it in its last line may have been read before.
