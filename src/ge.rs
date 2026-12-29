@@ -3976,6 +3976,19 @@ impl Visitor<'_> {
                 let bl = Vertex { x: x0, y: y1, u:u0, v:v1, ..b };
                 let br = Vertex { x: x1, y: y1, u:u1, v:v1, ..b };
                 if textured {
+                    // Where the sampler mixes texels, one on the screen has its
+                    // coordinates as they are: the GE's own rounding is far
+                    // less than what the mixing changes. (One that is turned
+                    // has them the other way round.)
+                    if together && linear && !through && (a.x < b.x) == (a.y < b.y) && in_range(&[tl, br]) {
+                        let (u0, _) = uv(x0, y0);
+                        let (tl, bl) = (Vertex { u: u0, ..tl }, Vertex { u: u0, ..bl });
+                        batch[n..n+6].copy_from_slice(&[tl, tr, bl, tr, br, bl]);
+                        n += 6;
+                        wrote_target = true;
+                        if n == batch.len() { submit(&batch[..], &[], NO_ORDER, None)?; n = 0; }
+                        continue;
+                    }
                     let parts = sprite_uv_planes(&a, &b, through, tw, th);
                     // The quick programs need nothing of a sprite's own: all
                     // that read the same texels from memory are one draw.
