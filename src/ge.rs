@@ -1107,6 +1107,40 @@ fn elsewhere(ge: &GeState, &(_, buffer, row, column, w, h): &(usize,Surface,u32,
         .all(|(at, pitch)| { let at = at & (vram::VRAM-1); at >= end || at + rows*pitch <= first })
 }
 
+/// The format of a vertex that is only a place on the screen, in 16 bits.
+const BARE: u32 = 0x80_0100;
+/// An upright rectangle on the screen at one depth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Block { left: u16, top: u16, right: u16, bottom: u16, z: u16 }
+impl Block {
+    /// What a strip covers whose vertices are the upper and the lower ends of
+    /// upright lines, each further right than the one before.
+    fn of(strip: &[[u8; 6]]) -> Option<Self> {
+        let read = |v: &[u8; 6]| [0, 2, 4].map(|k| u16::from_le_bytes([v[k], v[k + 1]]));
+        let ([left, top, z], [_, bottom, _]) = (read(strip.first()?), read(strip.get(1)?));
+        let mut right = None;
+        for line in strip.chunks(2) {
+            let ([x, y, z0], [below, end, z1]) = (read(&line[0]), read(line.get(1)?));
+            if x != below || (y, end, z0, z1) != (top, bottom, z, z) || right.is_some_and(|right| x <= right) { return None }
+            right = Some(x);
+        }
+        // (Past 1024 the numbers are negative sooner or later.)
+        let right = right.filter(|&right| right > left && right <= 1024 && top < bottom && bottom <= 1024)?;
+        Some(Self { left, top, right, bottom, z })
+    }
+    /// Takes in one that lies right below.
+    fn goes_on(&mut self, next: &Self) -> bool {
+        let joins = (next.left, next.right, next.top, next.z) == (self.left, self.right, self.bottom, self.z);
+        if joins { self.bottom = next.bottom; }
+        joins
+    }
+    /// Its corners as the four vertices of a strip.
+    fn strip(&self) -> [u32; 6] {
+        let [left, top, right, bottom, z] = [self.left, self.top, self.right, self.bottom, self.z].map(u32::from);
+        [left | top << 16, z | left << 16, bottom | z << 16, right | top << 16, z | right << 16, bottom | z << 16]
+    }
+}
+
 /// Whether video memory may hold something else in these places than when
 /// `Vram::written` was `then`.
 fn changed(sources: &[(u32,u32)], then: u32, vram: &Vram) -> bool {
@@ -1980,7 +2014,7 @@ impl Visitor<'_> {
         if !self.meshes { return Some(MeshesOff) }
         if !matches!(prim, 3..=5) { return Some(if prim == 7 { Unclassified } else { Format }) }
         if count < 3 { return Some(TooFew) }
-        if ge.is_clear_mode() { return Some(Clear) }
+        if ge.is_clear_mode() { return if prim == 4 && f.0 == BARE { None } else { Some(Clear) } }
         if self.scratch.waiting != 0 { return None }
         // A flat triangle takes just its provoking vertex's colour.
         if f.0 & 0x180 == 0 { return Some(Format) }
@@ -1991,8 +2025,8 @@ impl Visitor<'_> {
         None
     }
 
-    /// Whether a PRIM is one to draw as a mesh of the backend's, or already
-    /// lies on the screen: it then waits for others that differ in nothing but
+    /// Whether a PRIM is one to draw as a mesh of the backend's, already lies
+    /// on the screen or may clear a rectangle: it then waits for others that differ in nothing but
     /// their vertices.
     fn waits(&mut self, data: u32, ge: &GeState) -> bool {
         let (prim, count) = (data >> 16 & 7, data & 65535);
@@ -2046,9 +2080,44 @@ impl Visitor<'_> {
         self.draw(piece.prim << 16 | piece.count, ge, mem, None).map(|_| ())
     }
 
+    /// Clears with the PRIMs that wait. Games clear the screen in strips of
+    /// narrow columns, one below the other: what those cover together is one
+    /// rectangle, every pixel of it once.
+    fn clear_pieces(&mut self, count: usize, ge: &mut GeState, mem: &mut impl PspMemory) -> Result<(), i32> {
+        let _why = prof::fallback(|| prof::Fallback::Clear);
+        let mut all: Option<Block> = None;
+        for i in 0..=count {
+            let piece = (i < count).then(|| self.scratch.pieces[i]);
+            let block = piece.and_then(|piece| self.block(&piece, ge));
+            if let (Some(before), Some(block)) = (&mut all, &block) { if before.goes_on(block) { continue } }
+            if let Some(block) = all.take() {
+                let corners = block.strip();
+                let mut view = patch::CurveMemory { inner: mem, vertices: &corners, indices: &[] };
+                let before = core::mem::replace(&mut self.tile, [(corners.as_ptr().cast(), size_of_val(&corners)), (core::ptr::null(), 0)]);
+                let drawn = self.draw_piece(&mesh::Piece { prim: 4, count: 4, vertices: patch::VERTEX_BASE, indices: 0 }, ge, &mut view);
+                self.tile = before;
+                drawn?;
+            }
+            all = block;
+            if let (Some(piece), None) = (piece, &all) { self.draw_piece(&piece, ge, mem)?; }
+        }
+        Ok(())
+    }
+    /// The rectangle a strip covers, if its vertices are `BARE` and it is one
+    /// of columns side by side.
+    fn block(&self, piece: &mesh::Piece, ge: &GeState) -> Option<Block> {
+        let (at, size) = (physical(piece.vertices), ge.vertex_layout().size);
+        // (What the list drew into video memory may not be there yet.)
+        if piece.prim != 4 || piece.count < 4 || piece.count % 2 != 0 || size != 6 || at < 0x0800_0000 { return None }
+        let p = self.look(at, 6*piece.count);
+        if p.is_null() { return None }
+        Block::of(unsafe { slice::from_raw_parts(p.cast::<[u8; 6]>(), piece.count as usize) })
+    }
+
     fn draw_pieces(&mut self, count: usize, ge: &mut GeState, mem: &mut impl PspMemory) -> Result<(), i32> {
         let _in = section(Section::Join);
         prof::count(Count::Pieces, count as u32);
+        if ge.is_clear_mode() { return self.clear_pieces(count, ge, mem) }
         let f = ge.vertex_format();
         let float24 = |r: u8| nativeres_core::ge_state::float24(ge.used(r));
         let (scale, centre) = ([0x42, 0x43, 0x44].map(float24), [0x45, 0x46, 0x47].map(float24));
@@ -6042,6 +6111,52 @@ mod tests {
             // A batch takes 192, and the next starts with two of them again.
             assert!(once <= 2*(squares as usize+1) + 2*(squares as usize/95 + 1), "{once}");
         }
+    }
+    /// Strips of columns that clear one rectangle between them are drawn as
+    /// that, and any others as they are.
+    #[test]
+    fn strips_that_clear_a_rectangle_are_one() {
+        let run = |strips: &[&[[u32; 3]]], quick: i32| {
+            let mut rig = Rig::new();
+            let mut list = vec![0x9c00_0000, 0x9d04_0200, 0xd200_0003, 0x1600_0000 | 271<<10 | 479, 0xd500_0000 | 271<<10 | 479, 0xd300_0501,
+                0x1200_0000 | BARE, 0x1008_0000];
+            for (i, strip) in strips.iter().enumerate() {
+                let at = 0x400 + 0x200*i;
+                list.extend([0x0100_0000 | at as u32, 0x0404_0000 | strip.len() as u32]);
+                let mut halves = strip.concat(); halves.resize(halves.len().next_multiple_of(2), 0);
+                rig.words(at, &halves.chunks(2).map(|c| c[0] | c[1] << 16).collect::<Vec<_>>());
+            }
+            list.extend([0x0f00_0000, 0x0c00_0000]);
+            rig.words(0, &list);
+            let mut ge = Ge::new();
+            unsafe { ge_quick(&mut ge, quick); }
+            assert_eq!(unsafe { ge_start(&mut ge, BASE) }, 0);
+            assert_eq!(rig.run(&mut ge, 0, 1000), 0);
+            // (How many vertices, and how often each pixel is covered.)
+            let mut covered = vec![0u8; 480*272];
+            for t in rig.draws.chunks(3) {
+                let (low, high) = (|k: fn(&Vertex) -> f32| t.iter().map(k).fold(f32::MAX, f32::min), |k: fn(&Vertex) -> f32| t.iter().map(k).fold(f32::MIN, f32::max));
+                let side = |a: &Vertex, b: &Vertex, x: f32, y: f32| (b.x-a.x)*(y-a.y) - (b.y-a.y)*(x-a.x);
+                for y in low(|v| v.y).max(0.0) as usize..(high(|v| v.y) as usize).min(272) { for x in low(|v| v.x).max(0.0) as usize..(high(|v| v.x) as usize).min(480) {
+                    // (Off the diagonals.)
+                    let (px, py) = (x as f32 + 0.501, y as f32 + 0.4987);
+                    let s = [side(&t[0], &t[1], px, py), side(&t[1], &t[2], px, py), side(&t[2], &t[0], px, py)];
+                    if s.iter().all(|&s| s >= 0.0) || s.iter().all(|&s| s <= 0.0) { covered[480*y + x] += 1; }
+                } }
+            }
+            (rig.draws.len(), covered)
+        };
+        let ladder = |top: u32, bottom: u32, z: u32| (0..=30).flat_map(|i| [[16*i, top, z], [16*i, bottom, z]]).collect::<Vec<_>>();
+        let (a, b, c) = (ladder(0, 32, 9), ladder(32, 64, 9), ladder(64, 100, 9));
+        let (one, pixels) = run(&[&a, &b, &c], 3);
+        assert_eq!((one, &pixels), (6, &run(&[&a, &b, &c], 0).1));
+        assert!(pixels[..480*100].iter().all(|&n| n == 1) && pixels[480*100..].iter().all(|&n| n == 0));
+        // Not at another depth, nor with a gap, nor a crooked or a short one.
+        assert_eq!(run(&[&a, &ladder(32, 64, 8)], 3).0, 12);
+        assert_eq!(run(&[&a, &c], 3).0, 12);
+        let mut crooked = b.clone(); crooked[9][1] = 60;
+        assert_eq!(run(&[&a, &crooked, &c], 3).0, 6 + run(&[&crooked], 0).0 + 6);
+        assert_eq!(run(&[&b[..61]], 3).0, run(&[&b[..61]], 0).0);
     }
     /// A texture declared larger than the drawn buffer it is: triangles on the
     /// screen go to the backend as they are if they sample only what the
