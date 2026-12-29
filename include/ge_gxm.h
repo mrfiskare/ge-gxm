@@ -143,6 +143,10 @@ typedef struct {
      * ge_gxm_set_thread beside it. And the time sceGxmBeginScene took, on
      * either: it waits by itself where a render target has too many scenes. */
     uint32_t walk_wait_us, begin_us;
+    /* Those of `scenes` that kept the depth they left, and those begun because
+     * a draw needed depth that the scene before had not: the backend counts on
+     * a scene to use it as the same one of the last frame did. */
+    uint32_t depth_stores, depth_late;
 } GeGxmWork;
 /* (Complete once the frame has ended.) */
 void ge_gxm_work(const GeGxm *, GeGxmWork *);

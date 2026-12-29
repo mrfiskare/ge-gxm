@@ -29,7 +29,11 @@ enum { BATCH_MAX_TRIS = 256, INDEX_COUNT = BATCH_MAX_TRIS * 3, INDEX_BYTES = IND
     MESH_PROGRAMS = 27, MESH_FORMATS = 128, MESH = 4,
     /* The draws that wait (Queued), and how many the thread is told of at once. */
     QUEUE_BYTES = 128*1024, TELL_BYTES = 8*1024,
-    MAX_ARENA_SEGMENTS = 16 };
+    MAX_ARENA_SEGMENTS = 16,
+    /* Scenes of a frame whose use of depth is remembered. */
+    PASSES = 48,
+    /* What a scene does with depth, or 0. */
+    TESTED = 1, WRITTEN = 2 };
 #ifndef ENABLE_LIN_BATCH
 #define ENABLE_LIN_BATCH 0
 #endif
@@ -175,6 +179,13 @@ struct GeGxm {
     Depth *deep;
     /* What the draw at hand is sure to write depth to, in every pixel. */
     float buried[4];
+    /* What the draw under way needs of depth, what the open scene has, and
+     * whether that is less. */
+    unsigned need, has, late;
+    /* The scenes of the last frame, which one frame after the other has much
+     * the same: each buffer's first, second and so on. What a scene did with
+     * depth then is what this one gets. */
+    struct Pass { GeSurface of; uint32_t nth; uint8_t seen, last, now; } passes[PASSES], *pass;
     /* Draws of the open scene that tested depth, and that wrote it. */
     uint32_t depth_tests, depth_writes;
     int depth_loaded;
@@ -223,6 +234,40 @@ struct GeGxm {
 };
 
 static int flush_batch(GeGxm *g);
+
+static int same_buffer(const GeSurface *a, const GeSurface *b) {
+    return a->address == b->address && a->stride == b->stride && a->format == b->format;
+}
+/* The next scene that draws into this buffer. NULL if there are too many. */
+static struct Pass *next_pass(GeGxm *g, const GeSurface *target) {
+    struct Pass *free_one = NULL;
+    uint32_t nth = 0;
+    for (unsigned i = 0; i < PASSES; ++i) nth += g->passes[i].seen && same_buffer(&g->passes[i].of, target);
+    for (unsigned i = 0; i < PASSES; ++i) {
+        struct Pass *p = &g->passes[i];
+        if (!p->of.stride) { if (!free_one) free_one = p; continue; }
+        if (p->nth == nth && same_buffer(&p->of, target)) { p->seen = 1; return p; }
+    }
+    if (free_one) *free_one = (struct Pass){.of = *target, .nth = nth, .seen = 1,
+#ifndef GE_TEST_DEPTH
+        .last = WRITTEN,
+#endif
+    };
+    return free_one;
+}
+static void passes_end(GeGxm *g) {
+    for (unsigned i = 0; i < PASSES; ++i) {
+        struct Pass *p = &g->passes[i];
+        if (!p->seen) memset(p, 0, sizeof *p);
+#ifdef GE_TEST_DEPTH
+        /* For tests: every scene finds out late. */
+        p->now = 0;
+#endif
+        p->last = p->now;
+        p->seen = p->now = 0;
+    }
+    g->pass = NULL;
+}
 
 /* Room for all the uniforms of a fragment program, `fs[fragment]`. */
 static int uniforms(GeGxm *g, unsigned fragment, void **out) {
@@ -1065,6 +1110,16 @@ static int begin(GeGxm *g, const GeSurface *target) {
     Color *color = surfaces_color(&g->surfaces, target);
     Depth *depth = surfaces_deep(target) ? surfaces_depth(&g->surfaces, target) : NULL;
     if (!color) return -24;
+    /* Moving all of a buffer's depth to the GPU's tiles and back takes longer
+     * than many a scene's draws. One that turns out to need more than the last
+     * frame's did goes on as another scene, which is the same one here. */
+    if (!g->late || !g->pass) g->pass = next_pass(g, target);
+    g->has = g->late || !g->pass ? WRITTEN : g->pass->last;
+    if (g->has < g->need) g->has = g->need;
+    if (depth && depth->fresh && g->has) g->has = WRITTEN;
+    if (!g->has) depth = NULL;
+    g->work.depth_late += g->late;
+    g->late = 0;
     uint32_t w = color->is.stride*g->scale, h = color->is.height*g->scale;
     if (!surfaces_shape_exists(&g->surfaces, w, h)) {
         rc = end(g);
@@ -1076,12 +1131,16 @@ static int begin(GeGxm *g, const GeSurface *target) {
     int load = depth && !depth->fresh && !inside(depth->written, g->buried);
     if (depth) sceGxmDepthStencilSurfaceSetForceLoadMode(&depth->surface,
         load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+    /* (Depth no draw writes is in memory already.) */
+    if (depth) sceGxmDepthStencilSurfaceSetForceStoreMode(&depth->surface,
+        g->has == WRITTEN ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
     uint32_t from = g->clock ? g->clock() : 0;
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, depth ? &depth->surface : NULL);
     if (g->clock) g->work.begin_us += g->clock() - from;
     if (rc) return rc;
     g->work.deep_scenes += !!depth;
     g->work.depth_loads += load;
+    g->work.depth_stores += depth && g->has == WRITTEN;
     g->depth_loaded = load;
     g->depth_tests = g->depth_writes = 0;
     g->open = 1;
@@ -1236,9 +1295,6 @@ static void join(float to[4], const float part[4]) {
         if (part[j+2] > to[j+2]) to[j+2] = part[j+2];
     }
 }
-static int same_buffer(const GeSurface *a, const GeSurface *b) {
-    return a->address == b->address && a->stride == b->stride && a->format == b->format;
-}
 
 /* Copies rows [row0, row1) of a buffer to where a draw into it can sample it.
  * When preserve is set, rows outside [row0, row1) stay as previously copied
@@ -1370,6 +1426,7 @@ int ge_gxm_begin(GeGxm *g, unsigned s) {
     g->scale = g->surfaces.scale = s;
     if (g->kept.room) ge_room_frame(g->kept.room);
     if (g->meshes.room) ge_room_frame(g->meshes.room);
+    passes_end(g);
     memset(&g->work, 0, sizeof g->work);
     g->meshes.again = g->meshes.put = 0;
     g->scene_from = g->work;
@@ -2120,7 +2177,10 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     if (!r->depth_write || r->depth_test || r->pixel[5][3] + r->pixel[6][3] > 0.5f || !solid(vertices, count, r, g->buried))
         memcpy(g->buried, nowhere, sizeof nowhere);
     /* The scene follows the buffer the draw draws into. */
-    if (!g->open || !same_buffer(&g->target, &r->target)
+    g->need = r->depth_write ? WRITTEN : r->depth_test ? TESTED : 0;
+    g->late = g->open && g->need > g->has && same_buffer(&g->target, &r->target)
+        && g->target.depth == r->target.depth && g->target.depth_stride == r->target.depth_stride;
+    if (!g->open || g->late || !same_buffer(&g->target, &r->target)
         || overlap(g->covers, g->taken) || g->target.depth != r->target.depth || g->target.depth_stride != r->target.depth_stride) {
         int rc = begin(g, &r->target);
         if (rc) return rc;
@@ -2141,6 +2201,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     }
     if (r->shader == 5) return count > INDEX_COUNT ? -47 : recast(g, vertices, count, r);
     if (g->bare && (r->depth_test || r->depth_write)) return -27;
+    if (g->pass && g->pass->now < g->need) g->pass->now = g->need;
     g->depth_tests += !!r->depth_test;
     if (r->depth_write) {
         const float part[4] = {r->scissor[0], r->scissor[1], r->scissor[2] + 1.0f, r->scissor[3] + 1.0f};
