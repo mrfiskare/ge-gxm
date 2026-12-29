@@ -200,6 +200,8 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, G
         threaded = 1;
     }
     CALL(ge_gxm_begin(backend, scale));
+    /* (Nothing but a job's lists changes memory while they run.) */
+    if (threaded && !job) ge_gxm_ahead(backend, ge, read, user);
     /* A job's list stops wherever the CPU wrote to memory between draws. */
     uint32_t stall = job ? job->next(job->user) : 0;
     int rc;

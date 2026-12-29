@@ -90,6 +90,12 @@ void ge_gxm_set_ahead(GeGxm *, unsigned scenes);
  * least 128 KiB, which quick mode takes anyway. The context is that thread's
  * until ge_gxm_end or ge_gxm_end_async returns. Not while a scene is open. */
 int ge_gxm_set_thread(GeGxm *, int cores, int priority, uint32_t queue_bytes);
+/* Has that thread look through what the last frame read whenever it has no
+ * draws to make (ge_ahead_begin): once per frame, after ge_gxm_begin and
+ * ge_memory and before the first list. Until ge_gxm_end, ge_gxm_end_async or
+ * ge_gxm_forget it calls `read` beside the walk's own callbacks, so the two
+ * can't share a buffer. Does nothing without the thread. */
+void ge_gxm_ahead(GeGxm *, Ge *, GeRead read, void *user);
 /* In the quick mode draws may be made later than the run that has them, so
  * what goes wrong with one may only be told by a later call, at the latest by
  * the one that ends the frame. */
@@ -147,6 +153,9 @@ typedef struct {
      * a draw needed depth that the scene before had not: the backend counts on
      * a scene to use it as the same one of the last frame did. */
     uint32_t depth_stores, depth_late;
+    /* Ranges of memory the thread had looked through before the walk asked for
+     * them (ge_gxm_ahead), and those the walk had to. */
+    uint32_t ahead_found, ahead_missed;
 } GeGxmWork;
 /* (Complete once the frame has ended.) */
 void ge_gxm_work(const GeGxm *, GeGxmWork *);

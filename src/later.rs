@@ -102,6 +102,12 @@ impl Later {
         }
     }
 }
+/// Where in main memory the bytes at this address are, if they wait to be
+/// copied from there. `user` is that of `read`.
+pub(crate) fn source(user: *mut c_void, address: u32, bytes: u32) -> Option<u32> {
+    let (later, at) = (unsafe { &*user.cast::<Later>() }, offset(address, bytes)?);
+    later.copies[..later.count].iter().find(|copy| copy.to <= at && at + bytes <= copy.to + copy.bytes).map(|copy| copy.from + (at - copy.to))
+}
 fn in_vram(address: u32) -> bool { address & 0x3f80_0000 == 0x0400_0000 }
 
 pub(crate) extern "C" fn read(user: *mut c_void, address: u32, bytes: u32) -> *const u8 {

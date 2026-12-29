@@ -74,6 +74,7 @@ typedef struct { uint32_t bytes, count, index_count; Texture *held; GeHeld *held
 #define NO_DRAW 0xffffffffu
 static int drain(GeGxm *g);
 static void draw_thread_ends(GeGxm *g);
+static void ahead_ends(GeGxm *g);
 struct GeGxm {
     SceGxmContext *ctx;
     /* Draws not made yet (Queued): how many bytes have been put there, how many
@@ -93,6 +94,8 @@ struct GeGxm {
         uint32_t asleep, waiting, wanted, quit;
         /* The thread makes the draws under way, not the walk. */
         int beside;
+        /* What it does when there are none (ge_gxm_ahead), or NULL. */
+        GeAhead *ahead;
     } queue;
     SceGxmShaderPatcher *patch;
     SceGxmShaderPatcherId ids[QUICK_IDS+QUICK_PROGRAMS];
@@ -1024,6 +1027,7 @@ void ge_gxm_set_notification(GeGxm *g, volatile uint32_t *slot) {
 
 int ge_gxm_end_async(GeGxm *g, uint32_t *fence_out) {
     if (!g) return -1;
+    ahead_ends(g);
     int late = drain(g);
     g->queue.error = 0;
     int rc = end_async_internal(g, fence_out);
@@ -1435,6 +1439,7 @@ int ge_gxm_begin(GeGxm *g, unsigned s) {
 }
 int ge_gxm_end(GeGxm *g) {
     if (!g) return -1;
+    ahead_ends(g);
     int late = drain(g);
     g->queue.error = 0;
     int rc = end(g);
@@ -1450,6 +1455,7 @@ int ge_gxm_pixels(GeGxm *g, unsigned width, unsigned height, const uint32_t **pi
 }
 void ge_gxm_forget(GeGxm *g) {
     if (!g) return;
+    ahead_ends(g);
     drain(g);
     g->queue.error = 0;
     end(g);
@@ -2850,6 +2856,8 @@ static int draw_thread(unsigned bytes, void *argument) {
             continue;
         }
         if (__atomic_load_n(&g->queue.quit, __ATOMIC_SEQ_CST)) return 0;
+        GeAhead *ahead = __atomic_load_n(&g->queue.ahead, __ATOMIC_ACQUIRE);
+        if (ahead && ge_ahead_work(ahead)) continue;
         __atomic_store_n(&g->queue.asleep, 1, __ATOMIC_SEQ_CST);
         if ((__atomic_load_n(&g->queue.told, __ATOMIC_SEQ_CST) != g->queue.made || __atomic_load_n(&g->queue.quit, __ATOMIC_SEQ_CST))
             && __atomic_exchange_n(&g->queue.asleep, 0, __ATOMIC_SEQ_CST)) continue;
@@ -2859,6 +2867,24 @@ static int draw_thread(unsigned bytes, void *argument) {
 static void tell(GeGxm *g) {
     __atomic_store_n(&g->queue.told, g->queue.put, __ATOMIC_SEQ_CST);
     if (__atomic_exchange_n(&g->queue.asleep, 0, __ATOMIC_SEQ_CST)) sceKernelSignalSema(g->queue.more, 1);
+}
+/* Has it look through memory while it waits for draws. */
+void ge_gxm_ahead(GeGxm *g, Ge *ge, GeRead read, void *user) {
+    if (!g || !ge || !read || !g->queue.thread) return;
+    ahead_ends(g);
+    __atomic_store_n(&g->queue.ahead, ge_ahead_begin(ge, read, user), __ATOMIC_RELEASE);
+    tell(g);
+}
+/* What it reads may go after this. */
+static void ahead_ends(GeGxm *g) {
+    GeAhead *ahead = g->queue.ahead;
+    if (!ahead) return;
+    while (ge_ahead_end(ahead)) sceKernelDelayThread(50);
+    uint32_t counts[2];
+    ge_ahead_counts(ahead, counts);
+    g->work.ahead_found = counts[0];
+    g->work.ahead_missed = counts[1];
+    __atomic_store_n(&g->queue.ahead, NULL, __ATOMIC_RELEASE);
 }
 /* Has every draw put before `until` made. */
 static void draws_made(GeGxm *g, uint32_t until) {
@@ -2990,6 +3016,7 @@ static int queued_draw(void *p, const GeVertex *vertices, uint32_t count, const 
 /* Without a thread, or before it is given up. */
 static void draw_thread_ends(GeGxm *g) {
     if (!g->queue.thread) return;
+    ahead_ends(g);
     drain(g);
     __atomic_store_n(&g->queue.quit, 1, __ATOMIC_SEQ_CST);
     tell(g);

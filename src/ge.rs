@@ -4,6 +4,7 @@
 
 #[cfg(all(target_os = "vita", target_feature = "neon"))]
 mod copy;
+mod ahead;
 mod geclip;
 mod kept;
 mod later;
@@ -922,7 +923,7 @@ impl Ge {
 }
 #[no_mangle]
 pub unsafe extern "C" fn ge_destroy(ge: *mut Ge) {
-    if !ge.is_null() { ge.drop_in_place(); free(ge.cast()); }
+    if !ge.is_null() { free((*ge).textures.ranges.ahead.cast()); ge.drop_in_place(); free(ge.cast()); }
 }
 
 #[no_mangle]
@@ -964,6 +965,25 @@ pub unsafe extern "C" fn ge_memory(ge: *mut Ge, name: u32) {
 #[no_mangle]
 pub unsafe extern "C" fn ge_memory_changed(ge: *mut Ge) {
     if let Some(ge) = ge.as_mut() { ge.scratch.models.changed(); ge.textures.ranges.changed(); }
+}
+
+/// Starts the digests in advance (ahead.rs) for the frame that begins, and
+/// gives what `ge_ahead_work` and `ge_ahead_end` take, or null (ge.h).
+#[no_mangle]
+pub unsafe extern "C" fn ge_ahead_begin(ge: *mut Ge, read: Option<Read>, user: *mut c_void) -> *mut ahead::Ahead {
+    let (Some(ge), Some(read)) = (ge.as_mut(), read) else { return core::ptr::null_mut() };
+    let ahead = &mut ge.textures.ranges.ahead;
+    if ahead.is_null() { *ahead = ahead::Ahead::new(); }
+    if !ahead.is_null() && ahead::Ahead::end(*ahead) { ahead::Ahead::begin(*ahead, read, user); }
+    *ahead
+}
+#[no_mangle]
+pub unsafe extern "C" fn ge_ahead_work(ahead: *mut ahead::Ahead) -> i32 { i32::from(!ahead.is_null() && ahead::Ahead::work(ahead)) }
+#[no_mangle]
+pub unsafe extern "C" fn ge_ahead_end(ahead: *mut ahead::Ahead) -> i32 { i32::from(!ahead.is_null() && !ahead::Ahead::end(ahead)) }
+#[no_mangle]
+pub unsafe extern "C" fn ge_ahead_counts(ahead: *const ahead::Ahead, out: *mut [u32; 2]) {
+    *out = ahead.as_ref().map_or([0; 2], |ahead| [ahead.taken, ahead.missed]);
 }
 
 #[no_mangle]
@@ -2193,10 +2213,12 @@ impl Visitor<'_> {
         let _in = section(Section::Gather);
         let (mut sums, mut at, mut end) = (kept::EMPTY, first, first);
         let mut bytes = |at: u32, end: u32, sums: kept::Digest| -> Result<Option<kept::Digest>, i32> {
-            self.vram.clean(&self.host, at, end - at)?;
-            let p = (self.read)(self.guest, at, end - at);
-            if p.is_null() { return Ok(None) }
-            Ok(Some(kept::digest(sums, unsafe { slice::from_raw_parts(p, (end - at) as usize) })))
+            let bytes = end - at;
+            self.vram.clean(&self.host, at, bytes)?;
+            // Where it is still to be copied from, another thread may have
+            // been through it.
+            let from = later::source(self.guest, at, bytes);
+            Ok(self.textures.ranges.digest(from.unwrap_or(at), bytes, None, || (self.read)(self.guest, at, bytes)).map(|one| kept::joined(sums, one)))
         };
         for some in pieces.chunks(16) {
             let mut how = [0; 32];

@@ -137,6 +137,22 @@ int ge_start(Ge *, uint32_t pc);
 void ge_memory(Ge *, uint32_t name);
 /* For such a caller whose memory did change, but for the textures in it. */
 void ge_memory_changed(Ge *);
+/* Lets another thread look through what the last frame read, to tell whether it
+ * is the same in this one: most of what telling that costs is reading memory.
+ * After ge_memory with a new name and before the frame's first list. `read` is
+ * called on the other thread, for guest RAM only: NULL is always a good answer,
+ * and what it gives stays as it is until the next call. The result is what the
+ * next two take, NULL if there is no memory for it. (ge_gxm_ahead does all of
+ * this.) */
+typedef struct GeAhead GeAhead;
+GeAhead *ge_ahead_begin(Ge *, GeRead read, void *user);
+/* By the other thread: does a little, and returns 0 if there is no more. */
+int ge_ahead_work(GeAhead *);
+/* Before memory goes: lets nothing more begin, and returns 1 while the other
+ * thread is still at something. ge_destroy frees it: no thread may work then. */
+int ge_ahead_end(GeAhead *);
+/* What the lists since ge_ahead_begin found done, and what not. */
+void ge_ahead_counts(const GeAhead *, uint32_t out[2]);
 /* Between lists: puts the registers and matrices aside, and back, as
  * sceGeSaveContext and sceGeRestoreContext or a list with a context of its own
  * do. `slot` is below GE_SAVED_STATES; one never saved holds a reset's state,

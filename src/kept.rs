@@ -8,7 +8,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use core::simd::{cmp::{SimdPartialEq, SimdPartialOrd}, simd_swizzle, u16x8, u32x4, u64x2, Select};
 use super::{free, malloc};
-use crate::vram::Vram;
+use crate::{ahead::Ahead, vram::Vram};
 
 /// Four sums, each of which soon depends on every word before. No step loses
 /// anything, so bytes that differ in one word never have the same digest.
@@ -95,14 +95,17 @@ pub(crate) struct Ranges {
     known: [[(u32, u32, u32, u32, Digest); 2]; Self::COUNT],
     /// Counts the times memory may have changed.
     now: u32,
+    /// What another thread makes in advance, or null.
+    pub ahead: *mut Ahead,
 }
 impl Ranges {
     const COUNT: usize = 128;
-    pub const NONE: Self = Self { known: [[(0, 0, 0, 0, EMPTY); 2]; Self::COUNT], now: 1 };
+    pub const NONE: Self = Self { known: [[(0, 0, 0, 0, EMPTY); 2]; Self::COUNT], now: 1, ahead: core::ptr::null_mut() };
     pub fn changed(&mut self) {
+        if let Some(ahead) = unsafe { self.ahead.as_mut() } { ahead.changed(); }
         self.now = self.now.wrapping_add(1);
         // Once around, what is old would seem new.
-        if self.now == 0 { *self = Self::NONE; }
+        if self.now == 0 { *self = Self { ahead: self.ahead, ..Self::NONE }; }
     }
     /// Of `len` bytes at `address`, which `read` finds. Those in video memory
     /// are only remembered with `vram`, where guest memory has them.
@@ -116,9 +119,12 @@ impl Ranges {
         if holds(&known[0]) { return Some(known[0].4) }
         known.swap(0, 1);
         if holds(&known[0]) { return Some(known[0].4) }
-        let bytes = read();
-        if bytes.is_null() { return None }
-        let sums = digest(EMPTY, unsafe { core::slice::from_raw_parts(bytes, len as usize) });
+        let ahead = unsafe { self.ahead.as_mut() }.filter(|_| plain).and_then(|ahead| ahead.take(address, len));
+        let sums = if let Some(sums) = ahead { sums } else {
+            let bytes = read();
+            if bytes.is_null() { return None }
+            digest(EMPTY, unsafe { core::slice::from_raw_parts(bytes, len as usize) })
+        };
         if plain || vram.is_some() { known[0] = (address, len, now, vram.map_or(0, Vram::written), sums); }
         Some(sums)
     }
