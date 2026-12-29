@@ -2546,7 +2546,7 @@ impl Visitor<'_> {
         self.draw_triangles(triangles, ge, mem)
     }
 
-    /// Splits unskinned transformed `Unsure` parts per triangle in exact
+    /// Splits transformed `Unsure` parts per triangle in exact
     /// order: frustum-culled triangles are dropped, safe triangles go to the
     /// GPU via `draw_whole`, and only remaining unsafe triangles stay on CPU.
     fn emit_unsure(&mut self, parts: core::ops::Range<usize>, ge: &mut GeState, mem: &mut impl PspMemory, index_size: u32, view: &mesh::View) -> Result<(), i32> {
@@ -2561,6 +2561,7 @@ impl Visitor<'_> {
         let indices: &[u8] = if index_size == 0 { &[] } else { self.scratch.packed_indices.room(Packing::INDICES as usize).ok_or(-6)? };
         let tri_room = self.scratch.triangles.room(6 * Packing::TRIANGLES as usize).ok_or(-6)?;
         let tri_buf = unsafe { slice::from_raw_parts_mut(tri_room.as_mut_ptr().cast::<u16>(), 3 * Packing::TRIANGLES as usize) };
+        let skin = f.has_weights().then(|| mesh::Skin::of(f, &ge.matrices.bones, pos_off));
         let mut corners = [CornerState::NONE; 256];
         let mut tri_len = 0usize;
         let mut is_gpu = false;
@@ -2608,6 +2609,7 @@ impl Visitor<'_> {
                     unsafe { packed.as_ptr().add(part.first as usize * stride + pos_off) },
                     stride,
                     part.vertices as usize,
+                    skin.as_ref(),
                     &mut corners,
                 );
                 if all_past != 0 { continue; }
@@ -2694,7 +2696,7 @@ impl Visitor<'_> {
                 Outside => { from += 1; continue }
                 Unsure => {
                     let run = self.scratch.parts[from..n].iter().take_while(|part| part.verdict == Unsure && part.vertices != 0).count();
-                    if run > 0 && !ge.vertex_format().is_through() && !ge.vertex_format().has_weights() {
+                    if run > 0 && !ge.vertex_format().is_through() {
                         self.emit_unsure(from..from + run, ge, mem, index_size, view)?;
                         from += run;
                         continue
