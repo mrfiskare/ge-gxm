@@ -315,12 +315,12 @@ impl View {
     }
     pub(crate) fn scissor(&self) -> [f32; 4] { self.scissor }
     pub(crate) fn tall(&self) -> f32 { self.tall }
-    /// Classifies `n` untransformed, unskinned vertices for per-triangle
-    /// frustum culling and GPU admission. `at` points to vertex 0's position
-    /// field with 16 readable bytes from each position (as `Packing::ROOM`
-    /// guarantees). Returns `(all_past_mask, all_safe)`.
-    pub(crate) fn classify_vertices(&self, f: VertexFormat, at: *const u8, stride: usize, n: usize, out: &mut [CornerState]) -> (u8, bool) {
-        debug_assert!(n <= out.len() && !f.is_through() && !f.has_weights());
+    /// Classifies `n` untransformed vertices for per-triangle frustum culling
+    /// and GPU admission. `at` points to vertex 0's position field with 16
+    /// readable bytes from each position (as `Packing::ROOM` guarantees).
+    /// `skin` moves those with weights. Returns `(all_past_mask, all_safe)`.
+    pub(crate) fn classify_vertices(&self, f: VertexFormat, at: *const u8, stride: usize, n: usize, skin: Option<&Skin>, out: &mut [CornerState]) -> (u8, bool) {
+        debug_assert!(n <= out.len() && !f.is_through() && f.has_weights() == skin.is_some());
         let splat = f32x4::splat;
         let rows: [[f32; 4]; 4] = core::array::from_fn(|r| {
             [self.columns[0].to_array()[r], self.columns[1].to_array()[r], self.columns[2].to_array()[r], self.columns[3].to_array()[r]]
@@ -338,6 +338,7 @@ impl View {
             let mut px = [0.0f32; 4];
             let mut py = [0.0f32; 4];
             let mut pz = [0.0f32; 4];
+            let mut sizes = [splat(0.0); 4];
             for lane in 0..4 {
                 let idx = from + lane.min(count - 1);
                 let ptr = unsafe { at.add(idx * stride) };
@@ -359,9 +360,19 @@ impl View {
                         }
                     }
                 }
+                if let Some(skin) = skin {
+                    let (moved, size) = unsafe { skin.moves(ptr, [px[lane], py[lane], pz[lane]]) };
+                    [px[lane], py[lane], pz[lane], _] = moved.to_array();
+                    sizes[lane] = size;
+                }
             }
             let (vx, vy, vz) = (f32x4::from_array(px), f32x4::from_array(py), f32x4::from_array(pz));
-            let (ax, ay, az) = (vx.abs(), vy.abs(), vz.abs());
+            let (mut ax, mut ay, mut az) = (vx.abs(), vy.abs(), vz.abs());
+            if skin.is_some() {
+                // What cancels out between bones was rounded at its full size.
+                let of = |k: usize| f32x4::from_array(sizes.map(|size| size.to_array()[k]));
+                (ax, ay, az) = (of(0), of(1), of(2));
+            }
             let clip: [f32x4; 4] = core::array::from_fn(|r| {
                 let m = rows[r];
                 splat(m[0]) * vx + splat(m[1]) * vy + splat(m[2]) * vz + splat(m[3])
@@ -437,6 +448,36 @@ impl View {
             from += 4;
         }
         (all_past, all_safe)
+    }
+}
+
+/// Bones that move vertices.
+pub(crate) struct Skin { bones: [[f32x4; 4]; 8], count: usize, kind: u32, scale: f32, position: usize }
+impl Skin {
+    /// For vertices of this format whose place is `position` bytes behind
+    /// their weights.
+    pub fn of(f: VertexFormat, bones: &[f32; 96], position: usize) -> Self {
+        let of = |bone: &[f32; 12]| [0, 1, 2, 3].map(|k| f32x4::from_array([bone[3*k], bone[3*k + 1], bone[3*k + 2], 0.0]));
+        Self { bones: core::array::from_fn(|i| of(&bones.as_chunks::<12>().0[i])), count: f.weight_count() as usize, kind: f.0 >> 9 & 3, scale: f.weight_scale(), position }
+    }
+    /// Where they move a vertex to, and the size of all that adds up to it.
+    /// `place` is where that lies in memory, `at` what it says.
+    #[inline(always)]
+    unsafe fn moves(&self, place: *const u8, at: [f32; 3]) -> (f32x4, f32x4) {
+        let weights = place.sub(self.position);
+        let (mut sum, mut size) = (f32x4::splat(0.0), f32x4::splat(0.0));
+        for (k, bone) in self.bones[..self.count].iter().enumerate() {
+            let weight = self.scale*match self.kind {
+                1 => f32::from(*weights.add(k)),
+                2 => f32::from(weights.add(2*k).cast::<u16>().read_unaligned()),
+                _ => weights.add(4*k).cast::<f32>().read_unaligned(),
+            };
+            if weight == 0.0 { continue }
+            let terms = [bone[0]*f32x4::splat(at[0]), bone[1]*f32x4::splat(at[1]), bone[2]*f32x4::splat(at[2]), bone[3]];
+            sum += (terms[0] + terms[1] + terms[2] + terms[3])*f32x4::splat(weight);
+            size += (terms[0].abs() + terms[1].abs() + terms[2].abs() + terms[3].abs())*f32x4::splat(weight.abs());
+        }
+        (sum, size)
     }
 }
 
@@ -594,7 +635,7 @@ mod tests {
         bytes.resize(bytes.len() + 64, 0);
         let f32_fmt = VertexFormat(3 << 7);
         let mut out = [CornerState::NONE; 6];
-        let (all_past, all_safe) = v_clip.classify_vertices(f32_fmt, bytes.as_ptr(), 16, 6, &mut out);
+        let (all_past, all_safe) = v_clip.classify_vertices(f32_fmt, bytes.as_ptr(), 16, 6, None, &mut out);
         assert_eq!(all_past, 0);
         assert!(!all_safe);
         assert_ne!(out[0].flags & CornerState::SAFE, 0);
@@ -611,7 +652,7 @@ mod tests {
 
         // With near = false, behind-camera vertex gets W_NONPOS.
         let mut out_nc = [CornerState::NONE; 6];
-        v_noclip.classify_vertices(f32_fmt, bytes.as_ptr(), 16, 6, &mut out_nc);
+        v_noclip.classify_vertices(f32_fmt, bytes.as_ptr(), 16, 6, None, &mut out_nc);
         assert_ne!(out_nc[1].flags & CornerState::W_NONPOS, 0);
         assert_eq!(out_nc[1].flags & CornerState::SAFE, 0);
 
@@ -628,12 +669,12 @@ mod tests {
         for p in &edge_pos { for c in p { ebytes.extend_from_slice(&c.to_le_bytes()); } }
         ebytes.resize(ebytes.len() + 64, 0);
         let mut eout = [CornerState::NONE; 4];
-        v_far.classify_vertices(f32_fmt, ebytes.as_ptr(), 16, 4, &mut eout);
+        v_far.classify_vertices(f32_fmt, ebytes.as_ptr(), 16, 4, None, &mut eout);
         assert_ne!(eout[0].flags & CornerState::SAFE, 0);
         assert_eq!(eout[1].reason, Fallback::FarPlane);
         assert_eq!(eout[2].reason, Fallback::Screen);
         let mut dout = [CornerState::NONE; 4];
-        v_depth.classify_vertices(f32_fmt, ebytes.as_ptr(), 16, 4, &mut dout);
+        v_depth.classify_vertices(f32_fmt, ebytes.as_ptr(), 16, 4, None, &mut dout);
         assert_ne!(dout[0].flags & CornerState::SAFE, 0);
         assert_eq!(dout[3].reason, Fallback::Depth);
 
@@ -643,15 +684,67 @@ mod tests {
             i16_buf[2*k..2*k+2].copy_from_slice(&val.to_le_bytes());
         }
         let mut iout = [CornerState::NONE; 1];
-        let (_, safe16) = v_far.classify_vertices(VertexFormat(2 << 7), i16_buf.as_ptr(), 8, 1, &mut iout);
+        let (_, safe16) = v_far.classify_vertices(VertexFormat(2 << 7), i16_buf.as_ptr(), 8, 1, None, &mut iout);
         assert!(safe16);
         assert_ne!(iout[0].flags & CornerState::SAFE, 0);
 
         let mut i8_buf = [0u8; 4 + 64];
         i8_buf[2] = (-64i8) as u8;
-        let (_, safe8) = v_far.classify_vertices(VertexFormat(1 << 7), i8_buf.as_ptr(), 4, 1, &mut iout);
+        let (_, safe8) = v_far.classify_vertices(VertexFormat(1 << 7), i8_buf.as_ptr(), 4, 1, None, &mut iout);
         assert!(safe8);
         assert_ne!(iout[0].flags & CornerState::SAFE, 0);
+    }
+
+    /// Vertices that bones move are judged where these put them.
+    #[test]
+    fn bones_move_what_is_classified() {
+        let mut seed = 7u32;
+        let mut random = |most: f32| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; (seed as f32/u32::MAX as f32*2.0 - 1.0)*most };
+        let view = test_view(true, [0.0, 65536.0]);
+        let (mut safe, mut not) = (0, 0);
+        for round in 0..4000 {
+            let count = 1 + round % 8;
+            // Weights as floats, whole numbers of 16 and of 8 bits.
+            let kind = 1 + round as u32 % 3;
+            let f = VertexFormat(3 << 7 | kind << 9 | (count as u32 - 1) << 14);
+            let bones: [f32; 96] = core::array::from_fn(|_| random(0.7));
+            let position = (f.weight_count()*[0, 1, 2, 4][kind as usize]).next_multiple_of(4) as usize;
+            let (stride, at) = (position + 12, [0; 3].map(|_| random(1.0)));
+            let mut bytes = vec![0u8; 5*stride + 64];
+            let mut place = [0.0f64; 3];
+            for i in 0..5 {
+                let vertex = &mut bytes[i*stride..];
+                for k in 0..count {
+                    let weight = random(0.6).abs();
+                    let exact = match kind {
+                        1 => { let w = (weight*128.0) as u8; vertex[k] = w; f64::from(w)/128.0 }
+                        2 => { let w = (weight*32768.0) as u16; vertex[2*k..2*k+2].copy_from_slice(&w.to_le_bytes()); f64::from(w)/32768.0 }
+                        _ => { vertex[4*k..4*k+4].copy_from_slice(&weight.to_le_bytes()); f64::from(weight) }
+                    };
+                    if i == 4 { for row in 0..3 {
+                        place[row] += exact*(f64::from(bones[12*k + 9 + row]) + (0..3).map(|c| f64::from(bones[12*k + 3*c + row])*f64::from(at[c])).sum::<f64>());
+                    } }
+                }
+                for c in 0..3 { vertex[position + 4*c..position + 4*c + 4].copy_from_slice(&at[c].to_le_bytes()); }
+            }
+            let skin = Skin::of(f, &bones, position);
+            let mut out = [CornerState::NONE; 5];
+            view.classify_vertices(f, unsafe { bytes.as_ptr().add(position) }, stride, 5, Some(&skin), &mut out);
+            let last = &out[4];
+            let inside = place[2] > -1.0 && place[2] < 1.0;
+            if last.flags & CornerState::SAFE != 0 {
+                safe += 1;
+                let (x, y) = (240.0*place[0] + 240.0, 136.0 - 136.0*place[1]);
+                assert!(inside && x > f64::from(last.box_xy[0]) && x < f64::from(last.box_xy[2]) && y > f64::from(last.box_xy[1]) && y < f64::from(last.box_xy[3]), "{place:?} {last_box:?}", last_box = last.box_xy);
+            } else {
+                not += 1;
+                assert!(place[2].abs() > 0.99, "{place:?}");
+            }
+            for plane in 0..6 { if last.flags >> plane & 1 != 0 {
+                assert!([place[0], -place[0], place[1], -place[1], place[2], -place[2]][plane] > 1.0, "{place:?} {plane}");
+            } }
+        }
+        assert!(safe > 1000 && not > 50, "{safe} {not}");
     }
 
     #[test]
