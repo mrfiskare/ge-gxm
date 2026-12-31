@@ -2,6 +2,17 @@
 #include "ge_gxm.h"
 
 int gpu_init(void);
+/* What ge_quick takes, for the lists from here on; -1 for what the app was
+ * built with. */
+void gpu_quick(int how);
+/* How many draws of the last frame were meshes. */
+unsigned gpu_meshes(void);
+/* Room for meshes that stay, 0 for none, and how many of the last frame's lay
+ * there already. */
+#ifndef SUITE_MESHES
+#define SUITE_MESHES 0
+#endif
+unsigned gpu_meshes_held(void);
 int gpu_shutdown(void);
 /* The most guest memory a recorded frame may need (tools/ppplay.py LIMIT). */
 #define JOB_MEMORY (40u*1024u*1024u)

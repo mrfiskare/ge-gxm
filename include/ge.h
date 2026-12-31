@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef GE_H
 #define GE_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +27,31 @@ typedef struct {
     uint32_t depth;
     uint32_t depth_stride;
 } GeSurface;
+/* Triangles whose vertices the backend's GPU moves, lights and textures
+ * itself, with shaders/mesh.cg: `bytes` of them as the game has them, `stride`
+ * apart, with each part at its offset (GE_NOWHERE for one the format has not).
+ * `format` is the GE's VERTEX_TYPE. In through mode the position fields here
+ * are unsigned shorts (the front end checks that signed X/Y are nonnegative).
+ * `lights`, `bones` and `texgen` say which
+ * variant of the program, which reads `vectors` of `uniforms`. `cull` leaves
+ * out the triangles that run clockwise on the screen if 1, the others if 2. */
+#define GE_NOWHERE 0xffffffffu
+typedef struct {
+    const uint8_t *vertices;
+    uint32_t bytes, stride, format;
+    uint32_t position, texcoord, color, normal, weights;
+    uint32_t lights, bones, texgen, cull;
+    const float (*uniforms)[4];
+    uint32_t vectors;
+    /* Names these bytes together with the indices the draw comes with, for the
+     * backend to keep them; 0 for neither. Those of a mesh it still holds
+     * (GeBuffers.mesh_held) need not be there: `vertices` and the indices may
+     * be NULL then, but `bytes` and the number of indices are the same. */
+    uint32_t serial;
+    /* Of a mesh whose vertices are NULL: which of the indices it is held with
+     * the draw begins at. Else 0. */
+    uint32_t first;
+} GeMesh;
 typedef struct {
     uint32_t clear, depth_test, depth_func, depth_write, color_write, blend;
     uint32_t texture_width, texture_height, texture_wrap, texture_levels;
@@ -80,6 +106,13 @@ typedef struct {
      * in whole steps and what is left of them, the size of every mip level,
      * and the triangle's three edges. */
     float pixel[33][4];
+    /* Set only for ge_quick(GE_QUICK | GE_MESHES): the indices then name this
+     * one's vertices, and those of the draw are two corners of the pixels that
+     * it stays within, with a `q` of 0 as nobody knows its coordinates. */
+    const GeMesh *mesh;
+    /* Nonzero for a draw that samples another part of the buffer it draws
+     * into than the one it covers. */
+    uint32_t apart;
 } GeRaster;
 /* The most bytes of texels a kept texture has, its palette aside. */
 enum { GE_KEPT_BYTES = 512*1024*4 };
@@ -102,6 +135,8 @@ int ge_start(Ge *, uint32_t pc);
  * but the lists changes it, so textures need no second look in a later run.
  * With 0, as at first, anything may have changed from one run to the next. */
 void ge_memory(Ge *, uint32_t name);
+/* For such a caller whose memory did change, but for the textures in it. */
+void ge_memory_changed(Ge *);
 /* Between lists: puts the registers and matrices aside, and back, as
  * sceGeSaveContext and sceGeRestoreContext or a list with a context of its own
  * do. `slot` is below GE_SAVED_STATES; one never saved holds a reset's state,
@@ -144,7 +179,14 @@ int ge_run_memory(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, GeDraw
  * `forget_depth`, which may be NULL, gives up the depth behind a buffer once
  * guest memory has its values, or with NULL the one used longest ago: 1, 0 if
  * there was none, or an error. With it, neither `reserve` nor `aside` may give
- * up depth on its own: a later frame may still test against it. */
+ * up depth on its own: a later frame may still test against it.
+ * `mesh_held`, which may be NULL, says the same of the mesh with this serial number;
+ * it holds that one until the list's end.
+ * With `recasts`, a buffer takes over what another one has of the same bytes of
+ * video memory by a draw with `shader` 5: `source` is that buffer, and texture
+ * coordinates are the target's own pixels. Each becomes what it is once the
+ * source's pixels are stored in its format and read in the target's, at the
+ * target's stride. Without it they are stored and drawn from guest memory. */
 typedef struct {
     int (*reserve)(void *, const GeSurface *);
     int (*store)(void *, const GeSurface *, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch);
@@ -153,6 +195,14 @@ typedef struct {
     int (*texture)(void *, uint32_t serial);
     int (*aside)(void *, const GeSurface *);
     int (*forget_depth)(void *, const GeSurface *);
+    uint32_t recasts;
+    /* May be NULL. Nonzero if the backend holds the mesh with this serial
+     * number, for the draw that comes next at the least. */
+    int (*mesh_held)(void *, uint32_t serial);
+    /* NULL if that is. Has the backend keep a mesh with a serial number before
+     * any draw: `bytes` of vertices and all of its indices. Nonzero
+     * if it now holds it, as mesh_held says it. */
+    int (*mesh_keep)(void *, uint32_t serial, const uint8_t *vertices, uint32_t bytes, const uint16_t *indices, uint32_t index_count);
 } GeBuffers;
 int ge_run_buffers(Ge *, uint32_t stall, uint32_t budget, GeRead, GeWrite, const GeBuffers *, GeDraw, void *);
 /* Call before anything but the list touches video memory: the CPU, or a
@@ -173,12 +223,82 @@ int ge_address_translation(Ge *, uint32_t translation);
 /* With `quick`, a draw at the display's resolution rather than the GE's: a
  * mesh comes whole, without the planes the GE walks its texture coordinates and
  * depths on (pixel[19..22] and pixel[25..28] are 0), where nothing else it
- * draws needs them. 0, as at first, is exact. */
+ * draws needs them. 0, as at first, is exact.
+ * With GE_MESHES as well, a mesh whose every triangle is on the screen comes as
+ * the game left it (`GeRaster.mesh`), many of the list's draws in one. */
+#define GE_QUICK 1
+#define GE_MESHES 2
+/* With GE_MESHES: keep what the registers decide of a mesh's draw for the next
+ * with the same, and name meshes seen before (GeMesh.serial). Neither changes a
+ * picture. One of 64 finds is worked out as well and compared: a store that was
+ * wrong once is not used again by this Ge. */
+#define GE_STORE_STATES 4
+#define GE_NAME_MESHES 8
 void ge_quick(Ge *, int quick);
+/* Since ge_create, for GE_STORE_STATES and then for GE_NAME_MESHES: draws that
+ * looked for something, that found it, finds that were compared, and those that
+ * were wrong, which should be none. */
+typedef struct { uint32_t asked, found, checked, wrong; } GeStoreTally;
+void ge_stores(const Ge *, GeStoreTally out[2]);
+/* Why meshes were not found, since ge_create: none of this name, one whose
+ * bytes have not been looked at yet, bytes that can't be read, other bytes than
+ * before; how many could not be kept, being read from too many places or from
+ * video memory; and how many were found, but not in the backend, or were partly
+ * outside for the first time. */
+typedef struct { uint32_t new_, waiting, unreadable, changed, nowhere, gone; } GeStoreMisses;
+void ge_store_misses(const Ge *, GeStoreMisses *out);
 /* Copy synchronized guest bytes through any VRAM mirror, wrapping within the
  * mirror. The output must not overlap memory returned by read. Call ge_sync
  * first so rendered pixels are visible; this function does not submit draws. */
 int ge_vram_read(const Ge *, uint32_t address, uint8_t *dest, uint32_t bytes, GeRead read, void *user);
+/* The sizes and last fields of what the two halves of the renderer hand each
+ * other, as the front end was built with them. A backend compares them with its
+ * own, GE_LAYOUT, and refuses to start if one differs. */
+#define GE_LAYOUTS 7
+void ge_layout(uint32_t out[GE_LAYOUTS]);
+#define GE_LAYOUT {sizeof(GeVertex), sizeof(GeRaster), offsetof(GeRaster, mesh), sizeof(GeMesh), offsetof(GeMesh, first), \
+    sizeof(GeBuffers), offsetof(GeBuffers, mesh_keep)}
+/* Only in a build with the Cargo feature "profile": where ge_run_buffers spends
+ * its time. With a clock, in any unit, each part's own time is added up,
+ * without that of the parts it calls. Call `frame` after each frame that is
+ * drawn; `take` gives the sums since the last one and begins anew. For one
+ * thread at a time. The words are, times first: outside of ge_run_buffers,
+ * walking the list, joining draws, reading indices, reading vertices, judging
+ * meshes, their triangles, state, describing meshes, textures, video memory,
+ * vertices on the CPU, the draw callback, this counting itself, and room
+ * for a copy of a buffer that is drawn from itself. Then:
+ * changes of part, list words, PRIMs, meshes, their triangles, PRIMs in them,
+ * other draws, their vertices, calls of the draw callback; bytes of vertices,
+ * those that the last frame or this one had at the same address already, those
+ * one of the last two or this one had anywhere, those this one had anywhere;
+ * the same four of indices and of list words; and states of meshes, those the
+ * last two or this one had already, and those this one had; and meshes drawn
+ * with a state prepared before; and kept textures looked through for changes,
+ * and their bytes. */
+#define GE_PROFILE 42
+void ge_profile_clock(uint32_t (*clock)(void));
+void ge_profile_frame(void);
+void ge_profile_take(uint32_t out[GE_PROFILE]);
+/* The kinds of draws whose vertices the CPU worked out, and none for an entry
+ * whose first number is 0. Of each: what tells it apart, plus 1; its draws;
+ * their vertices; calls of draw; the clock's sum of "vertices on the CPU". The
+ * first number has the vertex format in bits 0 to 11 and the primitive in 12
+ * to 14; then, a bit each: through mode, clear mode, a texture, a texture that
+ * was drawn, vertices read at once, given as registers, lit, smooth, outside
+ * the scissor, a linear filter, a texture over what it draws into, morphed, an
+ * address that is no multiple of 4. The last entry takes all that find none. */
+#define GE_PROFILE_KINDS 16
+void ge_profile_kinds(uint32_t out[5 * GE_PROFILE_KINDS]);
+/* Exclusive CPU fallback reasons for transformed textured triangle draws,
+ * with the same draw, vertex and vertex-clock units as ge_profile_kinds.
+ * Rows count CPU draw calls after joining, with mixed for one call joining
+ * several reasons. This takes and resets the table. Row order is:
+ * unclassified, meshes off, too few vertices, clear, format, morph, flat,
+ * row spill, feedback, fog, transform, packing unavailable, unpacked part,
+ * numeric bounds, clip W, near plane, far plane, side clip plane, screen, tall,
+ * depth, mixed. */
+#define GE_PROFILE_FALLBACKS 22
+void ge_profile_fallbacks(uint32_t out[3 * GE_PROFILE_FALLBACKS]);
 /* Fills 32768 words with the GE's reciprocals, for a backend that divides
  * texture coordinates the way it does (ge.rs). */
 void ge_reciprocals(uint32_t *table);

@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A mesh's vertices as a game left them in memory, moved, lit and textured by
+// the GPU. Its outputs are pixel_v.cg's, so every fragment program runs behind
+// it as behind that one. Adapted from NativeRes' nativeres_raw_v.cg
+// (GPL-3.0-or-later), whose way it is to have the attributes read the PSP's
+// own layout.
+//
+// A vertex falls on the sixteenth of a pixel and the whole depth that
+// gesimd.rs `Place` gives it: ge.rs moves by the same matrix, in the same plain
+// floats, the vertices it draws itself, so that a surface drawn once here and
+// once there is one surface. The GE's own 24-bit arithmetic is not to be had
+// here: the compiler takes (x + large) - large for x, and it would be most of
+// the program. The position goes out divided by w already, as from pixel_v:
+// ge.rs only sends triangles in front of the near plane and on the GE's
+// screen.
+//
+// The variants, by what they #define before they include this:
+// LIGHTS   0 none, 1 directional ones, all four at once, 2 any
+// BONES    0 none, 4 up to four, 8 up to eight
+// TEXGEN   0 the vertex's coordinates, 1 the texture matrix, 2 shade mapping
+
+uniform float4 uScissorClip : BUFFER[1];
+
+// What ge.rs works out for a draw (mesh.rs `Uniforms`, the same places).
+uniform float4 uMesh[MESH_VECTORS] : BUFFER[0];
+// The place on the screen times w, x and y in sixteenths of a pixel, and w.
+#define uPlaceX uMesh[0]
+#define uPlaceY uMesh[1]
+#define uPlaceZ uMesh[2]
+#define uPlaceW uMesh[3]
+// How much of a colour of 16 bits, of one of 32 and of the material's there is:
+// all of one of them. (Factors, because Vita3K 4691 has a comparison of all
+// four channels write over what the compiler keeps next to its result.)
+#define uColorFrom uMesh[4]
+#define uPositionScale uMesh[4].w
+#define uWeightScale uMesh[5].w
+#define uFogSlope uMesh[6].z
+#define uFogEnd uMesh[6].w
+#define uFogRow uMesh[7].xyz
+#define uNormalScale uMesh[7].w
+#define uTexcoord uMesh[8]
+#define uMaterial uMesh[9]
+// How a colour comes apart: 1 over how many values each channel has before the
+// next (xyz), those (next xyz), and what widens them.
+#define uColorOver uMesh[10]
+#define uColorStep uMesh[11]
+#define uColorTimes uMesh[12]
+#define uColorPlus uMesh[13]
+// For a format without a normal, and w: whether it has one.
+#define uNormal uMesh[14]
+// What a normal of zeros counts as.
+#define uZeroNormal uMesh[15].xyz
+#define uTurn0 uMesh[16].xyz
+#define uTurn1 uMesh[17].xyz
+#define uTurn2 uMesh[18].xyz
+#define uWorld0 uMesh[19].xyz
+#define uWorld1 uMesh[20].xyz
+#define uWorld2 uMesh[21].xyz
+#define uEmissive uMesh[22].xyz
+#define uExponent uMesh[22].w
+#define uAmbient uMesh[23]
+#define uMaterialAmbient uMesh[24]
+#define uMaterialDiffuse uMesh[25].xyz
+#define uMaterialSpecular uMesh[26].xyz
+// Whether the ambient, diffuse, specular material is the vertex's colour, and
+// whether the specular part goes out by itself.
+#define uFrom uMesh[27]
+#define uView uMesh[28].xyz
+// LIGHTS 2, six for each light: the direction to it, or its place less the world
+// matrix's translation, and whether it is a place; its attenuation (of a
+// directional light: nothing) and whether it is a spot; the spot's
+// direction and cutoff; its ambient colour and the spot's exponent; its
+// diffuse colour and whether that is powered; its specular colour and whether
+// it has one. Colours are factors, 2c + 1.
+#define LIGHT(i, k) uMesh[29 + 6*(i) + (k)]
+// LIGHTS 1 (gelight.rs `describe_directional`): directions and half vectors by
+// coordinate, a light a channel, the lights' diffuse and specular colours,
+// 2c + 1 over 1024, all that is ambient, and what comes off for the GE's
+// cutting (x). y: whether anything is specular.
+#define uToX uMesh[29]
+#define uToY uMesh[30]
+#define uToZ uMesh[31]
+#define uHalfX uMesh[32]
+#define uHalfY uMesh[33]
+#define uHalfZ uMesh[34]
+#define DIFFUSE(i) uMesh[35 + (i)].xyz
+#define SPECULAR(i) uMesh[39 + (i)].xyz
+#define uAllAmbient uMesh[43]
+#define uCut uMesh[44]
+// The texture matrix by rows, and which source: the position, the coordinates
+// or the normal. w: whether the normal's length is taken out.
+#define uTexgen0 uMesh[53]
+#define uTexgen1 uMesh[54]
+#define uTexgen2 uMesh[55]
+#define uSource uMesh[56]
+// Shade mapping's two lights, as a light's first, and whether each has a
+// specular part.
+#define uShade0 uMesh[57]
+#define uShade1 uMesh[58]
+#define uShadeHalf uMesh[59].xy
+// Three rows for each bone.
+#define BONE(i, k) uMesh[60 + 3*(i) + (k)]
+
+#if LIGHTS || TEXGEN
+float OverLength(float squared) { return squared > 0.0f ? rsqrt(squared) : 1.0f; }
+#endif
+
+#if LIGHTS
+// The GE's lighting pow: a straight line between powers of two. What is not
+// above zero stays as it is.
+float Power(float x, float e)
+{
+	if (e <= 0.0f)
+		return 1.0f;
+	float k = floor(log2(x));
+	float t = e * (k + x * exp2(-k) - 1.0f);
+	float whole = floor(t);
+	float power = exp2(whole) * (1.0f + (t - whole));
+	return x > 0.0f ? power : x;
+}
+float Shine(float faces, float between) { return faces >= 0.0f ? clamp(Power(between, uExponent), 0.0f, 1.0f) : 0.0f; }
+float4 ColorProduct(float4 a, float4 b) { return floor(a * b * (1.0f / 1024.0f)); }
+float3 ColorScale(float3 c, float f)
+{
+	float s = clamp(floor(256.0f * f), 0.0f, 256.0f);
+	return floor((2.0f * c + 1.0f) * (2.0f * s + 1.0f) * (1.0f / 1024.0f));
+}
+#endif
+
+#if TEXGEN == 2
+float Shade(float4 light, float midway, float3 model, float3 normal)
+{
+	float3 to = light.xyz - light.w * float3(dot(uWorld0, model), dot(uWorld1, model), dot(uWorld2, model));
+	to *= OverLength(dot(to, to));
+	to += midway * uView;
+	to *= midway > 0.5f ? OverLength(dot(to, to)) : 1.0f;
+	return dot(to, normal) * 0.5f + 0.5f;
+}
+#endif
+
+void main(
+	float3 aPosition,
+	float2 aTexcoord,
+	float4 aColor,
+#if LIGHTS || TEXGEN
+	float3 aNormal,
+#endif
+#if BONES
+	float4 aWeights0,
+#endif
+#if BONES == 8
+	float4 aWeights1,
+#endif
+	uniform float4x4 wvp,
+	out float4 vPosition : POSITION,
+	out float3 vTexcoord : TEXCOORD0,
+	out float4 vColor : TEXCOORD1,
+	out float3 vFog : TEXCOORD2,
+	out float2 vPixel : TEXCOORD3,
+	out float3 vSpecular : TEXCOORD4,
+	out float vClip0 : CLP0,
+	out float vClip1 : CLP1,
+	out float vClip2 : CLP2,
+	out float vClip3 : CLP3
+	)
+{
+	float3 model = aPosition * uPositionScale;
+#if LIGHTS || TEXGEN
+	float3 normal = aNormal * uNormalScale + uNormal.xyz;
+#endif
+
+#if BONES
+	float4 weights = aWeights0 * uWeightScale;
+	float4 bone0 = weights.x * BONE(0, 0) + weights.y * BONE(1, 0) + weights.z * BONE(2, 0) + weights.w * BONE(3, 0);
+	float4 bone1 = weights.x * BONE(0, 1) + weights.y * BONE(1, 1) + weights.z * BONE(2, 1) + weights.w * BONE(3, 1);
+	float4 bone2 = weights.x * BONE(0, 2) + weights.y * BONE(1, 2) + weights.z * BONE(2, 2) + weights.w * BONE(3, 2);
+#if BONES == 8
+	weights = aWeights1 * uWeightScale;
+	bone0 += weights.x * BONE(4, 0) + weights.y * BONE(5, 0) + weights.z * BONE(6, 0) + weights.w * BONE(7, 0);
+	bone1 += weights.x * BONE(4, 1) + weights.y * BONE(5, 1) + weights.z * BONE(6, 1) + weights.w * BONE(7, 1);
+	bone2 += weights.x * BONE(4, 2) + weights.y * BONE(5, 2) + weights.z * BONE(6, 2) + weights.w * BONE(7, 2);
+#endif
+	float4 whole = float4(model, 1.0f);
+	model = float3(dot(bone0, whole), dot(bone1, whole), dot(bone2, whole));
+#if LIGHTS || TEXGEN
+	// Bones move no normal that is not there.
+	float3 moved = float3(dot(bone0.xyz, normal), dot(bone1.xyz, normal), dot(bone2.xyz, normal));
+	normal = uNormal.w > 0.5f ? normal : moved;
+#endif
+#endif
+#if LIGHTS || TEXGEN
+	normal = dot(abs(normal), float3(1.0f, 1.0f, 1.0f)) == 0.0f ? uZeroNormal : normal;
+	float3 world = float3(dot(uTurn0, normal), dot(uTurn1, normal), dot(uTurn2, normal));
+	world *= OverLength(dot(world, world));
+#endif
+
+	float4 v = float4(model, 1.0f);
+	float over = 1.0f / dot(uPlaceW, v);
+	float3 place = float3(dot(uPlaceX, v), dot(uPlaceY, v), dot(uPlaceZ, v)) * over;
+	// A little more, so that a whole number stays one.
+	place = floor(place + 0.0078125f);
+	float2 at = place.xy * (1.0f / 16.0f);
+	float depth = clamp(place.z, 0.0f, 65535.0f) * (1.0f / 65536.0f);
+
+	vPosition = mul(float4(at, depth, 1.0f), wvp);
+	float4 scissorDistance = float4(at, -at) + uScissorClip;
+	vClip0 = scissorDistance.x;
+	vClip1 = scissorDistance.y;
+	vClip2 = scissorDistance.z;
+	vClip3 = scissorDistance.w;
+	vPixel = at;
+
+	// The colour in whole levels, its channels taken apart from the lowest.
+	float pair = aColor.x + 256.0f * aColor.y;
+	float above0 = floor(pair * uColorOver.x);
+	float above1 = floor(above0 * uColorOver.y);
+	float above2 = floor(above1 * uColorOver.z);
+	float4 narrow = float4(pair - above0 * uColorStep.x, above0 - above1 * uColorStep.y, above1 - above2 * uColorStep.z, above2);
+	narrow = narrow * uColorTimes + floor(narrow * uColorPlus);
+	narrow.w += uColorStep.w;
+	float4 color = uColorFrom.x * narrow + uColorFrom.y * aColor + uColorFrom.z * uMaterial;
+
+	float3 separate = float3(0.0f, 0.0f, 0.0f);
+#if LIGHTS
+	float4 own = 2.0f * color + 1.0f;
+	float4 ambient = uFrom.x > 0.5f ? own : uMaterialAmbient;
+	float3 diffuse = uFrom.y > 0.5f ? own.xyz : uMaterialDiffuse;
+	float3 specular = uFrom.z > 0.5f ? own.xyz : uMaterialSpecular;
+#if LIGHTS == 1
+	float4 faces = world.x * uToX + world.y * uToY + world.z * uToZ;
+	float4 facing = clamp(faces, 0.0f, 1.0f);
+	float4 lighted = ambient * uAllAmbient;
+	lighted.w = floor(lighted.w);
+	lighted.xyz += diffuse * (facing.x * DIFFUSE(0) + facing.y * DIFFUSE(1) + facing.z * DIFFUSE(2) + facing.w * DIFFUSE(3));
+	if (uCut.y > 0.5f) {
+		float4 between = world.x * uHalfX + world.y * uHalfY + world.z * uHalfZ;
+		float4 shine = float4(Shine(faces.x, between.x), Shine(faces.y, between.y), Shine(faces.z, between.z), Shine(faces.w, between.w));
+		separate = specular * (shine.x * SPECULAR(0) + shine.y * SPECULAR(1) + shine.z * SPECULAR(2) + shine.w * SPECULAR(3));
+	}
+	lighted.xyz = max(floor(lighted.xyz + uCut.x + 0.002f), 0.0f) + uEmissive;
+	separate = floor(separate);
+#else
+	float4 lighted = ColorProduct(ambient, uAmbient);
+	lighted.xyz += uEmissive;
+	for (int i = 0; i < 4; i++) {
+		float3 to = LIGHT(i, 0).xyz;
+		float point = LIGHT(i, 0).w;
+		float3 away = to - float3(dot(uWorld0, model), dot(uWorld1, model), dot(uWorld2, model));
+		float squared = dot(away, away);
+		float over = OverLength(squared);
+		away = squared > 0.0f ? away * over : float3(0.0f, 0.0f, 1.0f);
+		float fall = dot(LIGHT(i, 1).xyz, float3(1.0f, squared * over, squared));
+		fall = fall > 0.0f ? min(1.0f / fall, 1.0f) : 0.0f;
+		to = point > 0.5f ? away : to;
+		fall = point > 0.5f ? fall : 1.0f;
+		float inside = dot(LIGHT(i, 2).xyz, to);
+		float spot = inside >= LIGHT(i, 2).w ? Power(inside, LIGHT(i, 3).w) : 0.0f;
+		spot = LIGHT(i, 1).w > 0.5f ? min(spot, 1.0f) : 1.0f;
+		float3 between = to + uView;
+		float between2 = dot(between, between);
+		between = between2 > 0.0f ? between * OverLength(between2) : float3(0.0f, 0.0f, 1.0f);
+		float facing = dot(to, world);
+		float amount = LIGHT(i, 4).w > 0.5f ? Power(facing, uExponent) : facing;
+		float3 ambientPart = ColorProduct(LIGHT(i, 3), ambient).xyz;
+		float3 diffusePart = ColorScale(ColorProduct(float4(LIGHT(i, 4).xyz, 1.0f), float4(diffuse, 1.0f)).xyz, amount);
+		float shine = amount >= 0.0f ? Power(dot(between, world), uExponent) : 0.0f;
+		float3 specularPart = ColorScale(ColorProduct(float4(LIGHT(i, 5).xyz, 1.0f), float4(specular, 1.0f)).xyz, shine);
+		ambientPart = ColorScale(ColorScale(ambientPart, fall), spot);
+		diffusePart = ColorScale(ColorScale(diffusePart, fall), spot);
+		specularPart = ColorScale(ColorScale(specularPart, fall), spot);
+		lighted.xyz += ambientPart + diffusePart;
+		separate += LIGHT(i, 5).w * specularPart;
+	}
+#endif
+	lighted.xyz += (1.0f - uFrom.w) * separate;
+	separate = uFrom.w * min(separate, 255.0f);
+	color = min(lighted, 255.0f);
+#endif
+	vColor = color * (1.0f / 255.0f);
+	vSpecular = separate * (1.0f / 255.0f);
+
+	float2 uv = aTexcoord * uTexcoord.xy + uTexcoord.zw;
+	float q = 1.0f;
+#if TEXGEN == 1
+	float alone = uSource.w > 0.5f ? OverLength(dot(normal, normal)) : 1.0f;
+	float4 source = float4(uSource.x * model + uSource.y * float3(uv, 0.0f) + (uSource.z * alone) * normal, 1.0f);
+	uv = float2(dot(uTexgen0, source), dot(uTexgen1, source));
+	q = dot(uTexgen2, source);
+#endif
+#if TEXGEN == 2
+	uv = float2(Shade(uShade0, uShadeHalf.x, model, world), Shade(uShade1, uShadeHalf.y, model, world));
+#endif
+	vTexcoord = float3(uv, q) * over;
+	float fog = (dot(uFogRow, model) + uFogEnd) * uFogSlope;
+	fog = min(floor(max(fog, 0.0f) * 256.0f), 255.0f) * (1.0f / 256.0f);
+	vFog = float3(fog, over, q * over);
+}

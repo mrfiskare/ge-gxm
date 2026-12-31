@@ -244,6 +244,53 @@ impl Viewport {
     }
 }
 
+/// Where the quick mode puts a vertex: in plain floats, as the vertex programs
+/// (mesh.cg) do, since what is drawn once there and once here is one surface.
+/// They cannot have the GE's arithmetic, and need a third of the time without.
+/// Rows of the place on the screen times w, x and y in sixteenths of a pixel,
+/// and of w.
+#[derive(Clone, Copy)]
+pub struct Place(pub [[f32; 4]; 4]);
+/// A little more, so that a whole number stays one.
+const WHOLE: f32 = 1.0/128.0;
+impl Place {
+    /// `m`: world, view and projection matrix in one. `off`: what is taken off
+    /// x and y, in sixteenths.
+    pub fn of(m: &[f32; 16], scale: [f32; 3], centre: [f32; 3], off: [f32; 2]) -> Self {
+        let row = |c: usize| f32x4::from_array([m[c], m[4 + c], m[8 + c], m[12 + c]]);
+        let w = row(3);
+        let place = |c: usize, times: f32, off: f32| (row(c)*f32x4::splat(scale[c]*times) + w*f32x4::splat(centre[c]*times - off)).to_array();
+        Self([place(0, 16.0, off[0]), place(1, 16.0, off[1]), place(2, 1.0, 0.0), w.to_array()])
+    }
+    /// x and y in pixels and the depth over 65536, of a vertex in front of the
+    /// near plane.
+    #[inline(always)]
+    pub fn at(&self, v: [f32; 3]) -> Option<[f32; 3]> {
+        let [x, y, z, _] = self.four(v.map(|v| [v; 4]));
+        (x[0] - x[0] == 0.0 && y[0] - y[0] == 0.0 && z[0] - z[0] == 0.0).then_some([x[0], y[0], z[0]])
+    }
+    #[inline(always)]
+    fn four(&self, position: [[f32; 4]; 3]) -> [[f32; 4]; 4] {
+        let [x, y, z] = position.map(f32x4::from_array);
+        let row = |r: usize| { let m = self.0[r].map(f32x4::splat); m[0]*x + m[1]*y + (m[2]*z + m[3]) };
+        let over = f32x4::splat(1.0)/row(3);
+        let whole = |v: f32x4| {
+            let v = v*over + f32x4::splat(WHOLE);
+            // (As an integer it is cut towards zero.)
+            let cut = v.cast::<i32>().cast::<f32>();
+            cut - cut.simd_gt(v).select(f32x4::splat(1.0), f32x4::splat(0.0))
+        };
+        let depth = whole(row(2)).simd_max(f32x4::splat(0.0)).simd_min(f32x4::splat(65535.0));
+        [(whole(row(0))*f32x4::splat(1.0/16.0)).to_array(), (whole(row(1))*f32x4::splat(1.0/16.0)).to_array(),
+            (depth*f32x4::splat(1.0/65536.0)).to_array(), over.to_array()]
+    }
+    /// Moves four vertices from where the GE's arithmetic has them.
+    #[inline(always)]
+    pub fn move_all(&self, position: [[f32; 4]; 3], placed: &mut Placed) {
+        [placed.x, placed.y, placed.z, _] = self.four(position);
+    }
+}
+
 /// A matrix and a viewport for four positions at a time: `Matrix::clip` and
 /// `Viewport::screen` of each, bit for bit.
 pub struct Four { mantissa: [[u32; 4]; 4], exponent: [[i32; 4]; 4], sign: [[i32; 4]; 4], scale: [u32; 4], centre: [u32; 4], off: [f32; 2] }
@@ -470,6 +517,28 @@ mod tests {
         assert!(plain > 100_000, "{plain}");
     }
 
+    /// Plain floats put a vertex where numbers without an end would, but for
+    /// one step where that is at a step's edge.
+    #[test]
+    fn a_quick_place_is_the_true_one() {
+        let mut r = Random(9);
+        let mut off_by_one = 0;
+        for _ in 0..20_000 {
+            let mut within = |low: f32, high: f32| low + (high - low)*(r.next() >> 8) as f32/16_777_216.0;
+            let m: [f32; 16] = core::array::from_fn(|i| if i == 15 { within(10.0, 20.0) } else { within(-1.0, 1.0) });
+            let v: [f32; 3] = core::array::from_fn(|_| within(-3.0, 3.0));
+            let (scale, centre, off) = ([240.0, -136.0, -32767.5], [2048.0, 2048.0, 32767.5], [28928.0, 30592.0]);
+            let [x, y, z] = Place::of(&m, scale, centre, off).at(v).unwrap();
+            let sum = |c: usize| (0..3).map(|k| f64::from(m[4*k + c])*f64::from(v[k])).sum::<f64>() + f64::from(m[12 + c]);
+            let at = |c: usize| sum(c)/sum(3)*f64::from(scale[c]) + f64::from(centre[c]);
+            for (is, was) in [(x*16.0, (at(0)*16.0 - f64::from(off[0]) + 1.0/128.0).floor()), (y*16.0, (at(1)*16.0 - f64::from(off[1]) + 1.0/128.0).floor()),
+                (z*65536.0, (at(2) + 1.0/128.0).floor().clamp(0.0, 65535.0))] {
+                assert!((f64::from(is) - was).abs() <= 1.0, "{is} {was}");
+                off_by_one += (f64::from(is) != was) as u32;
+            }
+        }
+        assert!(off_by_one < 600, "{off_by_one}");
+    }
     #[test]
     fn four_at_a_time_are_the_same_as_one() {
         let (mut random, mut plain, mut known) = (Random(0x0f0f_1234_9e37_79b9), 0, 0);

@@ -8,6 +8,9 @@ license = "GPL-3.0-or-later"
 path = "src/ge.rs"
 crate-type = ["staticlib"]
 
+[features]
+profile = []
+
 [dependencies]
 nativeres-core = { path = ".deps/nativeres/core" }
 

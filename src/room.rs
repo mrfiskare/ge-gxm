@@ -1,5 +1,5 @@
-//! Where a backend keeps decoded textures: which place in its memory a new one
-//! gets, and which older ones make room for it.
+//! Where a backend keeps decoded textures, or meshes: which place in its memory
+//! a new one gets, and which older ones make room for it.
 //!
 //! A game goes through its textures in much the same order in every frame. Once
 //! they take more room than there is, making room with the one unused for
@@ -8,6 +8,9 @@
 //! which only make room once a whole frame has gone by without them. What finds
 //! no place among them takes turns in the other half, the lane, the oldest
 //! first: it has to be large enough for what one frame goes back to.
+//!
+//! Meshes have no lane: one that finds no place is not kept, which costs less
+//! than to wait for the GPU.
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{free, malloc};
 
@@ -23,12 +26,14 @@ pub struct Held {
 }
 const NONE: Held = Held { serial: 0, at: 0, size: 0, used: 0, frame: 0 };
 
-/// As many as the front end knows textures (`Kept`), and how many of them may
-/// be in the lane.
-const RESIDENTS: usize = super::kept::COUNT;
+/// How many there may be outside of the lane, and how many in it.
+const RESIDENTS: usize = 1024;
 const LANE: usize = 256;
 /// Every place starts at a multiple of this, as GXM wants palettes.
 const ALIGN: u32 = 64;
+/// Where the slots of the serials that end alike begin.
+const HEADS: usize = 512;
+const NOWHERE: u16 = u16::MAX;
 
 /// Places in one stretch of memory, in the order they lie in: from `first` on,
 /// around the end of `order`.
@@ -44,9 +49,12 @@ pub struct Room {
     lane: u32,
     end: u32,
     bytes: u32,
-    /// The slot found last.
-    last: usize,
+    /// The first slot of each chain, and the one after each.
+    heads: [u16;HEADS],
+    next: [u16;RESIDENTS+LANE],
     frame: u32,
+    /// The smallest size there was no place for, in which frame.
+    full: (u32,u32),
 }
 
 /// What `take` found.
@@ -58,30 +66,49 @@ fn over(done: u32, used: u32) -> bool { done.wrapping_sub(used) as i32 >= 0 }
 
 impl Room {
     /// `largest`: what any texture takes at most, which the lane has room for.
+    /// 0 for no lane.
     pub const fn new(bytes: u32, largest: u32) -> Self {
         let bytes = bytes & !(ALIGN-1);
         let half = bytes/2 & !(ALIGN-1);
         let lane = if half > largest { half } else { largest.next_multiple_of(ALIGN) };
-        let lane = if lane < bytes { bytes-lane } else { 0 };
-        Self { held: [NONE;RESIDENTS+LANE], order: [0;RESIDENTS], residents: 0, first: 0, passing: 0, lane, end: lane, bytes, last: 0, frame: 0 }
+        let lane = if largest == 0 { bytes } else if lane < bytes { bytes-lane } else { 0 };
+        Self { held: [NONE;RESIDENTS+LANE], order: [0;RESIDENTS], residents: 0, first: 0, passing: 0, lane, end: lane, bytes,
+            heads: [NOWHERE;HEADS], next: [NOWHERE;RESIDENTS+LANE], frame: 0, full: (0,u32::MAX) }
     }
     pub fn next_frame(&mut self) { self.frame = self.frame.wrapping_add(1); }
     /// The slot of this texture, which this frame then uses.
     pub fn find(&mut self, serial: u32) -> Option<usize> {
         if serial == 0 { return None }
-        if self.held[self.last].serial != serial { self.last = self.held.iter().position(|held| held.serial == serial)?; }
-        self.held[self.last].frame = self.frame;
-        Some(self.last)
+        let mut slot = self.heads[serial as usize%HEADS];
+        while slot != NOWHERE {
+            let held = &mut self.held[slot as usize];
+            if held.serial == serial { held.frame = self.frame; return Some(slot as usize) }
+            slot = self.next[slot as usize];
+        }
+        None
     }
     fn fill(&mut self, slot: usize, serial: u32, at: u32, size: u32, done: u32) -> Place {
         self.held[slot] = Held { serial, at, size, used: done, frame: self.frame };
-        self.last = slot;
+        let head = &mut self.heads[serial as usize%HEADS];
+        self.next[slot] = core::mem::replace(head, slot as u16);
         Place::At(slot)
+    }
+    fn empty(&mut self, slot: usize) {
+        let head = self.held[slot].serial as usize%HEADS;
+        let next = self.next[slot];
+        if self.heads[head] == slot as u16 { self.heads[head] = next; }
+        else {
+            let mut at = self.heads[head] as usize;
+            while self.next[at] != slot as u16 { at = self.next[at] as usize; }
+            self.next[at] = next;
+        }
+        self.held[slot] = NONE;
     }
     /// A place for a texture there is none for yet. `done` is the last scene
     /// the GPU has finished. `Wait` names one that has to be finished first.
     pub fn take(&mut self, serial: u32, size: u32, done: u32) -> Place {
-        let Some(size) = size.checked_next_multiple_of(ALIGN).filter(|&size| size <= self.bytes-self.lane) else { return Place::TooLarge };
+        let Some(size) = size.checked_next_multiple_of(ALIGN).filter(|&size| self.lane == self.bytes || size <= self.bytes-self.lane) else { return Place::TooLarge };
+        if self.lane == self.bytes && self.full.0 == self.frame && size >= self.full.1 { return Place::TooLarge }
         if let Some((index, at)) = self.beside(size).or_else(|| self.stale(size, done)) {
             let slot = (0..RESIDENTS).find(|&slot| self.held[slot].serial == 0).unwrap();
             self.order.copy_within(index..self.residents, index+1);
@@ -89,6 +116,7 @@ impl Room {
             self.residents += 1;
             return self.fill(slot, serial, at, size, done);
         }
+        if self.lane == self.bytes { self.full = (self.frame, size); return Place::TooLarge }
         loop {
             if let Some(at) = self.in_lane(size) {
                 let slot = RESIDENTS + (self.first+self.passing)%LANE;
@@ -98,7 +126,7 @@ impl Room {
             }
             let oldest = RESIDENTS+self.first;
             if !over(done, self.held[oldest].used) { return Place::Wait(oldest) }
-            self.held[oldest] = NONE;
+            self.empty(oldest);
             self.first = (self.first+1)%LANE;
             self.passing -= 1;
         }
@@ -132,7 +160,7 @@ impl Room {
             from = held.at+held.size;
         }
         let (_, start, end, at) = best?;
-        for index in start..end { self.held[self.order[index] as usize] = NONE; }
+        for index in start..end { self.empty(self.order[index] as usize); }
         self.order.copy_within(end..self.residents, start);
         self.residents -= end-start;
         Some((start, at))
@@ -206,6 +234,7 @@ mod tests {
         }
     }
     const KIB: u32 = 1024;
+    const MIB: u32 = KIB*KIB;
 
     /// More than there is room for, in the same order in each frame: all but
     /// what is over stays. The oldest making room, none would.
@@ -284,9 +313,41 @@ mod tests {
         let mut done = 0;
         for frame in 1..5 {
             room.next_frame();
-            for serial in 1..=1000 { room.draw(serial, 64, frame, &mut done); }
+            for serial in 1..=2000 { room.draw(serial, 64, frame, &mut done); }
             room.check();
         }
         assert_eq!((room.residents, room.passing), (RESIDENTS,LANE));
+    }
+    /// Without a lane: what is drawn again stays, what finds no place is let
+    /// go at once, and nothing of the last two frames is given away.
+    #[test]
+    fn without_a_lane_nothing_waits() {
+        let mut room = Room::new(MIB, 0);
+        let mut replaced = 0;
+        for frame in 1..40u32 {
+            room.next_frame();
+            let mut kept = 0;
+            for i in 0..300u32 {
+                // Half of them are new in each frame.
+                let serial = if i < 150 { i+1 } else { frame*1000+i };
+                if room.find(serial).is_some() { kept += 1; continue }
+                let done = frame.saturating_sub(3);
+                let before = room.held;
+                match room.take(serial, 1+(serial%7)*KIB, done) {
+                    Place::At(slot) => {
+                        room.held[slot].used = frame;
+                        let new = room.held[slot];
+                        for old in before.iter().filter(|old| old.serial != 0 && old.at < new.at+new.size && new.at < old.at+old.size) {
+                            assert!(over(done, old.used) && frame-old.frame >= 2, "{old:?} was still in use at {frame}");
+                            replaced += 1;
+                        }
+                    }
+                    place => assert_eq!(place, Place::TooLarge),
+                }
+            }
+            room.check();
+            assert!(frame == 1 || kept == 150, "frame {frame}: {kept}");
+        }
+        assert!(replaced > 1000);
     }
 }

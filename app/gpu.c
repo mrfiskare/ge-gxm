@@ -20,16 +20,19 @@
 #define JOB_GROWTH (JOB_MEMORY - 6*MIB + 2*JOB_READ_PAGE)
 #define HEAP_BYTES (64*MIB)
 #define VDM_RING (32u*SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE)
-#define VERTEX_RING (32u*SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE)
+#define VERTEX_RING (8u*SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE)
 #define FRAGMENT_RING (64u*SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE)
 #define ARENA_BYTES (16*MIB)
+/* What the GPU keeps of a scene's vertices until it draws it, up to 88 bytes
+ * for each: GXM's default. With less it draws large scenes in several parts. */
+#define PARAMETER_BYTES (16*MIB)
 /* Textures kept between draws, which the suite is to cover as well. */
 #define TEXTURE_BYTES (8*MIB)
 /* Pixels read back, and the small blocks. */
 #define OTHER_BYTES (16*MIB)
 /* Video memory for the buffers a list draws into. */
 #define BUFFER_BYTES (64*MIB)
-_Static_assert(HEAP_BYTES + VDM_RING + VERTEX_RING + FRAGMENT_RING + ARENA_BYTES + TEXTURE_BYTES + OTHER_BYTES + JOB_GROWTH <= USER_BUDGET,
+_Static_assert(HEAP_BYTES + VDM_RING + VERTEX_RING + FRAGMENT_RING + ARENA_BYTES + PARAMETER_BYTES + TEXTURE_BYTES + OTHER_BYTES + JOB_GROWTH <= USER_BUDGET,
     "the conformance app does not fit in a console's main memory");
 unsigned int _newlib_heap_size_user = HEAP_BYTES;
 
@@ -107,7 +110,7 @@ static void display_queue(const void *p) {
 #define CALL(expr) do { int e = (expr); if (e) return e; } while (0)
 int gpu_init(void) {
     SceGxmInitializeParams g = {.displayQueueMaxPendingCount=2, .displayQueueCallback=display_queue,
-        .displayQueueCallbackDataSize=sizeof(void *), .parameterBufferSize=4*1024*1024};
+        .displayQueueCallbackDataSize=sizeof(void *), .parameterBufferSize=PARAMETER_BYTES};
     log_memory("at start");
     CALL(sceGxmInitialize(&g)); initialized = 1;
     SceGxmContextParams c = {
@@ -135,7 +138,7 @@ int gpu_init(void) {
         if (memory_error) return memory_error;
     }
     SceGxmShaderPatcherParams pp = {.hostAllocCallback=patch_alloc, .hostFreeCallback=patch_free,
-        .bufferMemSize=64*1024, .vertexUsseMemSize=64*1024, .fragmentUsseMemSize=256*1024};
+        .bufferMemSize=256*1024, .vertexUsseMemSize=1024*1024, .fragmentUsseMemSize=256*1024};
     pp.bufferMem = alloc("ge-patch", pp.bufferMemSize, 0, NULL);
     pp.vertexUsseMem = alloc("ge-vusse", pp.vertexUsseMemSize, 1, &pp.vertexUsseOffset);
     pp.fragmentUsseMem = alloc("ge-fusse", pp.fragmentUsseMemSize, 2, &pp.fragmentUsseOffset);
@@ -143,24 +146,59 @@ int gpu_init(void) {
      * frame (tools/ppplay.py) holds thousands of batches, so this is sized
      * for one of those rather than for the built-in fixtures. */
     GeGxmMemory memory = {.arena_bytes = ARENA_BYTES, .buffer_bytes = BUFFER_BYTES,
-        .texture_bytes = TEXTURE_BYTES, .fragment_ring = FRAGMENT_RING, .vdm_ring = VDM_RING};
+        .texture_bytes = TEXTURE_BYTES, .fragment_ring = FRAGMENT_RING, .vdm_ring = VDM_RING, .mesh_bytes = SUITE_MESHES};
     memory.arena = alloc("ge-upload", memory.arena_bytes, 0, NULL);
     memory.buffers = alloc("ge-buffers", memory.buffer_bytes, 4, NULL);
     memory.textures = alloc("ge-textures", memory.texture_bytes, 0, NULL);
+    if (SUITE_MESHES) memory.meshes = alloc("ge-meshes", memory.mesh_bytes, 0, NULL);
+#ifndef SUITE_READS_BUFFERS
     memory.readback = alloc("ge-readback", GE_GXM_READBACK, 0, NULL);
+#endif
     if (memory_error) return memory_error;
     log_memory("after allocation");
     CALL(sceGxmShaderPatcherCreate(&pp, &patch));
     return ge_gxm_create(&backend, ctx, patch, &memory);
 }
 
+#ifndef SUITE_QUICK
+#define SUITE_QUICK 0
+#endif
+#ifndef SUITE_AHEAD
+#define SUITE_AHEAD 1
+#endif
+/* The priority of the thread that makes quick mode's draws, 0 for none. */
+#ifndef SUITE_THREAD
+#define SUITE_THREAD 0
+#endif
+#ifndef SUITE_CORES
+#define SUITE_CORES 0
+#endif
+/* GE_STORE_STATES and GE_NAME_MESHES. */
+#ifndef SUITE_CACHES
+#define SUITE_CACHES 0
+#endif
+static int quick = SUITE_QUICK, threaded;
+void gpu_quick(int how) { quick = how < 0 ? SUITE_QUICK : how; }
+unsigned gpu_meshes(void) {
+    GeGxmWork work = {0};
+    ge_gxm_work(backend, &work);
+    return work.meshes;
+}
+unsigned gpu_meshes_held(void) {
+    GeGxmWork work = {0};
+    ge_gxm_work(backend, &work);
+    return work.meshes_held;
+}
 int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, GpuJob *job, const uint32_t **pixels, uint32_t *stride) {
     void (*progress)(const char *, uint32_t, int) = job ? job->progress : NULL;
     if (progress) progress("begin", 0, 0);
-#ifdef GE_QUICK
-    ge_quick(ge, 1);
-    ge_gxm_set_quick(backend, 1);
-#endif
+    ge_quick(ge, quick & 2 ? quick | SUITE_CACHES : quick);
+    ge_gxm_set_quick(backend, quick != 0);
+    ge_gxm_set_ahead(backend, SUITE_AHEAD);
+    if (SUITE_THREAD && quick && !threaded) {
+        CALL(ge_gxm_set_thread(backend, SUITE_CORES, SUITE_THREAD, 256*1024));
+        threaded = 1;
+    }
     CALL(ge_gxm_begin(backend, scale));
     /* A job's list stops wherever the CPU wrote to memory between draws. */
     uint32_t stall = job ? job->next(job->user) : 0;
@@ -179,9 +217,7 @@ int gpu_render(Ge *ge, unsigned scale, GeRead read, GeWrite write, void *user, G
     step("run", rc);
     if (progress) progress("end-scene", 0, rc);
     int ended = step("end", ge_gxm_end(backend));
-#ifdef GE_QUICK
-    if (!ended) ended = step("quick program", ge_gxm_quick_error(backend));
-#endif
+    if (!ended && quick) ended = step("quick program", ge_gxm_quick_error(backend));
     if (!rc) rc = ended;
     if (!rc && !job) rc = step("read back", ge_gxm_pixels(backend, 480*scale, 272*scale, pixels, stride));
     return rc;

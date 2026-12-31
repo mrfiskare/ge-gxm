@@ -3,6 +3,7 @@
 #include "surfaces.h"
 #include "shader_bytes.h"
 #include <math.h>
+#include <psp2/kernel/threadmgr.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,8 +17,18 @@ enum { BATCH_MAX_TRIS = 256, INDEX_COUNT = BATCH_MAX_TRIS * 3, INDEX_BYTES = IND
     /* pixel_f.cg as the quick mode has it, without a texture and with one. */
     ANY = 20,
     /* The quick programs, one for each way to blend that a draw has asked for. */
-    QUICK = ANY + 2, QUICK_COUNT = 64, QUICK_UNIFORMS = 7,
-    QUICK_IDS = 24,
+    QUICK = ANY + 2, QUICK_COUNT = 64, QUICK_UNIFORMS = 13,
+    QUICK_IDS = 24, QUICK_PROGRAMS = 10, QUICK_SHORT = 6,
+    /* Which vector of a mesh's uniforms has in w whether there is a second colour. */
+    MESH_SEPARATE = 27,
+    /* The uniforms of recast_f.cg. */
+    RECAST = 9,
+    /* The programs that move a mesh's vertices themselves (mesh.cg): by lights,
+     * bones and texture coordinates, and a vertex program for each of the
+     * GE's formats they are used with. `vs` in the state is this and more. */
+    MESH_PROGRAMS = 27, MESH_FORMATS = 128, MESH = 4,
+    /* The draws that wait (Queued), and how many the thread is told of at once. */
+    QUEUE_BYTES = 128*1024, TELL_BYTES = 8*1024,
     MAX_ARENA_SEGMENTS = 16 };
 #ifndef ENABLE_LIN_BATCH
 #define ENABLE_LIN_BATCH 0
@@ -49,18 +60,63 @@ static int float4_slot(const SceGxmProgram *program, const char *name, unsigned 
     unsigned size = sceGxmProgramGetDefaultUniformBufferSize(program) / 4;
     return slot % 4 || slot + 4*vectors > size ? -1 : (int)slot;
 }
+/* A digest of a texture's texels, if anyone asked for it. */
+typedef struct { uint32_t sum[4], known; } Sum;
+/* Draws that wait to be made: `bytes` each, with what the front end only lends
+ * them behind. A console's processor has room for the way of a draw through
+ * either half of the renderer, but not through both: one after the other,
+ * every draw would bring all of it in again. */
+typedef struct { uint32_t bytes, count, index_count; Texture *held; GeHeld *held_mesh; GeRaster raster; GeMesh mesh; } Queued;
+#define NO_DRAW 0xffffffffu
+static int drain(GeGxm *g);
+static void draw_thread_ends(GeGxm *g);
 struct GeGxm {
     SceGxmContext *ctx;
+    /* Draws not made yet (Queued): how many bytes have been put there, how many
+     * of them the thread that makes them knows of, and how many it is done
+     * with, all counted on past the end. */
+    struct {
+        uint8_t *memory;
+        uint32_t size, put, told, made;
+        /* What went wrong with the first draw that failed. */
+        int error;
+        /* The texture of the draw being made, which had its place before. */
+        Texture *held;
+        GeHeld *held_mesh;
+        /* The thread, 0 without; what each side sleeps on, and whether it does;
+         * and what the front end waits for. */
+        int thread, more, done;
+        uint32_t asleep, waiting, wanted, quit;
+        /* The thread makes the draws under way, not the walk. */
+        int beside;
+    } queue;
     SceGxmShaderPatcher *patch;
-    SceGxmShaderPatcherId ids[QUICK_IDS+4];
+    SceGxmShaderPatcherId ids[QUICK_IDS+QUICK_PROGRAMS];
     SceGxmVertexProgram *vs[4];
     SceGxmFragmentProgram *fs[FRAGMENTS];
+    struct {
+        SceGxmShaderPatcherId ids[MESH_PROGRAMS];
+        const SceGxmProgramParameter *wvp[MESH_PROGRAMS];
+        uint32_t keys[MESH_FORMATS];
+        SceGxmVertexProgram *vs[MESH_FORMATS];
+        unsigned count, last;
+    } mesh;
+    /* The program that brings a buffer's pixels into another of a format or a
+     * stride of its own, made when first asked for. */
+    struct { SceGxmShaderPatcherId id; SceGxmFragmentProgram *fs; uint32_t uniforms; int16_t slots[RECAST]; } recast;
     int quick;
+    /* ge_gxm_set_scenes. */
+    void (*scenes)(const GeGxmScene *);
+    GeGxmWork scene_from;
+    /* The GPU did not finish a scene in 20 seconds: nothing more is drawn. */
+    int stopped;
+    /* The buffer the open scene draws into. */
+    Color *drawn;
     uint32_t quick_keys[QUICK_COUNT];
     unsigned quick_count;
     int quick_error;
-    int16_t quick_slots[4][QUICK_UNIFORMS];
-    uint32_t quick_uniforms[4];
+    int16_t quick_slots[QUICK_PROGRAMS][QUICK_UNIFORMS];
+    uint32_t quick_uniforms[QUICK_PROGRAMS];
     /* Where each uniform lies in its program's buffer, in floats, or -1. The
      * first index: general and fixed LOD programs, with and without depth, then
      * the quick mode's. */
@@ -77,12 +133,17 @@ struct GeGxm {
     SceGxmTexture reciprocals;
     uint32_t table_end;
     uint32_t texture_offset, texture_bytes;
+    /* What tells whether another texture is the one there. */
+    Sum texture_sum;
     /* Which decoded texture the arena copy above holds. */
     const uint8_t *last_texture;
     uint32_t last_serial;
     float last_size_w, last_size_h, inv_size_w, inv_size_h;
     /* The kept textures. */
     struct { uint8_t *memory; uint32_t bytes; GeRoom *room; } kept;
+    /* The meshes that stay, and what was asked of them since ge_gxm_begin by
+     * the thread that walks the lists, which `work` is not for. */
+    struct { uint8_t *memory; uint32_t bytes, again, put; GeRoom *room; } meshes;
     Surfaces surfaces;
     /* What pixels leave through: they are drawn into this surface, which
      * nothing samples, and then copied to memory the CPU reads. Copying a
@@ -92,12 +153,14 @@ struct GeGxm {
     volatile uint32_t *completion;
     uint32_t sequence;
     /* Bounded arena segment ring for nonblocking pipelined frames. */
-    struct { uint32_t seq, end; } segments[MAX_ARENA_SEGMENTS];
+    struct { uint32_t seq, end, uniforms, draws; } segments[MAX_ARENA_SEGMENTS];
     unsigned seg_count;
+    /* How many of them may still be drawing when a scene ends. */
+    unsigned ahead;
     uint32_t seg_tail;
     uint32_t scene_start;
     /* What the open scene has taken of the context's rings, uniform bytes and
-     * draws, what the scene before it has, and what the two may take. */
+     * draws, what the scenes still drawing have, and what all may take. */
     struct { uint32_t uniforms, draws, before_uniforms, before_draws, most_uniforms, most_draws, largest; uint32_t of[FRAGMENTS]; } ring;
     int async_dirty;
     /* What the lists cost since ge_gxm_begin, and the clock for it. */
@@ -108,6 +171,17 @@ struct GeGxm {
     int open;
     /* The open scene has no depth buffer. */
     int bare;
+    /* The open scene's depth buffer, or NULL. */
+    Depth *deep;
+    /* What the draw at hand is sure to write depth to, in every pixel. */
+    float buried[4];
+    /* Draws of the open scene that tested depth, and that wrote it. */
+    uint32_t depth_tests, depth_writes;
+    int depth_loaded;
+    /* The part of the buffer the open scene has drawn over, for draws that
+     * sample another part of it, the part such draws have sampled, and the one
+     * the draw under way covers. */
+    float over[4], taken[4], covers[4];
     GeSurface target, first;
     /* The last copy of a buffer made for draws that sample the buffer they
      * draw into: of which, and the parts of the buffer drawn over since, by
@@ -119,14 +193,14 @@ struct GeGxm {
      * pixel uniforms are only skipped while the draws keep asking for the
      * same ones. */
     struct {
-        unsigned held, pixels, vertex_buffer, wvp_set, batch_uniforms, batch_uniform_frag;
+        unsigned held, pixels, vertex_buffer, wvp_set, lines, batch_uniforms, batch_uniform_frag;
         /* The texture the context has bound, which a draw asking for the
          * same arena texels, size and wrapping keeps. A buffer read back as
          * a texture is never kept: it is bound to live pixels. */
         const void *texels;
         unsigned texture_width, texture_height, texture_wrap;
         uint32_t scissor[4];
-        unsigned depth_func, depth_write, vs, fragment;
+        unsigned depth_func, depth_write, vs, fragment, cull;
         float pixel[PIXEL][4];
         float quick[QUICK_UNIFORMS][4];
         unsigned sampling;
@@ -161,6 +235,7 @@ static void recycle(GeGxm *g) {
     g->seg_tail = g->table_end;
     g->scene_start = g->table_end;
     g->seg_count = 0;
+    g->ring.before_uniforms = g->ring.before_draws = 0;
     g->async_dirty = 0;
     g->texture_bytes = 0;
     g->last_texture = NULL;
@@ -170,6 +245,8 @@ static void arena_release(GeGxm *g, uint32_t done) {
     unsigned released = 0;
     while (released < g->seg_count && fence_done(done, g->segments[released].seq)) {
         g->seg_tail = g->segments[released].end;
+        g->ring.before_uniforms -= g->segments[released].uniforms;
+        g->ring.before_draws -= g->segments[released].draws;
         ++released;
     }
     if (released > 0) {
@@ -189,6 +266,19 @@ static void arena_release(GeGxm *g, uint32_t done) {
     }
 }
 
+/* Waits for the scene of this number. sceGxmNotificationWait waits for the
+ * very number, for ever: where more than one scene is under way, the GPU may
+ * have gone past it by then, and one that has stopped never gets there. */
+static int wait_done(GeGxm *g, uint32_t fence) {
+    enum { STEP_US = 100, STEPS = 20000000/STEP_US };
+    if (g->stopped) return -60;
+    for (unsigned i = 0; !fence_done(*g->completion, fence); ++i) {
+        if (i == STEPS) { g->stopped = 1; return -60; }
+        sceKernelDelayThread(STEP_US);
+    }
+    return 0;
+}
+
 static int arena_wait_fence(GeGxm *g, uint32_t fence) {
     if (!g->completion) return -1;
     uint32_t done = *g->completion;
@@ -196,24 +286,30 @@ static int arena_wait_fence(GeGxm *g, uint32_t fence) {
         arena_release(g, done);
         return 0;
     }
-    SceGxmNotification notify = {.address = g->completion, .value = fence};
-    int rc = sceGxmNotificationWait(&notify);
-    if (rc) {
-        sceGxmFinish(g->ctx);
-        *g->completion = g->sequence;
-    }
+    int rc = wait_done(g, fence);
+    if (rc) return rc;
     arena_release(g, *g->completion);
     return rc;
 }
 
-/* Waits until every ended scene is drawn. */
-static int wait_earlier(GeGxm *g) {
-    uint32_t seq = g->segments[g->seg_count-1].seq;
+static void note_wait(GeGxm *g, uint32_t from, uint32_t *why) {
+    ++g->work.waits;
+    if (!g->clock) return;
+    uint32_t took = g->clock() - from;
+    g->work.wait_us += took;
+    if (why) *why += took;
+    if (!g->queue.beside) g->work.walk_wait_us += took;
+}
+
+/* Waits until at most this many of the ended scenes are still drawing. The time
+ * goes to `why` as well. */
+static int wait_earlier(GeGxm *g, unsigned drawing, uint32_t *why) {
+    if (g->seg_count <= drawing) return 0;
+    uint32_t seq = g->segments[g->seg_count-1-drawing].seq;
     if (fence_done(*g->completion, seq)) return arena_wait_fence(g, seq);
     uint32_t from = g->clock ? g->clock() : 0;
     int rc = arena_wait_fence(g, seq);
-    ++g->work.waits;
-    if (g->clock) g->work.wait_us += g->clock() - from;
+    note_wait(g, from, why);
     return rc;
 }
 
@@ -287,7 +383,7 @@ static inline int arena_alloc(GeGxm *g, uint32_t size, uint32_t align, uint32_t 
             }
         }
         if (g->seg_count == 0) return 1;
-        int rc = arena_wait_fence(g, g->segments[0].seq);
+        int rc = wait_earlier(g, g->seg_count - 1, &g->work.arena_us);
         if (rc) return rc;
     }
 }
@@ -322,7 +418,7 @@ static int split(GeGxm *g);
 /* The texture of this draw, put with the others if it is new. May end the
  * open scene, where it samples the one that makes room. */
 static int keep(GeGxm *g, const GeRaster *r, Texture **out) {
-    Texture *t = ge_room_find(g->kept.room, r->texture_serial);
+    Texture *t = g->queue.held ? g->queue.held : ge_room_find(g->kept.room, r->texture_serial);
     if (!t) {
         uint32_t texel = r->palette ? 1 : 4, width = r->texture_width, pitch = width < 8 ? 8 : width;
         uint32_t before = r->palette ? PALETTE_BYTES : 0;
@@ -340,8 +436,7 @@ static int keep(GeGxm *g, const GeRaster *r, Texture **out) {
                 int rc = g->open && used == g->sequence + 1 ? split(g) : 0;
                 uint32_t from = g->clock ? g->clock() : 0;
                 if (!rc) rc = arena_wait_fence(g, used);
-                ++g->work.waits;
-                if (g->clock) g->work.wait_us += g->clock() - from;
+                note_wait(g, from, NULL);
                 if (rc) return rc;
             }
         }
@@ -361,29 +456,45 @@ static int keep(GeGxm *g, const GeRaster *r, Texture **out) {
 
 void ge_gxm_destroy(GeGxm *g) {
     if (!g) return;
+    draw_thread_ends(g);
     for (unsigned i = 0; i < sizeof(g->fs)/sizeof(g->fs[0]); ++i)
         if (g->fs[i]) sceGxmShaderPatcherReleaseFragmentProgram(g->patch, g->fs[i]);
     for (unsigned i = 0; i < sizeof(g->vs)/sizeof(g->vs[0]); ++i)
         if (g->vs[i]) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->vs[i]);
+    if (g->recast.fs) sceGxmShaderPatcherReleaseFragmentProgram(g->patch, g->recast.fs);
+    if (g->recast.id) sceGxmShaderPatcherUnregisterProgram(g->patch, g->recast.id);
+    for (unsigned i = 0; i < g->mesh.count; ++i) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->mesh.vs[i]);
+    for (unsigned i = 0; i < MESH_PROGRAMS; ++i) if (g->mesh.ids[i]) sceGxmShaderPatcherUnregisterProgram(g->patch, g->mesh.ids[i]);
     surfaces_destroy(&g->surfaces);
     ge_room_destroy(g->kept.room);
+    ge_room_destroy(g->meshes.room);
     while (g->registered) sceGxmShaderPatcherUnregisterProgram(g->patch, g->ids[--g->registered]);
+    free(g->queue.memory);
     free(g);
 }
 
+void ge_gxm_layout(uint32_t out[2]) { out[0] = sizeof(GeGxmMemory); out[1] = sizeof(GeGxmWork); }
 int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patch, const GeGxmMemory *memory) {
     if (!out || !context || !patch || !memory || !memory->arena || (uintptr_t)memory->arena % 16 || memory->arena_bytes < TABLE + TABLE_BYTES + 3*4096
         || (memory->textures && ((uintptr_t)memory->textures % 64 || memory->texture_bytes < GE_KEPT_BYTES + PALETTE_BYTES))
-        || !memory->buffers || (uintptr_t)memory->buffers % 4096 || memory->buffer_bytes <= GE_GXM_READBACK || !memory->readback) return -1;
+        || (memory->meshes && ((uintptr_t)memory->meshes % 64 || !memory->mesh_bytes))
+        || !memory->buffers || (uintptr_t)memory->buffers % 4096 || memory->buffer_bytes <= GE_GXM_READBACK) return -1;
     *out = NULL;
+    /* The front end may have been built from another version of ge.h. */
+    static const uint32_t own[GE_LAYOUTS] = GE_LAYOUT;
+    uint32_t theirs[GE_LAYOUTS];
+    ge_layout(theirs);
+    if (memcmp(own, theirs, sizeof own)) return -48;
     GeGxm *g = calloc(1, sizeof(*g));
     if (!g) return -1;
     g->ctx = context; g->patch = patch; g->arena = memory->arena; g->bytes = memory->arena_bytes;
-    g->readback = memory->readback;
+    g->readback = memory->readback ? memory->readback : memory->buffers;
+    g->ahead = 1;
     if (memory->textures) { g->kept.memory = memory->textures; g->kept.bytes = memory->texture_bytes; }
+    g->meshes.memory = memory->meshes; g->meshes.bytes = memory->mesh_bytes;
     const SceGxmProgram *vp = (const SceGxmProgram *)nativeres_color_v;
     const SceGxmProgram *fp = (const SceGxmProgram *)nativeres_color_f;
-    const SceGxmProgram *programs[QUICK_IDS+4] = {vp, fp, (const SceGxmProgram *)nativeres_texture_v,
+    const SceGxmProgram *programs[QUICK_IDS+QUICK_PROGRAMS] = {vp, fp, (const SceGxmProgram *)nativeres_texture_v,
         (const SceGxmProgram *)nativeres_texture_tint_f, (const SceGxmProgram *)nativeres_color_read_f,
         (const SceGxmProgram *)nativeres_textured_v, (const SceGxmProgram *)nativeres_textured_fix_ge_f,
         (const SceGxmProgram *)nativeres_textured_read_nodepth_f,(const SceGxmProgram *)planes_f,(const SceGxmProgram *)pixel_f,
@@ -402,15 +513,19 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
     g->ring.most_draws = (vdm_ring - vdm_ring/8)/96;
     programs[22] = (const SceGxmProgram *)pixel_quick_plain_f;
     programs[23] = (const SceGxmProgram *)pixel_quick_textured_f;
-    /* By Quick.program: 1 textured, 2 tested. */
-    static const unsigned char *const quick[] = {quick_plain_f, quick_textured_f, quick_plain_tested_f, quick_textured_tested_f};
-    for (unsigned i = 0; i < 4; ++i) programs[QUICK_IDS+i] = (const SceGxmProgram *)quick[i];
+    /* By Quick.program: 1 textured, 2 tested, 4 one that reads the pixel. */
+    static const unsigned char *const quick[] = {quick_plain_f, quick_textured_f, quick_plain_tested_f, quick_textured_tested_f,
+        quick_plain_read_f, quick_textured_read_f,
+        /* From QUICK_SHORT on: 1 with fog, 2 tested. */
+        quick_short_f, quick_short_fog_f, quick_short_tested_f, quick_short_fog_tested_f};
+    for (unsigned i = 0; i < QUICK_PROGRAMS; ++i) programs[QUICK_IDS+i] = (const SceGxmProgram *)quick[i];
     int rc;
     /* A scene's notification has to lie in the region GXM sets aside for
      * them: a console refuses to end the scene with any other address. */
     g->completion = sceGxmGetNotificationRegion();
     if (!g->completion) { rc = -5; goto fail; }
     if (g->kept.memory && !(g->kept.room = ge_room_create(g->kept.bytes, GE_KEPT_BYTES + PALETTE_BYTES))) { rc = -6; goto fail; }
+    if (g->meshes.memory && !(g->meshes.room = ge_room_create(g->meshes.bytes, 0))) { rc = -6; goto fail; }
     rc = sceGxmColorSurfaceInit(&g->copy, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
         SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, GE_GXM_READBACK_STRIDE,
         GE_GXM_READBACK_ROWS, GE_GXM_READBACK_STRIDE, memory->buffers);
@@ -492,12 +607,13 @@ int ge_gxm_create(GeGxm **out, SceGxmContext *context, SceGxmShaderPatcher *patc
         /* All but the first two may do without some. */
         if (g->pixel_slots[j][i]<0 && (j<2 || sceGxmProgramFindParameterByName(program,pixel_names[i]))) { rc=-5; goto fail; }
     }
-    static const char *const quick_names[QUICK_UNIFORMS] = {"part","least","alpha","fogColor","fixedSource","test","scissor"};
-    for (unsigned j=0;j<4;j++) {
+    static const char *const quick_names[QUICK_UNIFORMS] = {"part","least","alpha","fogColor","fixedSource","test","scissor",
+        "stencil","sourceFixed","sourceFrom","targetFixed","targetFrom","alphaOut"};
+    for (unsigned j=0;j<QUICK_PROGRAMS;j++) {
         g->quick_uniforms[j]=(sceGxmProgramGetDefaultUniformBufferSize(programs[QUICK_IDS+j]) + 15u) & ~15u;
         if (g->quick_uniforms[j] > g->ring.largest) g->ring.largest = g->quick_uniforms[j];
     }
-    for (unsigned j=0;j<4;j++) for (unsigned i=0;i<QUICK_UNIFORMS;i++) {
+    for (unsigned j=0;j<QUICK_PROGRAMS;j++) for (unsigned i=0;i<QUICK_UNIFORMS;i++) {
         /* The compiler may leave out what a program has no use for. */
         g->quick_slots[j][i]=float4_slot(programs[QUICK_IDS+j],quick_names[i],1);
         if (g->quick_slots[j][i]<0 && sceGxmProgramFindParameterByName(programs[QUICK_IDS+j],quick_names[i])) { rc=-5; goto fail; }
@@ -577,6 +693,7 @@ static void context(GeGxm *g, unsigned s) {
     g->state.pixels = 0;
     g->state.vertex_buffer = 0;
     g->state.wvp_set = 0;
+    g->state.lines = 0;
     g->state.batch_uniforms = 0;
     g->state.batch_uniform_frag = 0;
     SceGxmContext *ctx = g->ctx;
@@ -585,6 +702,7 @@ static void context(GeGxm *g, unsigned s) {
      * centre never lands on the wrong side of an edge through rounding. */
     sceGxmSetViewport(ctx, 512*s, 512*s, 512*s, -512.0f*s, 0, 1);
     sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+    g->state.cull = 0;
     sceGxmSetFragmentTexture(ctx, 1, &g->reciprocals);
     sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, 1023, 1023);
     sceGxmSetTwoSidedEnable(ctx, SCE_GXM_TWO_SIDED_DISABLED);
@@ -642,6 +760,10 @@ static int flush_batch(GeGxm *g) {
         g->state.depth_write = g->batch.depth_write;
     }
     unsigned frag = g->batch.fragment;
+    if (g->state.cull) {
+        sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+        g->state.cull = 0;
+    }
     if (!held || g->state.vs != 3) {
         sceGxmSetVertexProgram(ctx, g->vs[3]);
         g->state.vs = 3;
@@ -714,6 +836,38 @@ static int flush_batch(GeGxm *g) {
     return rc;
 }
 
+/* Ends the scene for one who wants to know what the GPU does in it: waits for
+ * the scenes before it, then for both of its halves. */
+static int end_timed(GeGxm *g, const SceGxmNotification *notify) {
+    /* GXM has 512 places for these; no one else here uses the last. */
+    enum { LONGEST_US = 20000000, SCENES_SLOT = 511 };
+    volatile uint32_t *moved = sceGxmGetNotificationRegion() + SCENES_SLOT;
+    int rc = wait_done(g, g->sequence - 1);
+    if (rc) return rc;
+    SceGxmNotification vertices = {.address = moved, .value = *moved + 1};
+    uint32_t from = g->clock(), now;
+    rc = sceGxmEndScene(g->ctx, &vertices, notify);
+    if (rc) return rc;
+    uint32_t returned = g->clock() - from;
+    /* What stops here is found by the caller's own wait. */
+    while ((now = g->clock() - from) < LONGEST_US && *moved != vertices.value) sceKernelDelayThread(20);
+    uint32_t done = now;
+    while ((now = g->clock() - from) < LONGEST_US && !fence_done(*g->completion, notify->value)) sceKernelDelayThread(20);
+    const GeGxmWork *w = &g->work, *f = &g->scene_from;
+    GeGxmScene scene = {.width = g->target.width, .height = g->target.height, .address = g->target.address,
+        .format = g->target.format, .draws = w->draws - f->draws, .submits = w->submits - f->submits,
+        .meshes = w->meshes - f->meshes, .vertex_bytes = w->vertex_bytes - f->vertex_bytes,
+        .end_us = returned, .vertex_us = done, .pixel_us = now,
+        .depth = g->bare ? GE_NO_DEPTH : g->target.depth, .depth_loaded = g->depth_loaded,
+        .depth_tests = g->depth_tests, .depth_writes = g->depth_writes};
+    g->scene_from = *w;
+    g->scenes(&scene);
+    return 0;
+}
+static int end_scene(GeGxm *g, const SceGxmNotification *notify) {
+    return g->scenes && g->clock ? end_timed(g, notify) : sceGxmEndScene(g->ctx, NULL, notify);
+}
+
 static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     if (!g->open) {
         if (fence_out) *fence_out = g->sequence;
@@ -721,17 +875,14 @@ static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     }
     int frc = flush_batch(g);
     if (frc) return frc;
-    /* One earlier scene may still be drawing while this one is recorded, so
-     * that the GPU always has the next one. With more of them in flight,
-     * Vita3K 4691 draws some recorded frames wrong. */
-    if (g->seg_count) {
-        int wr = wait_earlier(g);
-        if (wr) return wr;
-    }
+    /* Some earlier scenes may still be drawing while this one is recorded, so
+     * that the GPU always has the next one (ge_gxm_set_ahead). */
+    int wr = wait_earlier(g, g->ahead - 1, &g->work.ahead_us);
+    if (wr) return wr;
     g->open = 0;
     uint32_t seq = ++g->sequence;
     SceGxmNotification notify = {.address = g->completion, .value = seq};
-    int rc = sceGxmEndScene(g->ctx, NULL, &notify);
+    int rc = end_scene(g, &notify);
     if (rc) {
         sceGxmFinish(g->ctx);
         *g->completion = seq;
@@ -741,9 +892,11 @@ static int end_async_internal(GeGxm *g, uint32_t *fence_out) {
     }
     g->segments[g->seg_count].seq = seq;
     g->segments[g->seg_count].end = g->used;
+    g->segments[g->seg_count].uniforms = g->ring.uniforms;
+    g->segments[g->seg_count].draws = g->ring.draws;
     ++g->seg_count;
-    g->ring.before_uniforms = g->ring.uniforms;
-    g->ring.before_draws = g->ring.draws;
+    g->ring.before_uniforms += g->ring.uniforms;
+    g->ring.before_draws += g->ring.draws;
     g->async_dirty = 1;
     g->texture_bytes = 0;
     g->last_texture = NULL;
@@ -767,48 +920,69 @@ static int end(GeGxm *g) {
         rc = flush_batch(g);
         g->open = 0;
         SceGxmNotification notify = {.address = g->completion, .value = ++g->sequence};
-        int erc = sceGxmEndScene(g->ctx, NULL, &notify);
+        int erc = end_scene(g, &notify);
         if (!rc) rc = erc;
         if (!erc) {
-            int wrc = sceGxmNotificationWait(&notify);
-            if (!rc) rc = wrc;
+            int wrc = wait_done(g, notify.value);
+            if (wrc) return wrc;
         }
         sceGxmFinish(g->ctx);
         *g->completion = g->sequence;
         recycle(g);
     } else if (g->async_dirty || g->seg_count > 0) {
-        SceGxmNotification notify = {.address = g->completion, .value = g->sequence};
-        if (!fence_done(*g->completion, g->sequence))
-            rc = sceGxmNotificationWait(&notify);
+        rc = wait_done(g, g->sequence);
+        if (rc) return rc;
         sceGxmFinish(g->ctx);
         *g->completion = g->sequence;
         recycle(g);
     }
-    if (waits) {
-        ++g->work.waits;
-        if (g->clock) g->work.wait_us += g->clock() - from;
-    }
+    if (waits) note_wait(g, from, NULL);
     return rc;
 }
 
 void ge_gxm_set_clock(GeGxm *g, uint32_t (*now)(void)) { if (g) g->clock = now; }
-void ge_gxm_work(const GeGxm *g, GeGxmWork *out) { if (g && out) *out = g->work; }
+void ge_gxm_set_scenes(GeGxm *g, void (*ended)(const GeGxmScene *)) {
+    if (!g) return;
+    g->scenes = ended;
+    g->scene_from = g->work;
+}
+void ge_gxm_work(const GeGxm *g, GeGxmWork *out) {
+    if (!g || !out) return;
+    *out = g->work;
+    out->meshes_held = g->meshes.again;
+    out->mesh_bytes = g->meshes.put;
+}
 
-void ge_gxm_set_quick(GeGxm *g, int quick) { if (g && !g->open) g->quick = quick != 0; }
+void ge_gxm_set_quick(GeGxm *g, int quick) {
+    if (!g) return;
+    drain(g);
+    if (g->open) return;
+    g->quick = quick != 0;
+    /* Without it every draw is made at once. */
+    if (quick && !g->queue.memory && (g->queue.memory = malloc(QUEUE_BYTES))) g->queue.size = QUEUE_BYTES;
+}
+void ge_gxm_set_ahead(GeGxm *g, unsigned scenes) {
+    if (g) g->ahead = scenes < 1 ? 1 : scenes < MAX_ARENA_SEGMENTS ? scenes : MAX_ARENA_SEGMENTS - 1;
+}
 int ge_gxm_quick_error(const GeGxm *g) { return g ? g->quick_error : -1; }
 void ge_gxm_set_notification(GeGxm *g, volatile uint32_t *slot) {
     if (!g || !slot) return;
+    drain(g);
     end(g);
     g->completion = slot;
     g->sequence = 0;
     *g->completion = 0;
     if (g->kept.room) ge_room_idle(g->kept.room);
+    if (g->meshes.room) ge_room_idle(g->meshes.room);
     recycle(g);
 }
 
 int ge_gxm_end_async(GeGxm *g, uint32_t *fence_out) {
     if (!g) return -1;
-    return end_async_internal(g, fence_out);
+    int late = drain(g);
+    g->queue.error = 0;
+    int rc = end_async_internal(g, fence_out);
+    return rc ? rc : late;
 }
 
 uint32_t ge_gxm_fence_done(const GeGxm *g) {
@@ -817,12 +991,14 @@ uint32_t ge_gxm_fence_done(const GeGxm *g) {
 
 int ge_gxm_wait_fence(GeGxm *g, uint32_t fence) {
     if (!g) return -1;
+    drain(g);
     return arena_wait_fence(g, fence);
 }
 
 int ge_gxm_present_surface(GeGxm *g, uint32_t display_address,
     const void **data, uint32_t *width, uint32_t *height, uint32_t *stride) {
     if (!g || !data || !width || !height || !stride) return -1;
+    drain(g);
     *data = NULL; *width = 0; *height = 0; *stride = 0;
     Color *color = display_address ? surfaces_color_by_address(&g->surfaces, display_address) : NULL;
     if (!color && g->first.stride) color = surfaces_color(&g->surfaces, &g->first);
@@ -861,12 +1037,20 @@ static int quad_rows(GeGxm *g, unsigned vs, float x, float y0, float y1, float u
     if (!rc) rc = sceGxmDraw(g->ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g->arena, 6);
     return rc;
 }
+static int solid(const GeVertex *v, uint32_t count, const GeRaster *r, float part[4]);
 static int quad(GeGxm *g, unsigned vs, float x, float y, float u, float v) {
     return quad_rows(g, vs, x, 0, y, u, 0, v);
 }
 
 /* A render target of this size, between scenes. A console may have no memory
  * for one more: the others make room then, once the GPU is done with them. */
+static const float nowhere[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+static int overlap(const float a[4], const float b[4]) {
+    return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+}
+static int inside(const float a[4], const float b[4]) {
+    return a[0] >= b[0] && a[1] >= b[1] && a[2] <= b[2] && a[3] <= b[3];
+}
 static SceGxmRenderTarget *render_target(GeGxm *g, uint32_t width, uint32_t height) {
     SceGxmRenderTarget *shape = surfaces_shape(&g->surfaces, width, height);
     if (shape || end(g)) return shape;
@@ -888,12 +1072,26 @@ static int begin(GeGxm *g, const GeSurface *target) {
     }
     SceGxmRenderTarget *shape = render_target(g, w, h);
     if (!shape) return -26;
+    /* Loading depth only for this draw to replace it all is time lost. */
+    int load = depth && !depth->fresh && !inside(depth->written, g->buried);
+    if (depth) sceGxmDepthStencilSurfaceSetForceLoadMode(&depth->surface,
+        load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+    uint32_t from = g->clock ? g->clock() : 0;
     rc = sceGxmBeginScene(g->ctx, 0, shape, NULL, NULL, NULL, &color->surface, depth ? &depth->surface : NULL);
+    if (g->clock) g->work.begin_us += g->clock() - from;
     if (rc) return rc;
+    g->work.deep_scenes += !!depth;
+    g->work.depth_loads += load;
+    g->depth_loaded = load;
+    g->depth_tests = g->depth_writes = 0;
     g->open = 1;
+    g->drawn = color;
     g->ring.uniforms = g->ring.draws = 0;
     ++g->work.scenes;
     g->bare = !depth;
+    g->deep = depth;
+    memcpy(g->over, g->covers, sizeof g->over);
+    memcpy(g->taken, nowhere, sizeof nowhere);
     g->scene_start = g->used;
     g->target = *target;
     if (depth && depth->rows < color->is.height*g->scale) depth->rows = color->is.height*g->scale;
@@ -935,6 +1133,8 @@ static int end_copy(GeGxm *g, unsigned width, unsigned height, int rc) {
     int ended = end(g);
     if (!rc) rc = ended;
     g->work.readback_pixels += width*height;
+    /* The scene is over: they are where the GPU has put them. */
+    if (g->readback == sceGxmColorSurfaceGetData(&g->copy)) return rc;
     /* A copy from render to linear memory is also what makes the pixels
      * visible to the CPU in an emulator that keeps them to itself. */
     if (!rc) rc = sceGxmTransferCopy(width, height, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
@@ -969,8 +1169,11 @@ static void covered(const GeVertex *v, uint32_t count, const GeRaster *r, float 
             if (at < low) low = at;
             if (at > high) high = at;
         }
-        part[j] = low - 1 > r->scissor[j] ? low - 1 : r->scissor[j];
-        part[j+2] = high + 1 < r->scissor[j+2] + 1.0f ? high + 1 : r->scissor[j+2] + 1.0f;
+        /* A mesh is placed by the GPU, which may round to the next pixel. */
+        low = r->mesh ? low - 1 : floorf(low);
+        high = r->mesh ? high + 1 : ceilf(high);
+        part[j] = low > r->scissor[j] ? low : r->scissor[j];
+        part[j+2] = high < r->scissor[j+2] + 1.0f ? high : r->scissor[j+2] + 1.0f;
     }
 }
 /* The part of a buffer a draw samples, in the same way. */
@@ -1027,7 +1230,6 @@ static void sampled_bands(const GeVertex *v, uint32_t count, const GeRaster *r, 
     if (b1 > 63) b1 = 63;
     *mask = (b1 - b0 >= 63) ? ~0ULL : (((1ULL << (b1 - b0 + 1)) - 1ULL) << b0);
 }
-static const float nowhere[4] = {1e9f, 1e9f, -1e9f, -1e9f};
 static void join(float to[4], const float part[4]) {
     for (unsigned j = 0; j < 2; ++j) {
         if (part[j] < to[j]) to[j] = part[j];
@@ -1123,7 +1325,8 @@ static int copy_out(GeGxm *g, const GeSurface *from, unsigned row, unsigned widt
 int ge_gxm_depth(GeGxm *g, uint32_t address, uint32_t stride, const uint32_t **values, uint32_t *pitch,
         unsigned *width, unsigned *height) {
     if (!g || !values || !pitch || !width || !height) return -1;
-    int rc = split(g);
+    int rc = drain(g);
+    if (!rc) rc = split(g);
     if (rc) return rc;
     const Depth *depth = surfaces_depth_at(&g->surfaces, address, stride);
     if (!depth) return 1;
@@ -1150,6 +1353,12 @@ int ge_gxm_depth(GeGxm *g, uint32_t address, uint32_t stride, const uint32_t **v
 int ge_gxm_begin(GeGxm *g, unsigned s) {
     if (!g || (s != 1 && s != 2)) return -1;
     int rc = 0;
+    drain(g);
+    g->queue.error = 0;
+    if (g->stopped) {
+        if (!fence_done(*g->completion, g->sequence)) return -60;
+        g->stopped = 0;
+    }
     if (g->scale != s) {
         rc = end(g);
         surfaces_forget_all(&g->surfaces);
@@ -1160,19 +1369,32 @@ int ge_gxm_begin(GeGxm *g, unsigned s) {
     }
     g->scale = g->surfaces.scale = s;
     if (g->kept.room) ge_room_frame(g->kept.room);
+    if (g->meshes.room) ge_room_frame(g->meshes.room);
     memset(&g->work, 0, sizeof g->work);
+    g->meshes.again = g->meshes.put = 0;
+    g->scene_from = g->work;
     memset(&g->first, 0, sizeof g->first);
     return rc;
 }
-int ge_gxm_end(GeGxm *g) { return g ? end(g) : -1; }
+int ge_gxm_end(GeGxm *g) {
+    if (!g) return -1;
+    int late = drain(g);
+    g->queue.error = 0;
+    int rc = end(g);
+    return rc ? rc : late;
+}
 int ge_gxm_pixels(GeGxm *g, unsigned width, unsigned height, const uint32_t **pixels, uint32_t *pitch) {
-    if (!g || !pixels || !pitch || !g->first.stride) return -1;
+    if (!g || !pixels || !pitch) return -1;
+    drain(g);
+    if (!g->first.stride) return -1;
     *pixels = g->readback;
     *pitch = GE_GXM_READBACK_STRIDE;
     return copy_out(g, &g->first, 0, width, height, 1);
 }
 void ge_gxm_forget(GeGxm *g) {
     if (!g) return;
+    drain(g);
+    g->queue.error = 0;
     end(g);
     g->aside.valid = 0;
     g->aside.full = 0;
@@ -1193,8 +1415,10 @@ static uint8_t *write_guest(void *p, uint32_t addr, uint32_t bytes) {
 static int reserve(void *p, const GeSurface *want) {
     GeGxm *g = ((Submission *)p)->g;
     Color *c = surfaces_color(&g->surfaces, want);
-    if (c && c->is.height >= want->height && (!surfaces_deep(want) || surfaces_depth(&g->surfaces, want))) return 0;
-    int rc = split(g);
+    /* (Only looked at: the draws that wait use it meanwhile.) */
+    if (c && c->is.height >= want->height && (!surfaces_deep(want) || surfaces_depth_fits(&g->surfaces, want))) return 0;
+    int rc = drain(g);
+    if (!rc) rc = split(g);
     if (!rc) rc = surfaces_reserve(&g->surfaces, want);
     g->work.evictions += rc == 1;
     return rc;
@@ -1203,10 +1427,13 @@ static int store(void *p, const GeSurface *from, uint32_t row, uint32_t rows, co
     GeGxm *g = ((Submission *)p)->g;
     *pixels = g->readback;
     *pitch = GE_GXM_READBACK_STRIDE;
-    return copy_out(g, from, row, from->stride, rows, g->scale);
+    int rc = drain(g);
+    return rc ? rc : copy_out(g, from, row, from->stride, rows, g->scale);
 }
 static void forget(void *p, const GeSurface *what) {
     GeGxm *g = ((Submission *)p)->g;
+    /* (What went wrong is told at the end.) */
+    if (drain(g)) return;
     /* A scene still drawing into it would be drawing into another's pixels. */
     if (g->open && g->target.address == what->address && g->target.stride == what->stride
         && g->target.format == what->format) split(g);
@@ -1222,11 +1449,17 @@ static int depth_rows(void *p, const GeSurface *of, uint32_t rows, const uint32_
 static int texture_held(void *p, uint32_t serial) {
     return ge_room_find(((Submission *)p)->g->kept.room, serial) != NULL;
 }
+static int mesh_held(void *p, uint32_t serial) {
+    GeGxm *g = ((Submission *)p)->g;
+    return g->meshes.room && ge_room_find(g->meshes.room, serial) != NULL;
+}
+static int mesh_keep(void *p, uint32_t serial, const uint8_t *vertices, uint32_t bytes, const uint16_t *indices, uint32_t index_count);
 static int room_aside(void *p, const GeSurface *of) {
     GeGxm *g = ((Submission *)p)->g;
     const Color *c = &g->surfaces.shade;
     if (c->bytes && c->is.stride == of->stride && c->is.height >= of->height) return 0;
-    int rc = split(g);
+    int rc = drain(g);
+    if (!rc) rc = split(g);
     if (rc) return rc;
     /* What the old copy held is gone with it. */
     g->aside.valid = 0; g->aside.full = 0; g->aside.cached_flush = 0; g->aside.cached_bands = 0;
@@ -1236,11 +1469,12 @@ static int room_aside(void *p, const GeSurface *of) {
 }
 static int forget_depth(void *p, const GeSurface *of) {
     GeGxm *g = ((Submission *)p)->g;
-    int rc = split(g);
+    int rc = drain(g);
+    if (!rc) rc = split(g);
     return rc ? rc : surfaces_forget_depth(&g->surfaces, of);
 }
-static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL, room_aside, forget_depth};
-static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held, room_aside, forget_depth};
+static const GeBuffers buffer_calls = {reserve, store, forget, depth_rows, NULL, room_aside, forget_depth, 1, mesh_held, mesh_keep};
+static const GeBuffers keeping_calls = {reserve, store, forget, depth_rows, texture_held, room_aside, forget_depth, 1, mesh_held, mesh_keep};
 static const GeBuffers *calls(const GeGxm *g) { return g->kept.memory ? &keeping_calls : &buffer_calls; }
 
 /* Whether the region clip alone makes the scissor: it leaves whole tiles of 32
@@ -1290,7 +1524,14 @@ static int is_fast_opaque(const GeVertex *v, uint32_t count, const GeRaster *r) 
 /* How the quick mode draws this: which program (1 textured, 2 tested), the
  * texture, and for the quick programs, their uniforms and how GXM blends what
  * they return. */
-typedef struct { float uniforms[QUICK_UNIFORMS][4]; unsigned program, linear, height, sampling, width, mips, bias; SceGxmBlendInfo blend; } Quick;
+typedef struct { float uniforms[QUICK_UNIFORMS][4]; unsigned program, cut, linear, repeats, height, sampling, width, mips, bias; SceGxmBlendInfo blend; } Quick;
+/* Whether the sampler repeats this drawn buffer: a texture of whole rows, with
+ * nothing missing, and a power of two each way. */
+static int repeats_buffer(const GeRaster *r) {
+    uint32_t w = r->texture_width, h = r->texture_height;
+    return r->source.address && (r->texture_wrap & 0x101) != 0x101 && w == r->source.stride && !r->source_column
+        && !(w & (w - 1)) && h && !(h & (h - 1)) && r->pixel[23][0] == 1 && r->pixel[23][1] == 1;
+}
 /* Whether the sampler can give a quick program this draw's texture. */
 static int quick_texture(const GeVertex *v, uint32_t count, const GeRaster *r, Quick *q) {
     const float (*p)[4] = r->pixel;
@@ -1300,7 +1541,7 @@ static int quick_texture(const GeVertex *v, uint32_t count, const GeRaster *r, Q
     if (p[1][0] < 0) return 1;
     /* Coordinates on the GE's planes: only its own program follows them. */
     if (p[1][3] > 0) return 0;
-    if (p[23][2] > 0 || r->texture_width < 8) return 0;
+    if (p[23][2] > 0) return 0;
     q->uniforms[0][0] = p[23][0]; q->uniforms[0][1] = p[23][1];
     /* Only the first rows of mip levels stacked in one texture. */
     if (p[23][3] > 0 && !r->source.address) {
@@ -1308,8 +1549,10 @@ static int quick_texture(const GeVertex *v, uint32_t count, const GeRaster *r, Q
         q->height = (unsigned)p[0][1];
         q->uniforms[0][1] = 1;
     }
-    /* A drawn buffer has a stride, and the sampler repeats no such texture. */
-    if (r->source.address && (r->texture_wrap & 0x101) != 0x101)
+    /* Most drawn buffers have a stride, and the sampler repeats no such
+     * texture. A mesh's vertices are the GPU's to look at. */
+    q->repeats = repeats_buffer(r);
+    if (r->source.address && (r->texture_wrap & 0x101) != 0x101 && !q->repeats)
         for (uint32_t i = 0; i < count; ++i) {
             float s = v[i].u/v[i].q, t = v[i].v/v[i].q;
             if (!(s >= 0 && s <= 1 && t >= 0 && t <= 1)) return 0;
@@ -1342,17 +1585,14 @@ static uint32_t quick_levels(const GeRaster *r, Quick *q) {
     q->sampling = q->linear | (r->filter & 1) << 1 | (r->filter >> 1 & 1) << 2 | q->mips << 3 | q->bias << 8;
     return skip;
 }
-/* Whether a quick program can do the rest with the state GXM has. */
-static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
+/* The colour before any test, which all quick programs make alike, and the
+ * tests' limits. */
+static int quick_colour(const GeRaster *r, Quick *q) {
     const float (*p)[4] = r->pixel;
-    /* Dither only hides the steps of a 16-bit buffer, which this has not. */
-    if (p[16][3] != 0 || p[12][2] >= 0 || (p[7][3] != 255 && p[7][3] != 0)
-        || p[14][0] > 0 || p[14][1] < 255 || p[14][2] < 0 || p[13][3] != 255) return 0;
-    for (unsigned i = 0; i < 3; ++i) if (p[7][i] != 0 && p[7][i] != 255) return 0;
     float (*u)[4] = q->uniforms;
     u[0][2] = p[1][2];
     u[2][1] = 1;
-    if (q->program) {
+    if (q->program & 1) {
         unsigned function = (unsigned)p[1][0], alpha = p[1][1] > 0;
         /* Modulate and replace; decal is replace without the texture's alpha. */
         if (function != 0 && function != 3 && (function != 1 || alpha)) return 0;
@@ -1360,19 +1600,87 @@ static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
         if (function == 3 && alpha) u[1][3] = 1;
         if (!alpha) u[2][0] = 1;
     }
-    for (unsigned i = 0; i < 3; ++i) { u[3][i] = p[3][i]/255; u[4][i] = 1; }
+    for (unsigned i = 0; i < 3; ++i) u[3][i] = p[3][i]/255;
     u[3][3] = p[3][3] > 0 ? 0 : 1;
+    memcpy(u[5], p[13], sizeof u[5]);
+    for (unsigned i = 0; i < 4; ++i) u[6][i] = r->scissor[i];
+    return 1;
+}
+/* One side's factor for a program that blends by itself: what it is, and how
+ * much of the other colour and the two alphas is in it. */
+static int read_factor(unsigned id, const float fixed[4], float own[4], float from[4]) {
+    if (id >= 6 && id < 10) return 0;
+    float way = id & 1 ? -1 : 1;
+    for (unsigned i = 0; i < 3; ++i) own[i] = id >= 10 ? fixed[i] : id & 1 ? 255 : 0;
+    if (id < 10) from[id/2] = way;
+    return 1;
+}
+/* Whether the program that reads the pixel can do what quick_state can't. */
+static int read_state(const GeRaster *r, Quick *q) {
+    const float (*p)[4] = r->pixel;
+    float (*u)[4] = q->uniforms, part[2] = {u[0][0], u[0][1]};
+    /* No dither or 16 bits to keep, no logic operation or colour test. */
+    if (p[16][3] != 0 || p[12][2] >= 0 || p[24][1] > 0 || p[18][0] != 0) return 0;
+    if (p[7][3] != 255 && p[7][3] != 0) return 0;
+    if (p[7][0] != p[7][1] || p[7][1] != p[7][2] || (p[7][0] != 0 && p[7][0] != 255)) return 0;
+    memset(u, 0, sizeof q->uniforms);
+    memcpy(u[0], part, sizeof part);
+    q->program &= 1;
+    if (!quick_colour(r, q)) return 0;
+    q->program |= 4;
+    q->blend = (SceGxmBlendInfo){.colorMask = SCE_GXM_COLOR_MASK_ALL,
+        .colorFunc = SCE_GXM_BLEND_FUNC_NONE, .alphaFunc = SCE_GXM_BLEND_FUNC_NONE};
+    memcpy(u[7], p[14], sizeof u[7]);
+    if (p[7][0] == 255) {
+        for (unsigned i = 0; i < 3; ++i) u[10][i] = 255;
+        u[10][3] = 1;
+    } else if (p[4][3] > 0) {
+        unsigned equation = (unsigned)p[4][2];
+        if (equation > 2) return 0;
+        if (!read_factor((unsigned)p[4][0], p[5], u[8], u[9]) || !read_factor((unsigned)p[4][1], p[6], u[10], u[11])) return 0;
+        u[8][3] = equation == 2 ? -1 : 1;
+        u[10][3] = equation == 1 ? -1 : 1;
+    } else {
+        for (unsigned i = 0; i < 3; ++i) u[8][i] = 255;
+        u[8][3] = 1;
+    }
+    if (p[7][3] == 255 || p[15][0] == 0) u[12][0] = 1;
+    else if (p[15][0] < 0) u[12][1] = 1;
+    else if (p[15][0] == 2) u[12][2] = p[15][1];
+    else if (p[15][0] != 1) return 0;
+    return 1;
+}
+/* The alpha a buffer has once this is in it (pixel_f.cg heldAlpha): 565 reads
+ * as opaque, 5551 has one bit and 4444 four. */
+static float held_alpha(const GeRaster *r, float alpha) {
+    const float *frame = r->pixel[24];
+    if (!(frame[1] > 0)) return alpha;
+    return frame[0] == 0 ? 255 : frame[0] == 1 ? (alpha >= 128 ? 255 : 0) : frame[0] == 2 ? floorf(alpha/16)*17 : alpha;
+}
+/* The alpha that all of a clear's vertices have, or -1. */
+static float clear_alpha(const GeVertex *v, uint32_t count) {
+    for (uint32_t i = 1; i < count; ++i) if ((v[i].rgba ^ v[0].rgba) >> 24) return -1;
+    return count ? (float)(v[0].rgba >> 24) : -1;
+}
+/* Whether a quick program can do the rest with the state GXM has. */
+static int quick_state(const GeGxm *g, const GeVertex *v, uint32_t count, const GeRaster *r, Quick *q) {
+    const float (*p)[4] = r->pixel;
+    /* Dither only hides the steps of a 16-bit buffer, which this has not. */
+    if (p[16][3] != 0 || p[12][2] >= 0 || (p[7][3] != 255 && p[7][3] != 0)
+        || p[14][0] > 0 || p[14][1] < 255 || p[14][2] < 0 || p[13][3] != 255) return 0;
+    for (unsigned i = 0; i < 3; ++i) if (p[7][i] != 0 && p[7][i] != 255) return 0;
+    float (*u)[4] = q->uniforms;
+    if (!quick_colour(r, q)) return 0;
+    for (unsigned i = 0; i < 3; ++i) u[4][i] = 1;
     /* The GE cuts the colour to whole levels, and again each half of a blend
      * (pixel_f.cg blendTerm). The GPU takes the nearest, which adds up where
      * a game blurs its picture over and over. A little less than half a level,
      * so that what is whole already stays. */
     float cut = -0.4f;
-    memcpy(u[5], p[13], sizeof u[5]);
-    for (unsigned i = 0; i < 4; ++i) u[6][i] = r->scissor[i];
     unsigned right = r->scissor[2] + 1, bottom = r->scissor[3] + 1, tile = 32/g->scale - 1;
-    if (r->scissor[0] & tile || r->scissor[1] & tile || (right < r->target.width && right & tile)
-        || (bottom < r->target.height && bottom & tile)
-        || p[13][0] > 0 || p[13][1] < 255 || p[13][2] < 0) q->program |= 2;
+    q->cut = r->scissor[0] & tile || r->scissor[1] & tile || (right < r->target.width && right & tile)
+        || (bottom < r->target.height && bottom & tile);
+    if (q->cut || p[13][0] > 0 || p[13][1] < 255 || p[13][2] < 0) q->program |= 2;
     unsigned mask = (p[7][0] == 0 ? SCE_GXM_COLOR_MASK_R : 0) | (p[7][1] == 0 ? SCE_GXM_COLOR_MASK_G : 0)
         | (p[7][2] == 0 ? SCE_GXM_COLOR_MASK_B : 0) | (p[7][3] == 0 ? SCE_GXM_COLOR_MASK_A : 0);
     q->blend = (SceGxmBlendInfo){.colorMask = mask,
@@ -1422,9 +1730,12 @@ static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
                 }
             }
         }
-        q->blend.colorFunc = functions[equation];
-        q->blend.colorSrc = source;
-        q->blend.colorDst = target;
+        /* Nothing of what is there: no blending at all. */
+        if (equation || source != SCE_GXM_BLEND_FACTOR_ONE || target != SCE_GXM_BLEND_FACTOR_ZERO) {
+            q->blend.colorFunc = functions[equation];
+            q->blend.colorSrc = source;
+            q->blend.colorDst = target;
+        }
     }
     u[4][3] = cut/255;
     if (p[7][3] == 0) {
@@ -1433,13 +1744,20 @@ static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
         float op = p[15][0];
         unsigned opaque = p[24][1] > 0 && p[24][0] == 0;
         if (op > 2 || op == 0) return 0;
-        unsigned zero = !opaque && (op == 1 || (op == 2 && p[15][1] == 0));
+        float left = op == 2 ? held_alpha(r, p[15][1]) : 0;
+        if (op < 0 && !opaque && p[24][1] > 0) {
+            /* A buffer of 16 bits holds less than the clear's own. */
+            if (!r->clear || (left = clear_alpha(v, count)) < 0) return 0;
+            left = held_alpha(r, left);
+            op = 2;
+        }
+        unsigned zero = !opaque && op > 0 && left == 0;
         if (alpha_used && zero) { /* GXM makes the 0 itself. */
         } else if (op > 0 || opaque) {
             if (alpha_used) return 0;
-            u[2][1] = 0; u[2][2] = opaque ? 1 : op == 2 ? p[15][1]/255 : 0;
+            u[2][1] = 0; u[2][2] = opaque ? 1 : left/255;
         }
-        if (p[4][3] > 0) {
+        if (q->blend.colorFunc != SCE_GXM_BLEND_FUNC_NONE) {
             q->blend.alphaFunc = SCE_GXM_BLEND_FUNC_ADD;
             q->blend.alphaSrc = zero ? SCE_GXM_BLEND_FACTOR_ZERO : SCE_GXM_BLEND_FACTOR_ONE;
             q->blend.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
@@ -1447,18 +1765,117 @@ static int quick_state(const GeGxm *g, const GeRaster *r, Quick *q) {
     }
     return 1;
 }
+/* The alpha this draw leaves in every pixel it writes, -1 if that is not one
+ * value, or -2 if it leaves the alpha as it was. */
+static float alpha_left(const GeVertex *v, uint32_t count, const GeRaster *r) {
+    float alpha = -1;
+    if (r->shader != 3) {
+        if (!r->color_write || !r->frame_read || !(r->write[3] > 0)) return -2;
+    } else {
+        const float (*p)[4] = r->pixel;
+        if (p[7][3] == 255) return -2;
+        /* A 565 buffer has none and reads as opaque. */
+        if (p[24][1] > 0 && p[24][0] == 0) return 255;
+        if (p[7][3] != 0 || p[14][0] > 0 || p[14][1] < 255 || p[14][2] < 0 || r->mesh) return -1;
+        if (p[15][0] == 1) alpha = 0;
+        else if (p[15][0] == 2) alpha = p[15][1];
+    }
+    if (r->clear) {
+        if (!count) return -2;
+        alpha = clear_alpha(v, count);
+    }
+    if (alpha < 0) return -1;
+    if (r->shader == 3) return held_alpha(r, alpha);
+    /* A buffer of 16 bits keeps fewer steps, but these two. */
+    return alpha == 0 || alpha == 255 || r->target.format == 3 ? alpha : -1;
+}
+/* Whether a clear's sprites leave no gap, and the part they fill. */
+static int solid(const GeVertex *v, uint32_t count, const GeRaster *r, float part[4]) {
+    if (!r->clear || !count || count % 6) return 0;
+    part[0] = part[2] = v[0].x; part[1] = v[0].y; part[3] = v[4].y;
+    for (uint32_t i = 0; i < count; i += 6) {
+        const GeVertex *q = v + i;
+        if (q[0].x != part[2] || q[0].y != part[1] || q[4].y != part[3] || !(q[4].x > q[0].x)
+            || q[1].x != q[4].x || q[1].y != q[0].y || q[2].x != q[0].x || q[2].y != q[4].y
+            || q[3].x != q[1].x || q[3].y != q[1].y || q[5].x != q[2].x || q[5].y != q[2].y) return 0;
+        part[2] = q[4].x;
+    }
+    for (unsigned j = 0; j < 2; ++j) {
+        part[j] = ceilf(part[j] > r->scissor[j] ? part[j] : r->scissor[j]);
+        part[j+2] = floorf(part[j+2] < r->scissor[j+2] + 1.0f ? part[j+2] : r->scissor[j+2] + 1.0f);
+    }
+    return part[0] < part[2] && part[1] < part[3];
+}
+/* Keeps what is known of a buffer's alpha right through a draw. */
+static void follow_alpha(Color *c, const GeVertex *v, uint32_t count, const GeRaster *r) {
+    float alpha = alpha_left(v, count, r), part[4];
+    if (alpha == -2) return;
+    if (alpha >= 0 && solid(v, count, r, part)) {
+        float *s = c->same;
+        if (alpha == c->alpha && s[0] < s[2]) {
+            if (inside(part, s)) return;
+            /* Games clear in columns, one draw for each. */
+            unsigned across = part[1] == s[1] && part[3] == s[3] && part[0] <= s[2] && part[2] >= s[0];
+            unsigned down = part[0] == s[0] && part[2] == s[2] && part[1] <= s[3] && part[3] >= s[1];
+            if (across || down) { join(s, part); return; }
+            if ((part[2] - part[0])*(part[3] - part[1]) <= (s[2] - s[0])*(s[3] - s[1])) return;
+        }
+        if (alpha == c->alpha || inside(s, part) || !overlap(s, part)
+            || (part[2] - part[0])*(part[3] - part[1]) > (s[2] - s[0])*(s[3] - s[1])) {
+            memcpy(s, part, sizeof part);
+            c->alpha = alpha;
+            return;
+        }
+    }
+    if (alpha == c->alpha) return;
+    covered(v, count, r, part);
+    if (overlap(c->same, part)) memset(c->same, 0, sizeof c->same);
+}
+/* A draw that leaves the alpha as it was has GXM read what is there, and draw
+ * even what a later surface hides. Where the alpha is known it is written
+ * again instead. */
+static void whole_colour(const Color *c, const GeRaster *r, Quick *q) {
+    if (q->blend.colorMask != (SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B)
+        || q->blend.colorFunc != SCE_GXM_BLEND_FUNC_NONE) return;
+    float alpha = c->alpha;
+    if (r->pixel[24][1] > 0 && r->pixel[24][0] == 0) alpha = 255;
+    else {
+        const float part[4] = {r->scissor[0], r->scissor[1], r->scissor[2] + 1.0f, r->scissor[3] + 1.0f};
+        if (!inside(part, c->same)) return;
+    }
+    q->blend.colorMask = SCE_GXM_COLOR_MASK_ALL;
+    q->uniforms[2][1] = 0;
+    q->uniforms[2][2] = alpha/255;
+}
+/* Has one of the short programs draw what it can (short_f.cg): textures
+ * without a second colour or a scissor inside GXM's tiles. They take the
+ * coordinates as they come, so where the sampler has only part of the texture
+ * those in `to`, a copy of `v`, are made to fit, which a mesh's are not. */
+static void quick_short(const GeVertex *v, uint32_t count, const GeRaster *r, GeVertex *to, Quick *q) {
+    const float (*u)[4] = (const float (*)[4])q->uniforms;
+    unsigned part = u[0][0] != 1 || u[0][1] != 1;
+    if ((q->program & 5) != 1 || q->cut || (part && r->mesh)) return;
+    if (r->mesh) {
+        if (r->mesh->lights && r->mesh->uniforms[MESH_SEPARATE][3] != 0) return;
+    } else for (uint32_t i = 0; i < count; ++i) if (v[i].specular & 0xffffff) return;
+    if (part) for (uint32_t i = 0; i < count; ++i) { to[i].u = v[i].u*u[0][0]; to[i].v = v[i].v*u[0][1]; }
+    q->program = QUICK_SHORT + (u[3][3] < 1 ? 1 : 0) + (q->program & 2);
+}
 /* The place in `fs` of a quick program that blends so, made when a draw first
  * asks for it, or 0. */
 static unsigned quick_program(GeGxm *g, const Quick *q) {
     const SceGxmBlendInfo *b = &q->blend;
-    uint32_t key = q->program | (uint32_t)b->colorMask << 2 | (uint32_t)b->colorFunc << 6 | (uint32_t)b->alphaFunc << 10
-        | (uint32_t)b->colorSrc << 14 | (uint32_t)b->colorDst << 18
-        | (uint32_t)b->alphaSrc << 22;
+    uint32_t key = q->program | (uint32_t)b->colorMask << 4 | (uint32_t)b->colorFunc << 8 | (uint32_t)b->alphaFunc << 12
+        | (uint32_t)b->colorSrc << 16 | (uint32_t)b->colorDst << 20
+        | (uint32_t)b->alphaSrc << 24;
     for (unsigned i = 0; i < g->quick_count; ++i) if (g->quick_keys[i] == key) return g->fs[QUICK + i] ? QUICK + i : 0;
     if (g->quick_count == QUICK_COUNT) return 0;
     unsigned at = g->quick_count;
+    /* Without any blending GXM only shades what stays in sight. */
+    unsigned plain = (q->program >= QUICK_SHORT || !(q->program & 4)) && b->colorMask == SCE_GXM_COLOR_MASK_ALL && b->colorFunc == SCE_GXM_BLEND_FUNC_NONE
+        && b->alphaFunc == SCE_GXM_BLEND_FUNC_NONE;
     int rc = sceGxmShaderPatcherCreateFragmentProgram(g->patch, g->ids[QUICK_IDS + q->program], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
-        SCE_GXM_MULTISAMPLE_NONE, b, (const SceGxmProgram *)pixel_v, &g->fs[QUICK + at]);
+        SCE_GXM_MULTISAMPLE_NONE, plain ? NULL : b, (const SceGxmProgram *)pixel_v, &g->fs[QUICK + at]);
     if (rc) { g->fs[QUICK + at] = NULL; g->quick_error = rc; }
     g->ring.of[QUICK + at] = g->quick_uniforms[q->program];
     /* One that cannot be made is not tried again. */
@@ -1467,6 +1884,196 @@ static unsigned quick_program(GeGxm *g, const Quick *q) {
     return g->fs[QUICK + at] ? QUICK + at : 0;
 }
 
+/* The attributes of a mesh's vertices, as the GE's VERTEX_TYPE has them. All
+ * are plain numbers: the program has what they are times. */
+static unsigned mesh_attributes(const GeMesh *m, const SceGxmProgram *program, SceGxmVertexAttribute *out) {
+    static const uint8_t whole[] = {0, SCE_GXM_ATTRIBUTE_FORMAT_U8, SCE_GXM_ATTRIBUTE_FORMAT_U16, SCE_GXM_ATTRIBUTE_FORMAT_F32};
+    static const uint8_t with_sign[] = {SCE_GXM_ATTRIBUTE_FORMAT_S8, SCE_GXM_ATTRIBUTE_FORMAT_S8, SCE_GXM_ATTRIBUTE_FORMAT_S16, SCE_GXM_ATTRIBUTE_FORMAT_F32};
+    unsigned f = m->format, weight = f >> 9 & 3, weights = weight ? (f >> 14 & 7) + 1 : 0;
+    /* What a format has not is read from its first bytes, times 0. */
+    unsigned texcoord = m->texcoord != GE_NOWHERE, normal = m->normal != GE_NOWHERE, color = m->color != GE_NOWHERE;
+    const struct { const char *name; uint32_t offset; unsigned format, components; } all[] = {
+        {"aPosition", m->position, f & (1u << 23) ? SCE_GXM_ATTRIBUTE_FORMAT_U16 : with_sign[f >> 7 & 3], 3},
+        {"aTexcoord", texcoord ? m->texcoord : 0, texcoord ? whole[f & 3] : SCE_GXM_ATTRIBUTE_FORMAT_U8, 2},
+        {"aColor", color ? m->color : 0, SCE_GXM_ATTRIBUTE_FORMAT_U8, 4},
+        {"aNormal", normal ? m->normal : 0, normal ? with_sign[f >> 5 & 3] : SCE_GXM_ATTRIBUTE_FORMAT_S8, 3},
+        {"aWeights0", m->weights, whole[weight], weights < 4 ? weights : 4},
+        {"aWeights1", m->weights + 4*(weight == 3 ? 4 : weight), whole[weight], weights > 4 ? weights - 4 : 0},
+    };
+    unsigned n = 0;
+    for (unsigned i = 0; i < sizeof(all)/sizeof(all[0]); ++i) {
+        const SceGxmProgramParameter *param = sceGxmProgramFindParameterByName(program, all[i].name);
+        /* The compiler may leave out what a program has no use for. */
+        if (!param || sceGxmProgramParameterGetCategory(param) != SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE || !all[i].components) continue;
+        out[n++] = (SceGxmVertexAttribute){.offset = all[i].offset, .format = all[i].format, .componentCount = all[i].components,
+            .regIndex = sceGxmProgramParameterGetResourceIndex(param)};
+    }
+    return n;
+}
+/* Gives up every program for meshes, none of which may be in use by the GPU,
+ * nor the context. */
+static int mesh_forget(GeGxm *g) {
+    int rc = end(g);
+    if (rc) return rc;
+    for (unsigned i = 0; i < g->mesh.count; ++i) sceGxmShaderPatcherReleaseVertexProgram(g->patch, g->mesh.vs[i]);
+    memset(g->mesh.keys, 0, sizeof g->mesh.keys);
+    g->mesh.count = g->mesh.last = 0;
+    return 0;
+}
+/* Finds or makes the vertex program for a mesh, `mesh.vs[*at]`. */
+static int mesh_program(GeGxm *g, const GeMesh *m, unsigned *at) {
+    unsigned variant = 9*m->lights + 3*(m->bones/4) + m->texgen;
+    if (variant >= MESH_PROGRAMS) return -5;
+    /* Through meshes have unsigned positions. Keep their layouts distinct
+     * from the signed transformed ones. Bit 19 is below the variant. */
+    uint32_t key = (m->format & 0x1c7ff) | (m->format & (1u << 23)) >> 4 | variant << 20 | 1u << 31;
+    if (g->mesh.keys[g->mesh.last] == key) { *at = g->mesh.last; return 0; }
+    for (unsigned i = 0; i < g->mesh.count; ++i) if (g->mesh.keys[i] == key) { *at = g->mesh.last = i; return 0; }
+    if (g->mesh.count == MESH_FORMATS) {
+        int rc = mesh_forget(g);
+        if (rc) return rc;
+    }
+    const SceGxmProgram *program = (const SceGxmProgram *)mesh_programs[variant];
+    int rc = 0;
+    if (!g->mesh.ids[variant]) {
+        const SceGxmProgramParameter *wvp = sceGxmProgramFindParameterByName(program, "wvp");
+        if (!wvp || sceGxmProgramCheck(program)) return -5;
+        rc = sceGxmShaderPatcherRegisterProgram(g->patch, program, &g->mesh.ids[variant]);
+        if (rc) { g->mesh.ids[variant] = NULL; return rc; }
+        g->mesh.wvp[variant] = wvp;
+    }
+    SceGxmVertexAttribute attributes[6];
+    unsigned n = mesh_attributes(m, program, attributes);
+    SceGxmVertexStream stream = {.stride = m->stride, .indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+    SceGxmVertexProgram *made = NULL;
+    rc = sceGxmShaderPatcherCreateVertexProgram(g->patch, g->mesh.ids[variant], attributes, n, &stream, 1, &made);
+    if (rc && g->mesh.count) {
+        /* The patcher has no room for one more (0x805b0023 on a Vita). */
+        rc = mesh_forget(g);
+        if (!rc) rc = sceGxmShaderPatcherCreateVertexProgram(g->patch, g->mesh.ids[variant], attributes, n, &stream, 1, &made);
+    }
+    if (rc) return rc;
+    unsigned i = g->mesh.count;
+    g->mesh.vs[i] = made;
+    g->mesh.keys[i] = key;
+    *at = g->mesh.last = i;
+    ++g->mesh.count;
+    return 0;
+}
+
+/* memcmp for a few whole words, which every draw asks for: the compiler makes
+ * it a handful of vector instructions. */
+static inline int differ(const void *a, const void *b, size_t bytes) {
+    const uint32_t *x = a, *y = b;
+    uint32_t all = 0;
+    for (size_t i = 0; i < bytes/4; ++i) all |= x[i] ^ y[i];
+    return all != 0;
+}
+
+/* Whether the arena still holds these texels from an earlier draw. The arena
+ * is uncached on a console, where reading it takes far longer than putting them
+ * there again: only the digests are compared. Rows of a buffer on their way
+ * from guest memory are never the same twice. */
+static int uploaded(const GeGxm *g, const GeRaster *r, uint32_t bytes, Sum *sum) {
+    if (!r->primitive || bytes != g->texture_bytes) return 0;
+    ge_digest((const uint32_t *)r->texture, bytes/4, sum->sum);
+    sum->known = 1;
+    return g->texture_sum.known && !memcmp(g->texture_sum.sum, sum->sum, sizeof sum->sum);
+}
+
+/* Draws pixels of another buffer that has the same bytes of video memory in a
+ * format or a stride of its own, as they are when read in the target's: what
+ * going through guest memory gives, without a wait for the GPU. */
+static int recast(GeGxm *g, const GeVertex *vertices, uint32_t count, const GeRaster *r) {
+    static const char *const names[RECAST] = {"uTarget", "uSource", "uCut", "uPlace", "uShift", "uValues", "uTimes", "uAgain", "uLeast"};
+    /* How each format stores a pixel (vram.rs encode and decode). */
+    static const struct { float cut[4], place[4], shift[4], values[4], times[4], again[4], least[4]; } formats[4] = {
+        {{1/8.0f,1/4.0f,1/8.0f,0}, {1,32,2048,0}, {1,1/32.0f,1/2048.0f,0}, {32,64,32,1}, {8,4,8,0}, {1/4.0f,1/16.0f,1/4.0f,0}, {0,0,0,255}},
+        {{1/8.0f,1/8.0f,1/8.0f,1/128.0f}, {1,32,1024,32768}, {1,1/32.0f,1/1024.0f,1/32768.0f}, {32,32,32,2}, {8,8,8,255}, {1/4.0f,1/4.0f,1/4.0f,0}, {0}},
+        {{1/16.0f,1/16.0f,1/16.0f,1/16.0f}, {1,16,256,4096}, {1,1/16.0f,1/256.0f,1/4096.0f}, {16,16,16,16}, {17,17,17,17}, {0}, {0}},
+        {{0}, {0}, {0}, {1,1,1,1}, {0}, {0}, {0}},
+    };
+    SceGxmContext *ctx = g->ctx;
+    const Color *from = surfaces_color(&g->surfaces, &r->source);
+    if (!from) return -24;
+    const SceGxmProgram *program = (const SceGxmProgram *)recast_f;
+    int rc = 0;
+    if (!g->recast.fs) {
+        if (!g->recast.id && ((rc = sceGxmProgramCheck(program)) || (rc = sceGxmShaderPatcherRegisterProgram(g->patch, program, &g->recast.id)))) return rc;
+        for (unsigned i = 0; i < RECAST; ++i)
+            if ((g->recast.slots[i] = float4_slot(program, names[i], 1)) < 0) return -5;
+        g->recast.uniforms = (sceGxmProgramGetDefaultUniformBufferSize(program) + 15u) & ~15u;
+        rc = sceGxmShaderPatcherCreateFragmentProgram(g->patch, g->recast.id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+            SCE_GXM_MULTISAMPLE_NONE, NULL, (const SceGxmProgram *)nativeres_texture_v, &g->recast.fs);
+        if (rc) return rc;
+    }
+    uint32_t bytes = count*sizeof(*vertices), at = 0;
+    rc = arena_alloc(g, bytes, 16, &at);
+    if (rc > 0) {
+        rc = begin(g, &r->target);
+        if (!rc) rc = arena_alloc(g, bytes, 16, &at);
+    }
+    if (rc) return rc > 0 ? -6 : rc;
+    memcpy(g->arena + at, vertices, bytes);
+    g->work.vertex_bytes += bytes;
+    ++g->work.draws;
+    ++g->work.loads;
+    /* What is known of the target from here on. */
+    if (g->drawn && r->target.format) memset(g->drawn->same, 0, sizeof g->drawn->same);
+    if (g->aside.valid && same_buffer(&g->aside.of, &r->target)) {
+        g->aside.valid = g->aside.full = 0;
+        g->aside.cached_flush = 0;
+        g->aside.cached_bands = 0;
+    }
+    join(g->over, g->covers);
+    /* Nothing of the state another draw goes on from stays. */
+    context(g, g->scale);
+    sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetVertexProgram(ctx, g->vs[1]);
+    sceGxmSetFragmentProgram(ctx, g->recast.fs);
+    unsigned width = from->is.stride*g->scale, height = from->is.height*g->scale;
+    SceGxmTexture t;
+    rc = sceGxmTextureInitLinearStrided(&t, sceGxmColorSurfaceGetData(&from->surface), SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width, height, width*4);
+    if (!rc) rc = sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
+    if (!rc) rc = sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    if (!rc) rc = sceGxmSetFragmentTexture(ctx, 0, &t);
+    void *matrix = NULL, *f = NULL;
+    if (!rc) rc = sceGxmReserveVertexDefaultUniformBuffer(ctx, &matrix);
+    if (!rc) rc = sceGxmSetUniformDataF(matrix, g->wvp[1], 0, 16, projection);
+    if (!rc) rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f);
+    if (rc) return rc;
+    g->ring.uniforms += g->recast.uniforms;
+    if (g->recast.uniforms > g->ring.largest) g->ring.largest = g->recast.uniforms;
+    float to_pixel = r->target.format == 3 ? 4 : 2, from_pixel = r->source.format == 3 ? 4 : 2;
+    const float target[4] = {r->target.stride*to_pixel, to_pixel, (float)((int32_t)(r->target.address & 0x1fffff) - (int32_t)(r->source.address & 0x1fffff)), g->scale};
+    const float source[4] = {r->source.stride*from_pixel, from_pixel, 1.0f/width, 1.0f/height};
+    const float *values[RECAST] = {target, source, formats[r->source.format & 3].cut, formats[r->source.format & 3].place,
+        formats[r->target.format & 3].shift, formats[r->target.format & 3].values, formats[r->target.format & 3].times,
+        formats[r->target.format & 3].again, formats[r->target.format & 3].least};
+    for (unsigned i = 0; i < RECAST; ++i) memcpy((float *)f + g->recast.slots[i], values[i], 16);
+    rc = sceGxmSetVertexStream(ctx, 0, g->arena + at);
+    if (rc) return rc;
+    ++g->work.submits;
+    ++g->ring.draws;
+    return sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g->arena, count);
+}
+
+/* Gives up the quick programs once there is room for no more. A game goes
+ * through more of them than one frame has, and draws that found no room would
+ * have the longer program from then on. Nothing refers to them once the GPU is
+ * done, for which this waits. */
+static int quick_forget(GeGxm *g) {
+    int rc = end(g);
+    if (rc) return rc;
+    for (unsigned i = 0; i < g->quick_count; ++i) {
+        if (g->fs[QUICK + i]) sceGxmShaderPatcherReleaseFragmentProgram(g->patch, g->fs[QUICK + i]);
+        g->fs[QUICK + i] = NULL;
+    }
+    g->quick_count = 0;
+    return 0;
+}
 static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
     Submission *s = p;
     GeGxm *g = s->g;
@@ -1492,26 +2099,59 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         int rc = draw(p, vertices, count, indices, index_count, &first);
         if (rc) return rc;
     }
+    const GeMesh *mesh = r->mesh;
+    GeHeld *held_mesh = mesh ? g->queue.held_mesh : NULL;
+    unsigned mesh_vs = 0;
+    if (mesh) {
+        /* Its corners are all the backend sees of it, which is enough for the
+         * quick programs and the one that follows the GE, but not to tell what
+         * a draw reads of the buffer it draws into. */
+        if (!g->quick || r->shader != 3 || !index_count || !(indices || held_mesh) || (r->source.address && same_buffer(&r->source, &r->target))) return -5;
+        int rc = mesh_program(g, mesh, &mesh_vs);
+        if (rc) return rc;
+    }
+    /* This draw may need a new one. */
+    if (g->quick_count == QUICK_COUNT) {
+        int rc = quick_forget(g);
+        if (rc) return rc;
+    }
+    covered(vertices, count, r, g->covers);
+    /* (The two are the range of depths outside which a pixel is dropped.) */
+    if (!r->depth_write || r->depth_test || r->pixel[5][3] + r->pixel[6][3] > 0.5f || !solid(vertices, count, r, g->buried))
+        memcpy(g->buried, nowhere, sizeof nowhere);
     /* The scene follows the buffer the draw draws into. */
-    if (!g->open || memcmp(&g->target, &r->target, sizeof g->target)) {
+    if (!g->open || !same_buffer(&g->target, &r->target)
+        || overlap(g->covers, g->taken) || g->target.depth != r->target.depth || g->target.depth_stride != r->target.depth_stride) {
         int rc = begin(g, &r->target);
         if (rc) return rc;
+        /* Nothing is drawn in it yet: what this draw reads of its own buffer
+         * is what earlier scenes left. */
+        memcpy(g->over, nowhere, sizeof nowhere);
     }
     /* A batch that waits and this draw each take uniforms once at most. The
      * earlier scene's share is only free again once that scene is done. */
     {
         uint32_t uniform = g->ring.uniforms + 2*g->ring.largest, draws = g->ring.draws + 2;
         int rc = 0;
-        if (g->seg_count && (uniform + g->ring.before_uniforms > g->ring.most_uniforms
+        while (!rc && g->seg_count && (uniform + g->ring.before_uniforms > g->ring.most_uniforms
             || draws + g->ring.before_draws > g->ring.most_draws))
-            rc = wait_earlier(g);
+            rc = wait_earlier(g, g->seg_count - 1, &g->work.rings_us);
         if (!rc && (uniform > g->ring.most_uniforms || draws > g->ring.most_draws)) rc = begin(g, &r->target);
         if (rc) return rc;
     }
+    if (r->shader == 5) return count > INDEX_COUNT ? -47 : recast(g, vertices, count, r);
     if (g->bare && (r->depth_test || r->depth_write)) return -27;
-    uint32_t bytes = count * sizeof(*vertices);
-    if (count > INDEX_COUNT || (indices && index_count > INDEX_COUNT)) return -47;
+    g->depth_tests += !!r->depth_test;
+    if (r->depth_write) {
+        const float part[4] = {r->scissor[0], r->scissor[1], r->scissor[2] + 1.0f, r->scissor[3] + 1.0f};
+        float *w = g->deep->written;
+        if (w[0] < w[2]) join(w, part); else memcpy(w, part, sizeof part);
+        ++g->depth_writes;
+    }
+    uint32_t bytes = held_mesh ? 0 : mesh ? mesh->bytes : count * sizeof(*vertices);
+    if (count > INDEX_COUNT || (indices && !mesh && index_count > INDEX_COUNT)) return -47;
     ++g->work.draws;
+    if (mesh) ++g->work.meshes;
     if (!r->primitive) ++g->work.loads;
     unsigned advanced=r->shader==1 || r->shader==3;
     unsigned depth_load=r->shader==4;
@@ -1527,7 +2167,21 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         memcpy(g->aside.now, nowhere, sizeof nowhere);
         g->aside.primitive = r->primitive;
     }
-    if (r->source.address && same_buffer(&r->source, &r->target)) {
+    int own = r->source.address && same_buffer(&r->source, &r->target);
+    if (own && r->apart) {
+        /* What earlier scenes drew lies in memory as it will stay. */
+        float part[4];
+        sampled(vertices, count, r, part);
+        if (overlap(part, g->over)) {
+            int rc = split(g);
+            if (!rc) rc = begin(g, &r->target);
+            if (rc) return rc;
+        }
+        /* Nor does this scene draw over it before all tiles have read it. */
+        join(g->taken, part);
+        g->aside.cached_flush = 0;
+        g->aside.cached_bands = 0;
+    } else if (own) {
         /* Within a primitive the copy stays as it is, as the GE's texture
          * cache does: only what earlier ones have drawn since calls for a new
          * one. A mesh may sample its buffer ten thousand times. A source that
@@ -1595,6 +2249,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         covered(vertices, count, r, part);
         join(g->aside.now, part);
     }
+    join(g->over, g->covers);
+    if (g->drawn) follow_alpha(g->drawn, vertices, count, r);
     Texture *kept = NULL;
     const void *kept_texels = NULL, *palette = NULL;
     if (textured && !r->source.address && r->texture_kept && g->kept.memory) {
@@ -1633,8 +2289,8 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         uint32_t btex_size = (bnarrow ? 8 : btw) * bth * 4u;
         unsigned btex_known = r->texture == g->last_texture
             && r->texture_serial && r->texture_serial == g->last_serial && btex_size == g->texture_bytes;
-        unsigned btex_upload = !kept && !btex_known && (bnarrow || btex_size != g->texture_bytes
-            || memcmp(g->arena + g->texture_offset, r->texture, btex_size) != 0);
+        Sum bsum = {.known = 0};
+        unsigned btex_upload = !kept && !btex_known && (bnarrow || !uploaded(g, r, btex_size, &bsum));
         float bsize_w = r->texture_levels == 1 ? r->pixel[0][0] : (float)btw;
         float bsize_h = r->texture_levels == 1 ? r->pixel[0][1] : (float)bth;
         float bsize_info[4] = {bsize_w, bsize_h, r->pixel[0][2], r->pixel[0][3]};
@@ -1688,6 +2344,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
                 else memcpy(g->arena + toff, r->texture, btex_size);
                 g->texture_offset = toff;
                 g->texture_bytes = btex_size;
+                g->texture_sum = bsum;
                 g->work.texture_bytes += btex_size;
                 btexels = g->arena + toff;
             }
@@ -1749,13 +2406,15 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         ? (tex_narrow ? 8 : tex_width) * tex_height * 4u : 0;
     unsigned tex_known = !r->source.address && textured && r->texture == g->last_texture
         && r->texture_serial && r->texture_serial == g->last_serial && tex_size == g->texture_bytes;
-    unsigned tex_upload = tex_size && !tex_known &&
-        (!textured || tex_narrow || tex_size != g->texture_bytes
-         || memcmp(g->arena + g->texture_offset, r->texture, tex_size) != 0);
+    Sum sum = {.known = 0};
+    unsigned tex_upload = tex_size && !tex_known && (!textured || tex_narrow || !uploaded(g, r, tex_size, &sum));
     uint32_t vbytes = (bytes + 15u) & ~15u;
     /* A draw's own indices lie behind its vertices. */
     uint32_t indices_at = vbytes;
-    if (indices) vbytes += (index_count*2u + 15u) & ~15u;
+    if (indices && !held_mesh) vbytes += (index_count*2u + 15u) & ~15u;
+    /* And a mesh's uniforms behind those. */
+    uint32_t uniforms_at = vbytes;
+    if (mesh) vbytes += mesh->vectors*16u;
     uint32_t total = vbytes + (tex_upload ? ((tex_size + 15u) & ~15u) : 0);
     uint32_t voff = 0;
     {
@@ -1770,6 +2429,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         } else if (a_rc < 0) return a_rc;
     }
     if (kept) kept->used = g->sequence + 1;
+    if (held_mesh) held_mesh->used = g->sequence + 1;
     void *start = g->arena + voff;
     g->work.vertex_bytes += vbytes;
     if (tex_upload) g->work.texture_bytes += tex_size;
@@ -1779,15 +2439,18 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
      * fragment program measures its texels with. Texture coordinates reach
      * it already divided by the texture's size, so they do not change. */
     unsigned feedback = r->source.address ? g->scale : 0;
-    memcpy(start, vertices, bytes);
-    const void *order = g->arena;
-    if (indices) {
+    const void *order = g->arena, *stream = start;
+    if (held_mesh) {
+        stream = g->meshes.memory + held_mesh->at;
+        order = (const uint8_t *)stream + ((mesh->bytes + 15u) & ~15u) + mesh->first*2u;
+    } else memcpy(start, mesh ? (const void *)mesh->vertices : vertices, bytes);
+    if (indices && !held_mesh) {
         order = (uint8_t *)start + indices_at;
         memcpy((uint8_t *)start + indices_at, indices, index_count*2u);
     }
     if ((advanced || planes) && r->shader != 3 && (r->texture_func&7) == 3)
         for (uint32_t i = 0; i < count; ++i) ((GeVertex *)start)[i].rgba = 0xffffffffu;
-    unsigned vs = r->shader==3 || planes ? 3 : advanced ? 2 : textured;
+    unsigned vs = mesh ? MESH + mesh_vs : r->shader==3 || planes ? 3 : advanced ? 2 : textured;
     unsigned fragment = advanced ? 4+r->frame_read : r->frame_read ? 3 : !r->color_write ? 0 : textured ? 2 : 1;
     if (planes) fragment=6;
     unsigned fast_opaque = 0;
@@ -1801,7 +2464,11 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
             quick.sampling = quick.linear;
             if (sampled && kept && kept->size > kept_size(r) && r->pixel[23][2] < -1)
                 kept_texels = g->kept.memory + kept->at + kept_size(r) + quick_levels(r, &quick)*(palette ? 1 : 4);
-            quick_fragment = quick_state(g, r, &quick) ? quick_program(g, &quick) : 0;
+            if (quick_state(g, vertices, count, r, &quick)) {
+                if (g->drawn) whole_colour(g->drawn, r, &quick);
+                quick_short(vertices, count, r, start, &quick);
+                quick_fragment = quick_program(g, &quick);
+            } else if (read_state(r, &quick)) quick_fragment = quick_program(g, &quick);
             fragment = quick_fragment ? quick_fragment : ANY + sampled;
         } else {
             quick.linear = quick.height = quick.sampling = 0;
@@ -1828,7 +2495,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     unsigned held = g->state.held;
     unsigned depth_func = r->depth_test ? depth[r->depth_func] : SCE_GXM_DEPTH_FUNC_ALWAYS;
     unsigned depth_write = r->depth_write ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
-    if (!held || memcmp(g->state.scissor, r->scissor, sizeof g->state.scissor)) {
+    if (!held || differ(g->state.scissor, r->scissor, sizeof g->state.scissor)) {
         /* A console clips whole tiles of 32 pixels and the fragment program
          * cuts the rest, so the end is given as its tile's last pixel. Vita3K
          * 4691 leaves out a tile whose first pixel is the end. */
@@ -1845,9 +2512,14 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
         g->state.depth_write = depth_write;
     }
     if (!held || g->state.vs != vs) {
-        sceGxmSetVertexProgram(ctx, g->vs[vs]);
+        sceGxmSetVertexProgram(ctx, mesh ? g->mesh.vs[mesh_vs] : g->vs[vs]);
         g->state.vs = vs;
         g->state.wvp_set = 0;
+    }
+    unsigned cull = mesh ? mesh->cull : 0;
+    if (g->state.cull != cull) {
+        sceGxmSetCullMode(ctx, cull == 1 ? SCE_GXM_CULL_CW : cull ? SCE_GXM_CULL_CCW : SCE_GXM_CULL_NONE);
+        g->state.cull = cull;
     }
     if (!held || g->state.fragment != fragment) {
         sceGxmSetFragmentProgram(ctx, g->fs[fragment]);
@@ -1913,6 +2585,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
                 else memcpy(g->arena + offset,r->texture,size);
                 g->texture_offset = offset;
                 g->texture_bytes = size;
+                g->texture_sum = sum;
             } else memset(g->arena + offset,255,size);
         }
         if (textured && !feedback && !kept) { g->last_texture = r->texture; g->last_serial = r->texture_serial; }
@@ -1942,6 +2615,10 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
             if (!rc) rc = sceGxmTextureSetMagFilter(&t, filter);
             if (!rc) rc = sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
             if (!rc) rc = sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+            /* (All of its rows, without a stride: quick_texture.) */
+            if (!rc && quick.repeats && pitch == width*feedback)
+                rc = texture_init(&t, (const uint32_t *)drawn + (uint64_t)r->source_row*feedback*pitch, NULL,
+                    width*feedback, height*feedback, r->texture_wrap, quick.linear);
         } else {
             rc = texture_init(&t, texels, palette, width, shown, r->texture_wrap, quick.linear);
             if (!rc && quick.mips > 1) {
@@ -1991,12 +2668,18 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
     if (!g->state.wvp_set) {
         void *uniform;
         rc = sceGxmReserveVertexDefaultUniformBuffer(ctx, &uniform);
-        if (!rc) rc = sceGxmSetUniformDataF(uniform, g->wvp[vs], 0, 16, projection);
+        const SceGxmProgramParameter *wvp = mesh ? g->mesh.wvp[(g->mesh.keys[mesh_vs] & ~(1u << 31)) >> 20] : g->wvp[vs];
+        if (!rc) rc = sceGxmSetUniformDataF(uniform, wvp, 0, 16, projection);
         if (!rc) g->state.wvp_set = 1;
         if (rc) return rc;
     }
+    if (mesh) {
+        memcpy((uint8_t *)start + uniforms_at, mesh->uniforms, mesh->vectors*16u);
+        rc = sceGxmSetVertexUniformBuffer(ctx, 0, (uint8_t *)start + uniforms_at);
+        if (rc) return rc;
+    }
     if (quick_fragment) {
-        if (!g->state.pixels || memcmp(g->state.quick, quick.uniforms, sizeof quick.uniforms)) {
+        if (!g->state.pixels || differ(g->state.quick, quick.uniforms, sizeof quick.uniforms)) {
             const int16_t *slots = g->quick_slots[quick.program];
             rc = f ? 0 : uniforms(g, fragment, &f);
             if (rc) return rc;
@@ -2051,7 +2734,7 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
             if (fragment==ANY+1) pixel[23][1]=quick.uniforms[0][1];
             /* A draw that wants exactly the uniforms the last one wanted keeps
              * them: reserving a buffer means filling all of it again. */
-            if (!g->state.pixels || memcmp(g->state.pixel,pixel,sizeof(pixel))) {
+            if (!g->state.pixels || differ(g->state.pixel,pixel,sizeof(pixel))) {
                 int rc=f?0:uniforms(g,fragment,&f);
                 const int16_t *slots=g->pixel_slots[fragment>=ANY ? fragment-ANY+4 : fragment>=10 ? fragment-8 : fragment==9];
                 for (unsigned i=0;i<PIXEL && !rc;i++)
@@ -2062,19 +2745,226 @@ static int draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_
             }
         }
     }
-    rc = sceGxmSetVertexStream(ctx, 0, start);
+    rc = sceGxmSetVertexStream(ctx, 0, stream);
     if (rc) return rc;
     ++g->work.submits;
     ++g->ring.draws;
-    return sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, order, indices ? index_count : count);
+    return sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, order, indices || held_mesh ? index_count : count);
 }
 
-static int timed_draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
+/* Makes the draws that wait up to `until`, on whichever thread that is. */
+static void make_draws(GeGxm *g, uint32_t until) {
+    uint32_t at = g->queue.made, from = g->clock ? g->clock() : 0;
+    Submission s = {.g = g};
+    while (at != until) {
+        Queued *q = (Queued *)(g->queue.memory + at % g->queue.size);
+        if (q->count != NO_DRAW && !g->queue.error) {
+            const GeVertex *vertices = (const GeVertex *)(q + 1);
+            const uint16_t *indices = (const uint16_t *)(vertices + q->count);
+            g->queue.held = q->held;
+            g->queue.held_mesh = q->held_mesh;
+            int rc = draw(&s, vertices, q->count, q->index_count ? indices : NULL, q->index_count, &q->raster);
+            g->queue.held = NULL;
+            g->queue.held_mesh = NULL;
+            if (rc) __atomic_store_n(&g->queue.error, rc, __ATOMIC_RELEASE);
+        }
+        at += q->bytes;
+        __atomic_store_n(&g->queue.made, at, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&g->queue.waiting, __ATOMIC_SEQ_CST) && (int32_t)(at - g->queue.wanted) >= 0
+            && __atomic_exchange_n(&g->queue.waiting, 0, __ATOMIC_SEQ_CST)) sceKernelSignalSema(g->queue.done, 1);
+    }
+    if (g->clock) g->work.draw_us += g->clock() - from;
+}
+/* The thread that makes them on a core of its own. Going to sleep and waking
+ * up cost more than a small draw, so it is told of several at a time. */
+static int draw_thread(unsigned bytes, void *argument) {
+    GeGxm *g = *(GeGxm **)argument;
+    (void)bytes;
+    for (;;) {
+        uint32_t told = __atomic_load_n(&g->queue.told, __ATOMIC_SEQ_CST);
+        if (told != g->queue.made) {
+            /* (Nobody else is in the backend until `made` gets there.) */
+            g->queue.beside = 1;
+            make_draws(g, told);
+            continue;
+        }
+        if (__atomic_load_n(&g->queue.quit, __ATOMIC_SEQ_CST)) return 0;
+        __atomic_store_n(&g->queue.asleep, 1, __ATOMIC_SEQ_CST);
+        if ((__atomic_load_n(&g->queue.told, __ATOMIC_SEQ_CST) != g->queue.made || __atomic_load_n(&g->queue.quit, __ATOMIC_SEQ_CST))
+            && __atomic_exchange_n(&g->queue.asleep, 0, __ATOMIC_SEQ_CST)) continue;
+        sceKernelWaitSema(g->queue.more, 1, NULL);
+    }
+}
+static void tell(GeGxm *g) {
+    __atomic_store_n(&g->queue.told, g->queue.put, __ATOMIC_SEQ_CST);
+    if (__atomic_exchange_n(&g->queue.asleep, 0, __ATOMIC_SEQ_CST)) sceKernelSignalSema(g->queue.more, 1);
+}
+/* Has every draw put before `until` made. */
+static void draws_made(GeGxm *g, uint32_t until) {
+    if (!g->queue.thread) { make_draws(g, g->queue.put); return; }
+    if (g->queue.told != g->queue.put) tell(g);
+    uint32_t from = g->clock ? g->clock() : 0;
+    while ((int32_t)(__atomic_load_n(&g->queue.made, __ATOMIC_SEQ_CST) - until) < 0) {
+        g->queue.wanted = until;
+        __atomic_store_n(&g->queue.waiting, 1, __ATOMIC_SEQ_CST);
+        if ((int32_t)(__atomic_load_n(&g->queue.made, __ATOMIC_SEQ_CST) - until) >= 0
+            && __atomic_exchange_n(&g->queue.waiting, 0, __ATOMIC_SEQ_CST)) break;
+        sceKernelWaitSema(g->queue.done, 1, NULL);
+    }
+    if (g->clock) g->work.behind_us += g->clock() - from;
+}
+/* Whatever looks at what has been drawn, or makes room among it, comes after
+ * the draws that wait. The first of them that failed says so from here on,
+ * until the frame ends. */
+static int drain(GeGxm *g) {
+    if (__atomic_load_n(&g->queue.made, __ATOMIC_ACQUIRE) != g->queue.put) draws_made(g, g->queue.put);
+    g->queue.beside = 0;
+    return __atomic_load_n(&g->queue.error, __ATOMIC_ACQUIRE);
+}
+/* The place of a mesh that has a name, where its bytes are put if they are not
+ * there yet: NULL if it has to go the way of every other. Only what no draw of
+ * this frame or the last one has used makes room, so none that waits is
+ * touched. */
+static GeHeld *keep_mesh(GeGxm *g, uint32_t serial, const uint8_t *vertices, uint32_t bytes, const uint16_t *indices, uint32_t index_count) {
+    if (!serial || !g->meshes.room) return NULL;
+    GeHeld *held = ge_room_find(g->meshes.room, serial);
+    if (held) return held;
+    uint32_t indices_at = (bytes + 15u) & ~15u, size = indices_at + index_count*2u;
+    if (!vertices || !indices || size > g->meshes.bytes/8
+        || ge_room_take(g->meshes.room, serial, size, __atomic_load_n(g->completion, __ATOMIC_ACQUIRE), &held)) return NULL;
+    uint8_t *to = g->meshes.memory + held->at;
+    memcpy(to, vertices, bytes);
+    memcpy(to + indices_at, indices, index_count*2u);
+    g->meshes.put += size;
+    return held;
+}
+static int mesh_keep(void *p, uint32_t serial, const uint8_t *vertices, uint32_t bytes, const uint16_t *indices, uint32_t index_count) {
+    return keep_mesh(((Submission *)p)->g, serial, vertices, bytes, indices, index_count) != NULL;
+}
+static int queued_draw(void *p, const GeVertex *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
     GeGxm *g = ((Submission *)p)->g;
-    if (!g->clock) return draw(p, vertices, count, indices, index_count, r);
-    uint32_t from = g->clock();
-    int rc = draw(p, vertices, count, indices, index_count, r);
-    g->work.draw_us += g->clock() - from;
+    const GeMesh *m = r->mesh;
+    int error = __atomic_load_n(&g->queue.error, __ATOMIC_ACQUIRE);
+    if (error) return error;
+#ifdef GE_TEST_SERIALS
+    /* For tests: every mesh is kept, under a digest of its bytes. */
+    GeMesh named;
+    if (m) {
+        uint32_t sum[4], more[4];
+        ge_digest((const uint32_t *)m->vertices, m->bytes/4, sum);
+        ge_digest((const uint32_t *)indices, index_count/2, more);
+        named = *m;
+        named.serial = (sum[0] ^ sum[1]*3 ^ sum[2]*5 ^ sum[3]*7 ^ more[0]*11 ^ more[1]*13 ^ more[2]*17 ^ more[3]*19 ^ m->bytes << 8 ^ index_count) | 1;
+        m = &named;
+    }
+#endif
+    uint32_t put = g->meshes.put;
+    GeHeld *held_mesh = m ? keep_mesh(g, m->serial, m->vertices, m->bytes, indices, index_count) : NULL;
+    if (m && !held_mesh && (!m->vertices || !indices)) return -5;
+    g->meshes.again += held_mesh && g->meshes.put == put;
+    uint32_t vertex_bytes = count*sizeof *vertices, index_bytes = indices && !held_mesh ? (index_count*2u + 15u) & ~15u : 0;
+    uint32_t uniform_bytes = m ? m->vectors*16u : 0, mesh_bytes = m && !held_mesh ? (m->bytes + 15u) & ~15u : 0;
+    unsigned keeps = r->texture && r->texture_kept && g->kept.memory;
+    Texture *held = keeps ? ge_room_find(g->kept.room, r->texture_serial) : NULL;
+    /* Texels are the front end's, and only for now: those that nobody keeps go
+     * along, as what is loaded from guest memory does many times a frame. A
+     * texture to keep is put in its place while the front end waits, which
+     * looks for others there. */
+    uint32_t texel_bytes = r->texture && !keeps ? r->texture_width*r->texture_height*4u : 0;
+    uint32_t bytes = (sizeof(Queued) + vertex_bytes + index_bytes + uniform_bytes + mesh_bytes + texel_bytes + 15u) & ~15u;
+    if (!g->queue.memory || !g->quick || bytes > g->queue.size/2 || (keeps && !held) || (texel_bytes && r->palette)) {
+        int rc = drain(g);
+        if (rc) return rc;
+        uint32_t from = g->clock ? g->clock() : 0;
+        g->queue.held_mesh = held_mesh;
+        rc = draw(p, vertices, count, indices, index_count, r);
+        g->queue.held_mesh = NULL;
+        if (g->clock) g->work.draw_us += g->clock() - from;
+        return rc;
+    }
+    /* In one piece: what is left of the end stays empty if it is too short. */
+    uint32_t at = g->queue.put % g->queue.size, left = g->queue.size - at, skip = left < bytes ? left : 0;
+    if (g->queue.put + skip + bytes - __atomic_load_n(&g->queue.made, __ATOMIC_ACQUIRE) > g->queue.size) {
+        /* Not only just enough, or the next draw waits again. */
+        uint32_t room = g->queue.put + skip + bytes - g->queue.size, spare = g->queue.size/4;
+        draws_made(g, (int32_t)(g->queue.put - room) < (int32_t)spare ? g->queue.put : room + spare);
+    }
+    if (skip) {
+        Queued *none = (Queued *)(g->queue.memory + at);
+        none->bytes = skip;
+        none->count = NO_DRAW;
+        g->queue.put += skip;
+        at = 0;
+    }
+    Queued *q = (Queued *)(g->queue.memory + at);
+    q->bytes = bytes;
+    q->count = count;
+    q->index_count = indices || held_mesh ? index_count : 0;
+    q->held = held;
+    q->held_mesh = held_mesh;
+    q->raster = *r;
+    uint8_t *to = (uint8_t *)(q + 1);
+    memcpy(to, vertices, vertex_bytes);
+    to += vertex_bytes;
+    if (index_bytes) memcpy(to, indices, index_count*2u);
+    to += index_bytes;
+    if (m) {
+        q->mesh = *m;
+        q->raster.mesh = &q->mesh;
+        q->mesh.uniforms = (const float (*)[4])to;
+        memcpy(to, m->uniforms, uniform_bytes);
+        to += uniform_bytes;
+        q->mesh.vertices = held_mesh ? NULL : to;
+        if (!held_mesh) memcpy(to, m->vertices, m->bytes);
+        to += mesh_bytes;
+    }
+    if (texel_bytes) {
+        q->raster.texture = to;
+        memcpy(to, r->texture, texel_bytes);
+    }
+    g->queue.put += bytes;
+    if (g->queue.thread && g->queue.put - g->queue.told >= TELL_BYTES) tell(g);
+    return 0;
+}
+/* Without a thread, or before it is given up. */
+static void draw_thread_ends(GeGxm *g) {
+    if (!g->queue.thread) return;
+    drain(g);
+    __atomic_store_n(&g->queue.quit, 1, __ATOMIC_SEQ_CST);
+    tell(g);
+    sceKernelWaitThreadEnd(g->queue.thread, NULL, NULL);
+    sceKernelDeleteThread(g->queue.thread);
+    sceKernelDeleteSema(g->queue.more);
+    sceKernelDeleteSema(g->queue.done);
+    g->queue.thread = 0;
+    g->queue.quit = 0;
+    g->queue.asleep = 0;
+}
+int ge_gxm_set_thread(GeGxm *g, int cores, int priority, uint32_t queue_bytes) {
+    if (!g || g->open) return -1;
+    draw_thread_ends(g);
+    if (!priority) return 0;
+    if (!g->queue.memory) return -1;
+    drain(g);
+    if (queue_bytes > g->queue.size && !(queue_bytes & (queue_bytes - 1))) {
+        /* A shorter one will do if there is no room. */
+        uint8_t *memory = malloc(queue_bytes);
+        if (memory) {
+            free(g->queue.memory);
+            g->queue.memory = memory;
+            g->queue.size = queue_bytes;
+            g->queue.put = g->queue.told = g->queue.made = 0;
+        }
+    }
+    g->queue.told = g->queue.put;
+    g->queue.more = sceKernelCreateSema("GeGxmMore", 0, 0, 1, NULL);
+    g->queue.done = sceKernelCreateSema("GeGxmDone", 0, 0, 1, NULL);
+    int thread = sceKernelCreateThread("GeGxmDraw", draw_thread, priority, 64*1024, 0, cores, NULL);
+    int rc = g->queue.more < 0 ? g->queue.more : g->queue.done < 0 ? g->queue.done : thread < 0 ? thread : sceKernelStartThread(thread, sizeof g, &g);
+    if (rc >= 0) { g->queue.thread = thread; return 0; }
+    if (thread >= 0) sceKernelDeleteThread(thread);
+    if (g->queue.more >= 0) sceKernelDeleteSema(g->queue.more);
+    if (g->queue.done >= 0) sceKernelDeleteSema(g->queue.done);
     return rc;
 }
 
@@ -2084,12 +2974,12 @@ int ge_gxm_run(GeGxm *g, Ge *ge, uint32_t stall, uint32_t budget, GeRead read, v
 int ge_gxm_run_memory(GeGxm *g, Ge *ge, uint32_t stall, uint32_t budget, GeRead read, GeWrite write, void *user) {
     if (!g || !read) return -1;
     Submission s = {g, read, write, user};
-    return ge_run_buffers(ge, stall, budget, read_guest, write ? write_guest : NULL, write ? calls(g) : NULL, timed_draw, &s);
+    return ge_run_buffers(ge, stall, budget, read_guest, write ? write_guest : NULL, write ? calls(g) : NULL, queued_draw, &s);
 }
 int ge_gxm_show(GeGxm *g, Ge *ge, uint32_t address, uint32_t stride, uint32_t format, GeRead read, GeWrite write, void *user) {
     if (!g || !read || !write) return -1;
     Submission s = {g, read, write, user};
-    return ge_show(ge, address, stride, format, read_guest, write_guest, calls(g), timed_draw, &s);
+    return ge_show(ge, address, stride, format, read_guest, write_guest, calls(g), queued_draw, &s);
 }
 int ge_gxm_sync(GeGxm *g, Ge *ge, uint32_t address, uint32_t bytes, int writing, GeRead read, GeWrite write, void *user) {
     if (!g || !read || !write) return -1;

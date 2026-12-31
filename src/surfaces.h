@@ -9,6 +9,9 @@ enum { COLORS = 32, DEPTHS = 16, SHAPES = 16, PLACES = 128 };
 typedef struct {
     GeSurface is;
     uint32_t at, bytes;
+    /* Every pixel in this part has the alpha next to it: left, top, right and
+     * bottom in PSP pixels. Nothing if it is empty. */
+    float same[4], alpha;
     SceGxmColorSurface surface;
 } Color;
 /* Whether the buffer has a depth buffer behind it (GeSurface). */
@@ -21,6 +24,9 @@ typedef struct {
     uint32_t rows;
     /* Nothing has been drawn into it: its memory holds anything. */
     int fresh;
+    /* All that was ever drawn into it lies in this part: left, top, right and
+     * bottom in PSP pixels. Elsewhere it holds the 0 it began with. */
+    float written[4];
     SceGxmDepthStencilSurface surface;
 } Depth;
 /* GXM's render targets say only how large a scene is, so buffers of one size
@@ -52,6 +58,8 @@ void surfaces_destroy(Surfaces *);
 Color *surfaces_color(Surfaces *, const GeSurface *);
 Color *surfaces_color_by_address(Surfaces *, uint32_t address);
 Depth *surfaces_depth(Surfaces *, const GeSurface *);
+/* Whether there is one, without counting as a use of it. */
+int surfaces_depth_fits(const Surfaces *, const GeSurface *want);
 /* The depth buffer at this place in video memory, whichever of its mirrors
  * names it and however large it is. */
 const Depth *surfaces_depth_at(const Surfaces *, uint32_t address, uint32_t stride);

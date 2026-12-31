@@ -10,6 +10,7 @@
 //! reciprocal square root, and its `pow` is Mitchell's approximation on
 //! the float's bits.
 
+use core::simd::{i32x4, cmp::SimdOrd};
 use nativeres_core::ge_math::{add, pow2, product_to_f24, recip, truncate24};
 use super::UsedBits;
 use nativeres_core::ge_state::{float24, GeState};
@@ -210,26 +211,29 @@ fn light_exponent(e: f32) -> f32 {
 
 /// A colour as the GE's lighting unit expands it: `2c + 1` per channel
 /// (`LightColorFactor`).
-fn factor(color: u32) -> [i32; 4] {
-    core::array::from_fn(|i| 2 * ((color >> (8 * i)) & 255) as i32 + 1)
+#[inline(always)]
+fn factor(color: u32) -> i32x4 {
+    i32x4::from_array(color.to_le_bytes().map(|c| 2 * i32::from(c) + 1))
 }
 
 /// Whether any of the first three channels of a colour factor is above
 /// one, i.e. the colour is not black (`IsLargerThanHalf`).
-fn lit(f: [i32; 4]) -> bool {
-    f[0] > 1 || f[1] > 1 || f[2] > 1
+fn lit(f: i32x4) -> bool {
+    f.as_array()[..3].iter().any(|&f| f > 1)
 }
 
 /// `((2x + 1) x (2s + 1)) >> 10` for an 8-bit factor `f`
 /// (`GELightColorScale`).
-fn scale(x: [i32; 4], f: f32) -> [i32; 4] {
+#[inline(always)]
+fn scale(x: i32x4, f: f32) -> i32x4 {
     let s = if f > 0.0 { ((256.0 * f) as i32).min(256) } else { 0 };
-    core::array::from_fn(|i| ((2 * x[i] + 1) * (2 * s + 1)) >> 10)
+    ((x + x + i32x4::splat(1)) * i32x4::splat(2 * s + 1)) >> 10
 }
 
 /// `(l x m) >> 10` of two colour factors (`GELightColorProduct`).
-fn colour_product(l: [i32; 4], m: [i32; 4]) -> [i32; 4] {
-    core::array::from_fn(|i| (l[i] * m[i]) >> 10)
+#[inline(always)]
+fn colour_product(l: i32x4, m: i32x4) -> i32x4 {
+    (l * m) >> 10
 }
 
 const DIRECTIONAL: u32 = 0;
@@ -256,9 +260,9 @@ struct Light {
     spot_rsqrt: f32,
     spot_cutoff: f32,
     spot_exponent: f32,
-    ambient_factor: [i32; 4],
-    diffuse_factor: [i32; 4],
-    specular_factor: [i32; 4],
+    ambient_factor: i32x4,
+    diffuse_factor: i32x4,
+    specular_factor: i32x4,
 }
 
 /// One draw's lighting state (`Lighting::ComputeState`).
@@ -267,11 +271,11 @@ pub struct Lights {
     colour_for_ambient: bool,
     colour_for_diffuse: bool,
     colour_for_specular: bool,
-    material_ambient: [i32; 4],
-    material_diffuse: [i32; 4],
-    material_specular: [i32; 4],
-    base_ambient: [i32; 4],
-    emissive: [i32; 4],
+    material_ambient: i32x4,
+    material_diffuse: i32x4,
+    material_specular: i32x4,
+    base_ambient: i32x4,
+    emissive: i32x4,
     specular_exponent: f32,
     view_direction: [f32; 3],
     world: [f32; 12],
@@ -301,11 +305,11 @@ impl Lights {
             colour_for_ambient: false,
             colour_for_diffuse: false,
             colour_for_specular: false,
-            material_ambient: [0; 4],
-            material_diffuse: [0; 4],
-            material_specular: [0; 4],
+            material_ambient: i32x4::splat(0),
+            material_diffuse: i32x4::splat(0),
+            material_specular: i32x4::splat(0),
             base_ambient: factor((ge.used(0x5c) & 0xFF_FFFF) | ((ge.used(0x5d) & 255) << 24)),
-            emissive: core::array::from_fn(|i| ((ge.used(0x54) >> (8 * i)) & 255) as i32 & if i < 3 { 255 } else { 0 }),
+            emissive: i32x4::from_array((ge.used(0x54) & 0xFF_FFFF).to_le_bytes().map(i32::from)),
             specular_exponent: 0.0,
             view_direction: [0.0, 0.0, 1.0],
             world: ge.matrices.world,
@@ -445,6 +449,80 @@ impl Lights {
         Some(state)
     }
 
+    /// Fills in what the vertex programs read of the lights (mesh.cg, from
+    /// uTurn0 on), `which` being those that shade mapping takes. Says which
+    /// programs do: 1 for directional lights alone, 2 for any.
+    pub fn describe(&self, out: &mut [[f32; 4]], which: [u32; 2]) -> u32 {
+        let four = |v: i32x4| v.to_array().map(|v| v as f32);
+        let with = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
+        let on = |v: bool| if v { 1.0 } else { 0.0 };
+        let way = if self.reverse_normal { -1.0 } else { 1.0 };
+        for i in 0..3 {
+            let row = [self.world[i], self.world[3 + i], self.world[6 + i]];
+            out[i] = with(row.map(|v| v*way), 0.0);
+            out[3 + i] = with(row, 0.0);
+        }
+        out[6] = four(self.emissive);
+        out[6][3] = self.specular_exponent;
+        out[7] = four(self.base_ambient);
+        out[8] = four(self.material_ambient);
+        out[9] = four(self.material_diffuse);
+        out[10] = four(self.material_specular);
+        out[11] = [self.colour_for_ambient, self.colour_for_diffuse, self.colour_for_specular, self.separate_specular].map(on);
+        out[12] = with(self.view_direction, 0.0);
+        let mut programs = 1;
+        let first = |light: &Light| if light.directional { with(light.position, 0.0) } else { with(light.translated, 1.0) };
+        for (light, out) in self.lights.iter().zip(out[13..37].as_chunks_mut::<6>().0) {
+            // Factors of 1 add nothing.
+            *out = [[0.0; 4], [0.0; 4], [0.0; 4], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0]];
+            if !light.enabled { continue }
+            out[0] = first(light);
+            if light.directional && !light.powered_diffuse {
+                let mut half: [f32; 3] = core::array::from_fn(|i| light.position[i] + self.view_direction[i]);
+                let length2 = dot3::<Quick>(half, half);
+                if normalize::<Quick>(&mut half, length2) == 0.0 { half = [0.0, 0.0, 1.0]; }
+                out[1] = with(half, 0.0);
+            } else {
+                programs = 2;
+                out[1] = with(light.attenuation, on(light.spot));
+                out[2] = with(light.spot_direction.map(|v| v*light.spot_rsqrt), light.spot_cutoff);
+            }
+            let colour = |used: bool, factor: i32x4, w: f32| if used { let c = four(factor); [c[0], c[1], c[2], w] } else { [1.0, 1.0, 1.0, w] };
+            out[3] = colour(light.ambient, light.ambient_factor, light.spot_exponent);
+            out[4] = colour(light.diffuse, light.diffuse_factor, on(light.powered_diffuse));
+            out[5] = colour(light.specular, light.specular_factor, on(light.specular));
+        }
+        if programs == 1 { self.describe_directional(out[13..37].first_chunk_mut().unwrap()); }
+        let shade = which.map(|which| &self.lights[(which & 3) as usize]);
+        out[41] = first(shade[0]);
+        out[42] = first(shade[1]);
+        out[43] = [on(shade[0].specular_type), on(shade[1].specular_type), 0.0, 0.0];
+        programs
+    }
+
+    /// The four lights at once, if all are directional (mesh.cg LIGHTS 1):
+    /// their directions by coordinate, the half vectors by coordinate, the
+    /// diffuse and the specular colours, and all that is ambient. What the GE
+    /// cuts off each product, half a level on average, comes off once.
+    fn describe_directional(&self, out: &mut [[f32; 4]; 24]) {
+        let mut all = [[0.0f32; 4]; 24];
+        let mut cut = 0.0;
+        for c in 0..4 { all[14][c] = self.base_ambient[c] as f32*(1.0/1024.0); }
+        for (i, light) in self.lights.iter().enumerate().filter(|(_, light)| light.enabled) {
+            for c in 0..3 { (all[c][i], all[3 + c][i]) = (out[6*i][c], out[6*i + 1][c]); }
+            if light.ambient { cut += 0.5; }
+            if light.diffuse { cut += 0.25; }
+            if light.specular { all[15][1] = 1.0; }
+            for c in 0..3 {
+                if light.ambient { all[14][c] += light.ambient_factor[c] as f32*(1.0/1024.0); }
+                if light.diffuse { all[6 + i][c] = light.diffuse_factor[c] as f32*(1.0/1024.0); }
+                if light.specular { all[10 + i][c] = light.specular_factor[c] as f32*(1.0/1024.0); }
+            }
+        }
+        all[15][0] = -cut;
+        *out = all;
+    }
+
     /// The vector from a vertex to a point or spot light as the GE forms it
     /// (`GELightVector`): the translated light position minus the model
     /// position through the world matrix, summed like a matrix row. No
@@ -521,8 +599,8 @@ impl Lights {
         let (world_normal, normal_rsqrt) = if self.uses_normal { self.world_normal::<A>(normal) } else { ([0.0; 3], 1.0) };
         let material_ambient = if self.colour_for_ambient { vertex } else { self.material_ambient };
         let ambient = colour_product(material_ambient, self.base_ambient);
-        let mut final_colour: [i32; 4] = core::array::from_fn(|i| self.emissive[i] + ambient[i]);
-        let mut specular_colour = [0i32; 4];
+        let mut final_colour = self.emissive + ambient;
+        let mut specular_colour = i32x4::splat(0);
 
         for light in &self.lights {
             if !light.enabled {
@@ -563,7 +641,7 @@ impl Lights {
                     spot = 0.0;
                 }
             }
-            let scale_att_spot = |mut c: [i32; 4]| {
+            let scale_att_spot = |mut c: i32x4| {
                 if attenuation < 1.0 {
                     c = scale(c, attenuation);
                 }
@@ -573,10 +651,7 @@ impl Lights {
                 c
             };
             if light.ambient {
-                let value = scale_att_spot(colour_product(light.ambient_factor, material_ambient));
-                for i in 0..4 {
-                    final_colour[i] += value[i];
-                }
+                final_colour += scale_att_spot(colour_product(light.ambient_factor, material_ambient));
             }
             let mut diffuse_factor = 0.0f32;
             if light.diffuse || light.specular {
@@ -587,10 +662,7 @@ impl Lights {
             }
             if light.diffuse {
                 let material = if self.colour_for_diffuse { vertex } else { self.material_diffuse };
-                let value = scale_att_spot(scale(colour_product(light.diffuse_factor, material), diffuse_factor));
-                for i in 0..4 {
-                    final_colour[i] += value[i];
-                }
+                final_colour += scale_att_spot(scale(colour_product(light.diffuse_factor, material), diffuse_factor));
             }
             if light.specular && diffuse_factor >= 0.0 {
                 let mut half: [f32; 3] = core::array::from_fn(|i| A::cut(A::add(l[i], self.view_direction[i])));
@@ -601,20 +673,15 @@ impl Lights {
                 let specular = A::pow(normal_dot::<A>(half, world_normal, normal_rsqrt), self.specular_exponent);
                 if specular > 0.0 {
                     let material = if self.colour_for_specular { vertex } else { self.material_specular };
-                    let value = scale_att_spot(scale(colour_product(light.specular_factor, material), specular));
-                    for i in 0..4 {
-                        specular_colour[i] += value[i];
-                    }
+                    specular_colour += scale_att_spot(scale(colour_product(light.specular_factor, material), specular));
                 }
             }
         }
         if !self.separate_specular {
-            for i in 0..3 {
-                final_colour[i] += specular_colour[i];
-            }
+            final_colour += specular_colour * i32x4::from_array([1, 1, 1, 0]);
         }
-        let pack = |c: &[i32]| c.iter().rev().fold(0u32, |packed, &c| packed << 8 | c.clamp(0, 255) as u32);
-        (pack(&final_colour), if self.separate_specular { pack(&specular_colour[..3]) } else { 0 })
+        let pack = |c: i32x4| u32::from_le_bytes(c.simd_clamp(i32x4::splat(0), i32x4::splat(255)).to_array().map(|c| c as u8));
+        (pack(final_colour), if self.separate_specular { pack(specular_colour) & 0xFF_FFFF } else { 0 })
     }
 }
 

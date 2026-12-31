@@ -21,7 +21,9 @@ typedef struct {
     void *buffers;
     uint32_t buffer_bytes;
     /* Where pixels are read back to: GE_GXM_READBACK bytes, which the CPU
-     * reads. */
+     * reads. NULL has it read them in `buffers`, whose first GE_GXM_READBACK
+     * bytes the GPU puts them in: a console needs no more, but an emulator may
+     * only bring them to memory with the copy. */
     void *readback;
     /* Where decoded textures stay from one frame to the next, which spares
      * decoding them again: 64-byte aligned, and more than GE_KEPT_BYTES. NULL
@@ -33,11 +35,20 @@ typedef struct {
      * GXM's defaults. One scene cannot use more than they hold, so a frame
      * with very many draws is split into several. */
     uint32_t fragment_ring, vdm_ring;
+    /* Where the vertices and indices of meshes stay that the front end names
+     * (GeMesh.serial), so that a model is copied once and not in every frame:
+     * 64-byte aligned. NULL keeps none. The CPU only writes here. */
+    void *meshes;
+    uint32_t mesh_bytes;
 } GeGxmMemory;
 enum { GE_GXM_READBACK_STRIDE = 1024, GE_GXM_READBACK_ROWS = 544,
     GE_GXM_READBACK = GE_GXM_READBACK_STRIDE*GE_GXM_READBACK_ROWS*4 };
 
-/* Uses the first word of GXM's notification region. */
+/* The sizes of GeGxmMemory and GeGxmWork, for a caller in another language to
+ * compare with its own before it hands over either. */
+void ge_gxm_layout(uint32_t out[2]);
+/* Uses the first word of GXM's notification region. -48 if the front end was
+ * built from another version of ge.h. */
 int ge_gxm_create(GeGxm **out, SceGxmContext *, SceGxmShaderPatcher *, const GeGxmMemory *);
 /* After ge_gxm_end. */
 void ge_gxm_destroy(GeGxm *);
@@ -69,6 +80,19 @@ void ge_gxm_forget(GeGxm *);
  * resolution; pass the same to ge_quick. Draws that need more of the GE than
  * GXM has get a longer program. Not while a scene is open. */
 void ge_gxm_set_quick(GeGxm *, int quick);
+/* How many ended scenes the GPU may be behind with before the next one waits:
+ * 1, unless told otherwise, up to 15. A Vita can take more; Vita3K 4691 draws
+ * some recorded frames wrong with more than one. */
+void ge_gxm_set_ahead(GeGxm *, unsigned scenes);
+/* In the quick mode, has a thread of its own make the draws, beside the lists'
+ * walk: on these cores (0 for any) and with this priority, 0 for no thread, as
+ * at first. `queue_bytes`, a power of two, is the room for draws that wait: at
+ * least 128 KiB, which quick mode takes anyway. The context is that thread's
+ * until ge_gxm_end or ge_gxm_end_async returns. Not while a scene is open. */
+int ge_gxm_set_thread(GeGxm *, int cores, int priority, uint32_t queue_bytes);
+/* In the quick mode draws may be made later than the run that has them, so
+ * what goes wrong with one may only be told by a later call, at the latest by
+ * the one that ends the frame. */
 /* What GXM last said to a quick program it could not make, or 0. Its draws take
  * the longer program instead, which costs several times the GPU's time. All of
  * the renderer's programs need more than 64 KiB of the shader patcher's
@@ -99,10 +123,44 @@ typedef struct {
     /* Time in the backend's draws, waits and copies for them included: the
      * rest of a list's is the front end's. */
     uint32_t draw_us;
+    /* Those of `draws` whose vertices the GPU moves (GeRaster.mesh). */
+    uint32_t meshes;
+    /* With ge_gxm_set_thread the time in draw_us, and of wait_us what draws
+     * waited, passes beside the lists' walk. This is what the walk waited for
+     * that thread, which is all it still costs it. */
+    uint32_t behind_us;
+    /* Those of `meshes` that lay in the GPU's memory already, and the bytes of
+     * vertices and indices put there to stay; vertex_bytes is without them. */
+    uint32_t meshes_held, mesh_bytes;
+    /* Of wait_us: because the GPU was further behind than ge_gxm_set_ahead
+     * allows, because GXM's rings were full, and because the arena was. The
+     * rest was for a buffer's pixels or memory, or a texture's place. */
+    uint32_t ahead_us, rings_us, arena_us;
+    /* Those of `scenes` that had a depth buffer, and of these the ones that
+     * began with what it held. The others drew over all of that at once. */
+    uint32_t deep_scenes, depth_loads;
+    /* Of wait_us: what the walk itself waited, not the thread of
+     * ge_gxm_set_thread beside it. And the time sceGxmBeginScene took, on
+     * either: it waits by itself where a render target has too many scenes. */
+    uint32_t walk_wait_us, begin_us;
 } GeGxmWork;
+/* (Complete once the frame has ended.) */
 void ge_gxm_work(const GeGxm *, GeGxmWork *);
 /* A clock in microseconds for wait_us and draw_us, which stay 0 without one. */
 void ge_gxm_set_clock(GeGxm *, uint32_t (*now)(void));
+/* One scene as the GPU drew it: what is in it, and when, after it was handed
+ * over, the call came back, its vertices were done and its pixels were. */
+typedef struct {
+    uint32_t width, height, address, format, draws, submits, meshes, vertex_bytes;
+    uint32_t end_us, vertex_us, pixel_us;
+    /* Its depth buffer, GE_NO_DEPTH for none, whether it began with what that
+     * held, and how many draws tested depth and wrote it. */
+    uint32_t depth, depth_loaded, depth_tests, depth_writes;
+} GeGxmScene;
+/* Calls this for every scene, NULL for none. For looking into a frame only: it
+ * needs the clock, and the processor waits for each scene by itself, which
+ * makes the frame slower. */
+void ge_gxm_set_scenes(GeGxm *, void (*ended)(const GeGxmScene *));
 /* Ends the open scene with a fragment notification without waiting on the CPU.
  * Sets *fence_out to the submitted fence sequence when non-NULL. */
 int ge_gxm_end_async(GeGxm *, uint32_t *fence_out);

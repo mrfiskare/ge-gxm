@@ -84,15 +84,18 @@ Color *surfaces_color_by_address(Surfaces *s, uint32_t address) {
 static int fits(const Depth *d, const Surfaces *s, const GeSurface *want) {
     return d->width >= want->stride*s->scale && d->height >= want->height*s->scale;
 }
+static unsigned depth_index(const Surfaces *s, const GeSurface *want) {
+    unsigned i = 0;
+    while (i < DEPTHS && !(s->depths[i].bytes && s->depths[i].address == want->depth
+                           && s->depths[i].stride == want->depth_stride && fits(&s->depths[i], s, want))) ++i;
+    return i;
+}
+int surfaces_depth_fits(const Surfaces *s, const GeSurface *want) { return depth_index(s, want) < DEPTHS; }
 Depth *surfaces_depth(Surfaces *s, const GeSurface *want) {
-    for (unsigned i = 0; i < DEPTHS; ++i) {
-        Depth *d = &s->depths[i];
-        if (d->bytes && d->address == want->depth && d->stride == want->depth_stride && fits(d, s, want)) {
-            d->wanted = ++s->clock;
-            return d;
-        }
-    }
-    return NULL;
+    unsigned i = depth_index(s, want);
+    if (i == DEPTHS) return NULL;
+    s->depths[i].wanted = ++s->clock;
+    return &s->depths[i];
 }
 
 const Depth *surfaces_depth_at(const Surfaces *s, uint32_t address, uint32_t stride) {
@@ -128,22 +131,23 @@ static int add_depth(Surfaces *s, const GeSurface *want) {
     uint32_t height = want->height > 272 || want->stride < 480 ? want->height : 272;
     width = (width*s->scale + 31) & ~31u;
     height = (height*s->scale + 31) & ~31u;
-    uint32_t bytes = (width*height*5 + ALIGN-1) & ~(ALIGN-1u), at;
+    uint32_t bytes = (width*height*4 + ALIGN-1) & ~(ALIGN-1u), at;
     if (!place_surface(s, bytes, width, height, 1, &at)) return 1;
-    /* Not DF32M_S8: its mask bit would be loaded from whatever the memory
-     * holds, and a console then rejects every fragment. */
-    int rc = sceGxmDepthStencilSurfaceInit(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8,
-        SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, width, s->memory + at, s->memory + at + width*height*4);
+    /* Not DF32M: its mask bit would be loaded from whatever the memory holds,
+     * and a console then rejects every fragment. No stencil: the GE's is the
+     * colour's alpha, and GXM's would be moved with every scene for nothing. */
+    int rc = sceGxmDepthStencilSurfaceInit(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32,
+        SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, width, s->memory + at, NULL);
     if (rc) return rc;
-    sceGxmDepthStencilSurfaceSetBackgroundDepth(&free_one->surface, 1.0f);
-    sceGxmDepthStencilSurfaceSetBackgroundStencil(&free_one->surface, 0);
+    /* What a scene begins with that does not load it (begin). */
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(&free_one->surface, 0.0f);
     /* Depth has to survive a frame's being split into several scenes. */
-    sceGxmDepthStencilSurfaceSetForceLoadMode(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
     sceGxmDepthStencilSurfaceSetForceStoreMode(&free_one->surface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
     free_one->address = want->depth; free_one->stride = want->depth_stride;
     free_one->width = width; free_one->height = height; free_one->rows = 0;
     free_one->at = at; free_one->bytes = bytes;
     free_one->fresh = 1;
+    memset(free_one->written, 0, sizeof free_one->written);
     free_one->wanted = ++s->clock;
     return 0;
 }
@@ -156,6 +160,7 @@ static int make_color(Surfaces *s, Color *c, const GeSurface *want) {
         SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, width, height, width, s->memory + at);
     if (rc) return rc;
     c->is = *want; c->at = at; c->bytes = bytes;
+    memset(c->same, 0, sizeof c->same);
     return 0;
 }
 static int add_color(Surfaces *s, const GeSurface *want) {

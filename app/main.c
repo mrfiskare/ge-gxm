@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "gpu.h"
+#include "meshes.h"
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
+#include <psp2/power.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -38,7 +40,7 @@ static const char *names[] = {"clear", "rectangle", "depth less", "depth write d
     "logic set", "mip interpolation", "fog half", "fog whole", "narrow texture repeat", "depth range in through mode",
     "second colour", "projective texture last texel", "draw buffer repeated", "carried texture coordinates", "clear by transformed vertices", "texture past 512 texels", "through mode patch", "scissored triangles", "bands loaded in turn", "triangles past every edge", "stencil in every format", "opaque at every mip level", "buffer shrunk onto itself", "buffer copied along itself", "filters of one level", "corner of a drawn buffer", "rows below the region", "depth in whole steps", "depth of dropped pixels", "chain after other buffers", "one depth at any distance", "mip levels of any size", "every mip level by itself", "mip level of a span cut short", "mip level of a strip one pixel tall", "point samples at a negative repeat seam", "fixed mip interpolation at equal widths", "depth from video memory", "self-sampled texture cache flush", "clamped doubled specular blend", "textured depth range", "mirrored depth texture self-aliasing", "self-sampled texture 8-row cache bands", "masked writes in framebuffer feedback",
     "batched triangles past 256 and state breaks", "batched per-triangle params and linear depth", "indexed u8 u16 strips fans and vertex reuse", "framebuffer feedback around batched draws", "arena wraparound under batching", "kept texture after a readback",
-    "own buffer sampled with no room left"};
+    "own buffer sampled with no room left", "alpha behind opaque draws", "own buffer read beside draws with depth", "depth cleared in part after another buffer"};
 enum { CASES = sizeof(names)/sizeof(names[0]) };
 #include "panel.h"
 static int results[CASES][2], menu=1;
@@ -1301,6 +1303,49 @@ static void fixture(unsigned mode) {
         ram[cursor++]=0x080008; vertex(320,192,10000,0xffffffff);
         cmd(0x04, 6 << 16 | 2);
     }
+    if (mode==156) {
+        /* Neither the opaque draws nor what is known of the buffer's alpha
+         * may change it: the stencil test at the end looks at it. */
+        cmd(0xe9,0); cmd(0xd3,0x301); rect(0,0,480,272,0,0x40000000 | (BLUE & 0xffffff)); cmd(0xd3,0);
+        rect(0,0,256,128,10000,0xff000000 | RED);
+        cmd(0xd3,0x201); rect(128,0,192,64,0,0x80000000); cmd(0xd3,0);
+        rect(64,0,256,64,10000,0xff000000 | RED);
+        cmd(0xe8,0xffffff); cmd(0x24,1); cmd(0xdc,0xff0001); cmd(0xdd,0x020000); rect(0,192,64,256,10000,RED);
+        cmd(0xe8,0); cmd(0x24,0); rect(0,192,128,256,10000,0x40000000 | (RED & 0xffffff));
+        cmd(0x24,1); cmd(0xdc,0xff4002); cmd(0xdd,0); rect(0,0,480,272,10000,GREEN);
+        cmd(0x24,0);
+    }
+    if (mode==157) {
+        /* With depth: a draw reads the part of its own buffer that ends where
+         * the draw begins, the next one draws over what was read, and the
+         * last one reads that again. */
+        cmd(0x23, 1); cmd(0xde, 1); cmd(0xe7, 0); cmd(0x1e, 0);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4);
+        rect(32, 16, 96, 48, 10000, GREEN);
+        cmd(0xa0, 0); cmd(0xa8, 0x040000 | 512); cmd(0xb8, 0x0607);
+        cmd(0xc3, 3); cmd(0xc6, 0); cmd(0xc7, 0x101); cmd(0xc9, 0x103);
+        for (unsigned i=0; i<2; ++i) {
+            cmd(0xcb, 0); cmd(0x1e, 1);
+            cmd(0x12, 0x800000 | 0x100 | 0x1c | 2); cmd(0x01, cursor*4);
+            ram[cursor++] = 0; vertex(128*(1-i), 64*i, 10000, 0xffffffff);
+            ram[cursor++] = 64<<16 | 128; vertex(128*(1-i)+128, 64*i+64, 10000, 0xffffffff);
+            cmd(0x04, 6 << 16 | 2);
+            if (i) break;
+            cmd(0x1e, 0); cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4);
+            rect(32, 16, 64, 48, 10000, RED);
+        }
+    }
+    if (mode==158) {
+        /* Back from another buffer, the first draw clears the depth of the
+         * upper half alone: what the lower half held still counts. */
+        cmd(0x1e, 0); cmd(0x23, 1); cmd(0xde, 1); cmd(0xe7, 0);
+        cmd(0x12, 0x800000 | 0x100 | 0x1c); cmd(0x01, cursor*4);
+        rect(0, 0, 240, 272, 30000, RED);
+        cmd(0x9c, 0x88000); cmd(0x23, 0); rect(0, 0, 64, 64, 0, RED);
+        cmd(0x9c, 0); cmd(0xd3, 0x401); rect(0, 0, 480, 136, 0, 0); cmd(0xd3, 0);
+        cmd(0x23, 1); cmd(0xde, 7);
+        rect(0, 0, 480, 272, 10000, GREEN);
+    }
     if (mode==155) {
         /* 27 screen-wide buffers fill the memory for them at twice the PSP's
          * resolution. The last one is then sampled by a draw into itself,
@@ -1996,6 +2041,7 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
         return BLUE;
     }
     if (mode==154) return x>=64 && x<320 && y>=64 && y<192 ? GREEN : BLUE;
+    if (mode==156) return (x>=128 && x<192 && y<64) || (x<64 && y>=192 && y<256) ? RED : GREEN;
     if (mode==155) return x<128 && y<64 ? 0x0000ff00u : BLUE;
     if (mode==142) return y>=64 && y<128 ? GREEN : BLUE;
     if (mode==143) return x<64 && y<64 ? (x<32 ? 0x00636363u : 0x00c6c6c6u) : BLUE;
@@ -2023,6 +2069,15 @@ static uint32_t expected(unsigned mode, unsigned px, unsigned py, unsigned scale
     if (mode==84 && x>=64 && x<320 && y>=64 && y<192) {
         unsigned tx=(x-64)*4/256, ty=(y-64)*4/128;
         return tex_colors[(tx>=2) + 2*(ty>=2)];
+    }
+    /* (The rest of the lower half has the first clear's depth, 50000.) */
+    if (mode==158) return y < 136 ? GREEN : x < 240 ? RED : BLUE;
+    if (mode==157) {
+        /* Beside the first block what was read before it changed, below it
+         * what was read after. */
+        unsigned i = x%128, j = y%64;
+        if (y >= 128 || x >= (y < 64 ? 256u : 128u) || i < 32 || i >= 96 || j < 16 || j >= 48) return BLUE;
+        return x < 128 && i < 64 ? RED : GREEN;
     }
     if (mode==83) {
         unsigned i = x-200, j = y-100;
@@ -2158,10 +2213,24 @@ static int run_all(Ge *ge, const uint32_t **pixels, uint32_t *stride) {
     return failed ? -7 : 0;
 }
 
+/* The clocks a game runs at in Adrenaline: an application by itself gets 333
+ * and 111 MHz, so its times are longer than a game's. */
+static void set_clocks(void) {
+#ifdef GAME_CLOCKS
+    scePowerSetArmClockFrequency(444);
+    scePowerSetBusClockFrequency(222);
+    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuXbarClockFrequency(166);
+#endif
+    record("CLOCKS cpu=%d gpu=%d bus=%d xbar=%d\n", scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency(),
+        scePowerGetBusClockFrequency(), scePowerGetGpuXbarClockFrequency());
+}
+
 int main(void) {
     SceUID file = sceIoOpen("ux0:data/gegpu0001.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (file >= 0) { sceIoWrite(file, "START\n", 6); sceIoClose(file); }
     Ge *ge = ge_create();
+    set_clocks();
     int rc = ge ? gpu_init() : -1;
     record("INIT rc=%d\n", rc);
     if (rc) goto done;
@@ -2173,8 +2242,14 @@ int main(void) {
     int probes = external_probes(ge);
     /* gegpu0001.quick: run the external probes only, for a fast loop. */
     SceIoStat quick;
+#ifdef SUITE_PROFILE
+    ge_profile_clock(sceKernelGetProcessTimeLow);
+#endif
     int suite = sceIoGetstat("ux0:data/gegpu0001.quick", &quick) == 0 ?
         (record("SUITE skipped\n"), 0) : run_all(ge, &pixels, &stride);
+#if defined(SUITE_QUICK) && SUITE_QUICK & 2
+    if (check_meshes(ge, vram_memory, record) && !suite) suite = -8;
+#endif
     rc = render(ge, mode, scale, 1, &pixels, &stride);
     if (!rc) rc = show(mode, scale, view, pixels, stride);
     if (!rc) record("PRESENTED\n");
@@ -2207,6 +2282,17 @@ int main(void) {
     if (!rc) rc = probes ? probes : suite;
 done:
     record("STOP rc=%d\n", rc);
+#ifdef SUITE_PROFILE
+    uint32_t profile[GE_PROFILE];
+    ge_profile_take(profile);
+    record("PROFILE");
+    for (int i = 0; i < GE_PROFILE; i++) record(" %u", (unsigned)profile[i]);
+    record("\n");
+    uint32_t kinds[GE_PROFILE_KINDS][5];
+    ge_profile_kinds(kinds[0]);
+    for (int i = 0; i < GE_PROFILE_KINDS && kinds[i][0]; i++) record("KIND %#x %u %u %u %u\n", (unsigned)(kinds[i][0] - 1),
+        (unsigned)kinds[i][1], (unsigned)kinds[i][2], (unsigned)kinds[i][3], (unsigned)kinds[i][4]);
+#endif
     ge_destroy(ge);
     int cleanup = gpu_shutdown();
     record("DONE rc=%d cleanup=%d\n", rc, cleanup);

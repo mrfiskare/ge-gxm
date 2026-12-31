@@ -4,7 +4,12 @@
 
 The translation core of the ecosystem: runs PSP GE display lists and issues native GXM (PowerVR) draws on the PS Vita, at 480×272 or 960×544.
 
-**Status: In development · partial implementation.** It is not a complete GE replacement. Unsupported
+**Status: paused since 29 December 2026 · partial implementation.** In the fork it drew God of War: Chains of Olympus and
+Need for Speed: Underground Rivals at 960×544 on a Vita without a failed frame, but with only about 5 to 7 and 11 to 13
+native pictures per second. The fork's renderer is now KZODG, which works differently. ge-gxm remains useful as the more
+accurate one and for its tools. Newer, unproven work is on `claude/project-thread-zqibn4`.
+
+It is not a complete GE replacement. Unsupported
 commands and parameter combinations return errors instead of falling back to a software renderer. Read
 [coverage](docs/coverage.md) before integrating it. The built-in suite and 107 PSP probes have been run on a
 physical Vita; the full PPSSPP framedump corpus has been measured on Vita3K, with remaining differences
@@ -34,17 +39,18 @@ The ecosystem draws PSP games at the Vita's native 960×544 with GXM, alongside 
 
 | Repository | Role | Status |
 |---|---|---|
-| **ge-gxm** (this repository) | PSP GE → Vita GXM translation core | In development |
-| [ge-bench](https://github.com/mrfiskare/ge-bench) | Baselines, profiling and regression measurements | Software verified; hardware deferred |
-| [adrenaline-native-res](https://github.com/mrfiskare/adrenaline-native-res) | Integration fork of NativeRes; the final product | Fork · integration planned |
-| [ge-capture](https://github.com/mrfiskare/ge-capture) | Low-overhead, faithful live GE capture and transport | Planned · scaffold only |
-| [ge-cache](https://github.com/mrfiskare/ge-cache) | Graphics resource reuse and invalidation | Planned · scaffold only |
-| [ge-fast](https://github.com/mrfiskare/ge-fast) | Measured performance patches for ge-gxm | Planned · scaffold only |
-| [ge-present](https://github.com/mrfiskare/ge-present) | Nonblocking frame delivery and pacing | Planned · scaffold only |
-| [ge-vita-companion](https://github.com/mrfiskare/ge-vita-companion) | Optional access to a physical Vita for hardware checks | In development |
+| **ge-gxm** (this repository) | PSP GE → Vita GXM translation core | Paused since 29 December 2026: accurate, but too slow in heavy games |
+| [ge-bench](https://github.com/mrfiskare/ge-bench) | Baselines, profiling and regression measurements | In use, on a real Vita with real games too |
+| [adrenaline-native-res](https://github.com/mrfiskare/adrenaline-native-res) | Integration fork of NativeRes; holds the current renderer, KZODG | Feature work paused for a review, 31 December 2026 |
+| [ge-capture](https://github.com/mrfiskare/ge-capture) | Low-overhead, faithful live GE capture and transport | Implemented in the fork for ge-gxm; documentation only; paused |
+| [ge-cache](https://github.com/mrfiskare/ge-cache) | Graphics resource reuse and invalidation | First work merged into ge-gxm; documentation only; paused |
+| [ge-fast](https://github.com/mrfiskare/ge-fast) | Measured performance patches for ge-gxm | Patches taken into ge-gxm; paused |
+| [ge-present](https://github.com/mrfiskare/ge-present) | Nonblocking frame delivery and pacing | Implemented for the ge-gxm build; paused |
+| [ge-vita-companion](https://github.com/mrfiskare/ge-vita-companion) | Optional access to a physical Vita for hardware checks | In use |
 
-Development order: ge-gxm completion → ge-bench → adrenaline-native-res integration → ge-capture →
-ge-cache → ge-fast → ge-present → final integration and hardware validation in the fork.
+Current direction: since 29 December 2026 the renderer under development is KZODG, in
+[adrenaline-native-res](https://github.com/mrfiskare/adrenaline-native-res/tree/main/kzodg). It doesn't use ge-gxm, so the
+repositories that served the ge-gxm build are paused, not abandoned.
 
 ## Build and test
 
@@ -150,12 +156,12 @@ was collected. The suite passed if the log has `INIT rc=0`, `failed=0` in its `S
 Measured results, conditions and reproduction commands are in [docs/validation.md](docs/validation.md).
 In summary:
 
-- **Vita3K 4691 (`8041ef142`):** the built-in suite passes 312/312 (156 fixtures at both resolutions) and the PSP
+- **Vita3K 4691 (`8041ef142`):** the built-in suite passes 312/312 (the first 156 fixtures at both resolutions) and the PSP
   probes match 105 of 107 CRCs. Of 1,166 recorded frames, 314 are exact, 769 close, 48 wrong and 5 refused; 28 have
   no colour reference and 2 timed out. This run used a software Vulkan driver, whose depths differ from a GPU's. The
   last run on a GPU, before the newest fixes, had 1,002 exact depth buffers, 9 within one step and 98 different. See
   [docs/validation.md](docs/validation.md) for tested revisions and remaining differences.
-- **Host:** 88 GE tests and 10 Python tooling tests pass.
+- **Host:** 138 GE tests and 10 Python tooling tests pass.
 - **Physical Vita:** the built-in suite passes 308/308 with the newest fixes. The PSP probe run before them matched 105/107.
   Four of six targeted smoke captures passed colour; the six depth comparisons differed by 2–9 pixels. See
   [validation](docs/validation.md#latest-full-validation).

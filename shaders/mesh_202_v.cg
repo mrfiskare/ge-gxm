@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// shacc: precise
+#define LIGHTS 2
+#define BONES 0
+#define TEXGEN 2
+#define MESH_VECTORS 60
+#include "mesh.cg"
